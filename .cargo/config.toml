@@ -1,0 +1,14 @@
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))']
+rustflags = [
+  "-C", "link-arg=-Wl,--gc-sections",
+  "-C", "link-arg=-Wl,-z,pack-relative-relocs",
+]
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = [
+  "-C", "link-arg=--gc-sections",
+  "-C", "link-arg=--icf=all",
+  "-C", "link-arg=-z",
+  "-C", "link-arg=pack-relative-relocs",
+]

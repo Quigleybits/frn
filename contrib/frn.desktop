@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=frn
+GenericName=File Browser and Text Editor
+Comment=Light terminal file browser and editor
+Exec=frn -- %f
+Icon=utilities-terminal
+Terminal=true
+Categories=Utility;TextEditor;FileManager;
+MimeType=text/plain;text/markdown;application/json;application/toml;
+Keywords=files;editor;tree;browser;terminal;

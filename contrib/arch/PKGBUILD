@@ -1,0 +1,70 @@
+# Builds frn from this checkout: run `makepkg -si` in contrib/arch.
+pkgname=frn
+_root="$(realpath "${startdir:-.}/../..")"
+pkgver="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$_root/Cargo.toml" | head -n 1)"
+pkgrel=1
+pkgdesc="Fast, security-first Linux terminal file browser, editor, and sandboxed git UI"
+arch=('x86_64')
+url="https://github.com/Quigleybits/frn"
+license=('MIT')
+depends=('glibc' 'gcc-libs')
+makedepends=('cargo')
+checkdepends=('git')
+optdepends=('git: git status colours in the tree'
+            'wl-clipboard: Wayland clipboard copy and paste'
+            'xdg-utils: open images and files in other apps')
+# Cargo already strips the release binary, so a debug package would be empty.
+options=('!debug')
+
+prepare() {
+  cd "$_root"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  cd "$_root"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR="$srcdir/target" FRN_SLIM=1
+  # makepkg sets RUSTFLAGS (replacing .cargo/config.toml rustflags); use CARGO_ENCODED_RUSTFLAGS (0x1f-separated)
+  # so spaces in $_root, $CARGO_HOME, or $HOME never split --remap-path-prefix arguments.
+  local -a _flags=()
+  if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+    IFS=$'\x1f' read -r -d '' -a _flags < <(printf '%s\0' "$CARGO_ENCODED_RUSTFLAGS") || true
+  elif [[ -n "${RUSTFLAGS:-}" ]]; then
+    read -r -a _flags <<< "$RUSTFLAGS" || true
+  fi
+  _flags+=(
+    -C link-arg=-Wl,--gc-sections
+    -C link-arg=-Wl,-z,pack-relative-relocs
+    "--remap-path-prefix=$_root=."
+    "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+    "--remap-path-prefix=$HOME=/build"
+  )
+  local _sep=$'\x1f'
+  export CARGO_ENCODED_RUSTFLAGS="$(IFS="$_sep"; printf '%s' "${_flags[*]}")"
+  unset RUSTFLAGS
+  cargo build --frozen --release
+  strip --strip-all -R .comment "$srcdir/target/release/frn"
+}
+
+check() {
+  cd "$_root"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR="$srcdir/target"
+  # Some tests signal the processes that they start. In a new PID namespace no signal can reach a process outside
+  # the test run. The user stays the same, so file permission tests still apply.
+  # This needs unprivileged user namespaces (the Arch default). --kill-child ends the namespace with unshare.
+  # A test that blocks cannot hold the build for good: after 30 minutes timeout sends SIGTERM to unshare, which
+  # unshare --fork can ignore while it waits, and SIGKILL 30 seconds later. --foreground makes timeout signal only
+  # unshare, and never a process group, which could hold makepkg. When unshare ends, --kill-child ends the namespace.
+  # These times start an escalation, and are no hard limit: a task that waits in the kernel and cannot be stopped can
+  # take longer to end.
+  timeout --foreground --kill-after=30 1800 unshare --user --map-current-user --pid --fork --kill-child --mount-proc -- cargo test --frozen
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/frn" "$pkgdir/usr/bin/frn"
+  install -Dm644 "$_root/contrib/frn.desktop" "$pkgdir/usr/share/applications/frn.desktop"
+  install -Dm644 "$_root/contrib/frn-cd.sh" "$pkgdir/usr/share/frn/frn-cd.sh"
+  install -Dm644 "$_root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
