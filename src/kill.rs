@@ -283,8 +283,9 @@ mod tests {
         use std::os::unix::process::CommandExt;
         assert!(keep_children());
         assert!(!Real.unreaped_child(std::process::id() as libc::pid_t));
-        let mut child =
-            std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).process_group(0).spawn().expect("spawn sh");
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exit 0"]).process_group(0);
+        let mut child = crate::tests::spawn_cmd(&mut cmd).expect("spawn sh");
         let pid = child.id() as libc::pid_t;
         let end = Instant::now() + Duration::from_secs(10);
         let ended = loop {

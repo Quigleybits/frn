@@ -2,7 +2,8 @@ use super::*;
 
 fn g3a_out(root: &std::path::Path, args: &[&str]) -> String {
     let mut git = std::process::Command::new("git");
-    let out = git.arg("-C").arg(root).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+    git.arg("-C").arg(root).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let out = cmd_output(&mut git).unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
@@ -265,7 +266,7 @@ fn g3a_quit_waits_for_the_reap_of_a_write_and_the_watchdog_retires_only_a_check(
 /// file or SSH URL. The launcher `ssh` marks each call and its helpers, plays a `fake-<service>` file, and holds while
 /// a `hang-<service>` file is there (3,000 waits at most). None without a sandbox, or a failure in strict mode.
 fn g3b_repo(name: &str, ssh: bool) -> Option<(PathBuf, PathBuf, String)> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     let made = |h: &PathBuf| fs::DirBuilder::new().mode(0o700).create(h).is_ok();
     let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let h = run.and_then(|r| (0..99).map(|n| r.join(format!("frn-{name}-{}-{n}", std::process::id()))).find(made));
@@ -283,7 +284,7 @@ fn g3b_repo(name: &str, ssh: bool) -> Option<(PathBuf, PathBuf, String)> {
         cat >/dev/null; printf '000eunpack ok\n0000'; exit; }\n";
     let shim = shim + "while [ -e $h/hang-$s ] && [ $((i+=1)) -lt 3000 ]; do sleep 0.01; done\nexec sh -c \"$a\"\n";
     assert!(made(&h.join("run")) && made(&h.join(".config")) && made(&h.join(".config/frn")));
-    _ = (fs::write(h.join("ssh"), shim), fs::set_permissions(h.join("ssh"), fs::Permissions::from_mode(0o700)));
+    write_exec(&h.join("ssh"), shim, 0o700);
     g3b_trust(&h, &[&url]);
     git_sandbox_here(&w).then_some((w, h, url))
 }

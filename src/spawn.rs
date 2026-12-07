@@ -7,7 +7,7 @@
 //! before `fork()`, serialized around `fork()` so concurrent threads cannot inherit each other's error pipes, and
 //! every remaining descriptor `>= 3` is marked `FD_CLOEXEC` in the common child path before `execve()`.
 
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -19,7 +19,7 @@ const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
 
 /// Serializes errno-pipe/stdio-pipe creation through `fork()` and parent drop of child-side ends so concurrent
 /// spawners cannot hold another child's `err_w` open across `fork()`. Never locked inside the child.
-static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Exit status wrapper around the raw Linux `waitpid` status word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,9 +378,16 @@ impl Command {
         self.spawn()?.wait_with_output()
     }
 
-    /// Spawns the configured command using `fork` + `execve` with zero post-fork allocation.
-    #[inline(never)]
+    /// Spawns the configured command. A bare program name that no `PATH` folder has gives `ENOENT`.
     pub fn spawn(&mut self) -> io::Result<Child> {
+        self.spawn_found()?.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
+    }
+
+    /// Spawns the configured command using `fork` + `execve` with zero post-fork allocation. `None` means only that no
+    /// `PATH` folder has the program. A program that is there but cannot start gives the errno of the kernel, also when
+    /// that is `ENOENT` for a dangling symlink or for a missing `#!` interpreter or ELF loader.
+    #[inline(never)]
+    pub fn spawn_found(&mut self) -> io::Result<Option<Child>> {
         let prog_bytes = self.program.as_bytes();
         if prog_bytes.is_empty() {
             return Err(io::Error::from_raw_os_error(libc::ENOENT));
@@ -403,7 +410,9 @@ impl Command {
 
         // Resolve bare program names against effective `PATH` in the parent BEFORE `fork()`, so the child performs
         // one direct `execve()` with exact errno reporting.
-        let exec_cstr = resolve_program(prog_bytes, effective_path.as_deref(), self.cwd.as_deref())?;
+        let Some(exec_cstr) = resolve_program(prog_bytes, effective_path.as_deref(), self.cwd.as_deref())? else {
+            return Ok(None);
+        };
         let exec_ptr = exec_cstr.as_ptr();
 
         // Pre-build optional `cwd` before `fork()`.
@@ -519,13 +528,13 @@ impl Command {
             return Err(err);
         }
 
-        Ok(Child {
+        Ok(Some(Child {
             pid,
             stdin: stdin_parent.map(File::from),
             stdout: stdout_parent.map(File::from),
             stderr: stderr_parent.map(File::from),
             reaped: ReapState::Running,
-        })
+        }))
     }
 
     fn build_envp(&self) -> io::Result<(Vec<CString>, Option<Vec<u8>>)> {
@@ -682,17 +691,19 @@ unsafe fn cloexec_above_stdio_via_proc() -> Result<(), i32> {
 /// Paths containing `/` are passed through verbatim so relative paths resolve after `chdir(cwd)` and kernel errors
 /// such as `ENOTDIR` propagate unchanged. Bare program names are searched across effective `PATH` (defaulting to
 /// `/bin:/usr/bin` when unset). Empty `PATH` components (`""`, leading/trailing/doubled `:`) are deliberately skipped
-/// rather than treated as `.` to prevent CWD binary hijacking when browsing untrusted directories.
-fn resolve_program(program: &[u8], path: Option<&[u8]>, cwd: Option<&Path>) -> io::Result<CString> {
+/// rather than treated as `.` to prevent CWD binary hijacking when browsing untrusted directories. `None` means that no
+/// folder has an entry for the program. Else the first error is kept, such as `EACCES` for a file that is not executable
+/// or `ENOENT` for a dangling symlink, unless a later folder has a program that can run.
+fn resolve_program(program: &[u8], path: Option<&[u8]>, cwd: Option<&Path>) -> io::Result<Option<CString>> {
     if program.contains(&0) {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     if program.contains(&b'/') {
-        return CString::new(program).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL));
+        return CString::new(program).map(Some).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL));
     }
     let search = path.unwrap_or(b"/bin:/usr/bin");
     let mut rel_base: Option<PathBuf> = None;
-    let mut saved_err = libc::ENOENT;
+    let mut saved_err = None;
     for dir in search.split(|&b| b == b':') {
         // Deliberately skip empty PATH entries instead of treating them as `.` (CWD hijacking defense).
         if dir.is_empty() || dir.contains(&0) {
@@ -727,27 +738,34 @@ fn resolve_program(program: &[u8], path: Option<&[u8]>, cwd: Option<&Path>) -> i
         // SAFETY: `cstr` is a valid NUL-terminated path and `st` is valid stack storage.
         if unsafe { libc::stat(cstr.as_ptr(), &raw mut st) } != 0 {
             let e = io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT);
-            if e != libc::ENOENT && e != libc::ENOTDIR && saved_err == libc::ENOENT {
-                saved_err = e;
-            }
+            saved_err = saved_err.or_else(|| entry_err(&cstr, e));
             continue;
         }
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            if saved_err == libc::ENOENT {
-                saved_err = libc::EACCES;
-            }
+            saved_err.get_or_insert(libc::EACCES);
             continue;
         }
         // SAFETY: `cstr` is a valid NUL-terminated path; `AT_EACCESS` checks effective credentials like `execve`.
         if unsafe { libc::faccessat(libc::AT_FDCWD, cstr.as_ptr(), libc::X_OK, libc::AT_EACCESS) } == 0 {
-            return Ok(cstr);
+            return Ok(Some(cstr));
         }
         let e = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES);
-        if e != libc::ENOENT && e != libc::ENOTDIR && saved_err == libc::ENOENT {
-            saved_err = e;
-        }
+        saved_err = saved_err.or_else(|| entry_err(&cstr, e));
     }
-    Err(io::Error::from_raw_os_error(saved_err))
+    saved_err.map_or(Ok(None), |e| Err(io::Error::from_raw_os_error(e)))
+}
+
+/// The errno to keep after a check of `path` failed with `e`, or `None` when its folder has no such entry. A symlink that
+/// leads nowhere gives the same errno as no entry, so `lstat` looks at the entry itself. Only `ENOENT` and `ENOTDIR` from
+/// `lstat` confirm that there is none, and any other error of `lstat` is the one to keep.
+fn entry_err(path: &CStr, e: i32) -> Option<i32> {
+    let missing = |e| matches!(e, libc::ENOENT | libc::ENOTDIR);
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `st` is valid stack storage.
+    if !missing(e) || unsafe { libc::lstat(path.as_ptr(), &raw mut st) } == 0 {
+        return Some(e);
+    }
+    io::Error::last_os_error().raw_os_error().filter(|&e| !missing(e))
 }
 
 fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
@@ -1048,7 +1066,11 @@ mod tests {
 
     #[test]
     fn spawn_reports_exact_exec_chdir_and_pre_exec_errnos_without_zombies() {
-        let err = Command::new("/nonexistent/frn-a6-missing").spawn().err().unwrap();
+        // Only a bare name that no `PATH` folder has is a miss. An explicit path goes to the kernel.
+        let err = Command::new("/nonexistent/frn-a6-missing").spawn_found().err().unwrap();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+        assert!(matches!(Command::new("frn-a6-missing").spawn_found(), Ok(None)));
+        let err = Command::new("frn-a6-missing").spawn().err().unwrap();
         assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
 
         let err = Command::new("/bin/sh").current_dir("/nonexistent/frn-a6-dir").spawn().err().unwrap();
@@ -1135,8 +1157,6 @@ mod tests {
 
     #[test]
     fn spawn_resolves_path_in_parent_skips_empty_entries_and_preserves_enotdir() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = crate::tests::private_dir("spawn-path");
         let file = dir.join("plain");
         std::fs::write(&file, "not-a-dir").unwrap();
@@ -1153,8 +1173,7 @@ mod tests {
         std::fs::create_dir_all(&dir2).unwrap();
         std::fs::create_dir_all(&cwd_dir).unwrap();
         let tool = dir2.join("mytool");
-        std::fs::write(&tool, "#!/bin/sh\nprintf from-d2\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::tests::write_exec(&tool, "#!/bin/sh\nprintf from-d2\n", 0o755);
 
         let path_val = format!("{}:{}", dir1.display(), dir2.display());
         let out = Command::new("mytool").env_clear().env("PATH", &path_val).stdin(Stdio::null()).output().unwrap();
@@ -1163,8 +1182,7 @@ mod tests {
 
         // Deliberate security policy: empty PATH entry (`""`, leading/trailing `:`) is skipped and NEVER runs `./evil`.
         let evil = cwd_dir.join("eviltool");
-        std::fs::write(&evil, "#!/bin/sh\nprintf pwned\n").unwrap();
-        std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::tests::write_exec(&evil, "#!/bin/sh\nprintf pwned\n", 0o755);
         let err = Command::new("eviltool")
             .current_dir(&cwd_dir)
             .env_clear()
@@ -1176,6 +1194,25 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_confirmed_missing_entry_is_a_lookup_miss() {
+        use std::os::unix::fs::symlink;
+        let dir = crate::tests::private_dir("spawn-entry");
+        std::fs::write(dir.join("file"), "").unwrap();
+        symlink("gone", dir.join("dangling")).unwrap();
+        symlink("loop", dir.join("loop")).unwrap();
+        let err = |name: &str, e| entry_err(&cstring_os(dir.join(name).as_os_str()).unwrap(), e);
+        for e in [libc::ENOENT, libc::ENOTDIR] {
+            assert_eq!(err("gone", e), None);
+            assert_eq!(err("file/below", e), None, "lstat gives ENOTDIR");
+            assert_eq!(err("dangling", e), Some(e), "the link is there");
+            // As when a folder becomes unreadable between the two checks. A loop gives the error also to root.
+            assert_eq!(err("loop/below", e), Some(libc::ELOOP), "lstat cannot tell, so its error stays");
+        }
+        assert_eq!(err("gone", libc::EACCES), Some(libc::EACCES), "not an error of a missing entry");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

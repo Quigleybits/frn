@@ -27,6 +27,11 @@ impl std::fmt::Display for Stale {
 impl std::error::Error for Stale {}
 
 impl Stale {
+    #[inline(never)]
+    pub fn err(self) -> io::Error {
+        io::Error::other(self)
+    }
+
     /// Why frn did not act on `what`.
     fn why(&self, what: &str) -> String {
         match self {
@@ -43,20 +48,39 @@ pub(super) fn stale(e: &io::Error) -> Option<&Stale> {
 /// The identity that an action takes to its worker. Only an identity that frn listed again and that differs refuses
 /// at Enter; with no row, `pinned` and `same` decide.
 pub(super) fn check<T: PartialEq>(want: Option<T>, now: Option<T>) -> io::Result<T> {
-    let want = want.ok_or_else(|| io::Error::other(Stale::Unchecked))?;
-    if now.is_some_and(|n| n != want) { Err(io::Error::other(Stale::Changed)) } else { Ok(want) }
+    let want = want.ok_or_else(|| Stale::Unchecked.err())?;
+    if now.is_some_and(|n| n != want) { Err(Stale::Changed.err()) } else { Ok(want) }
 }
 
 /// The folder at `dir`, through links, when it is still the folder `key` that frn listed.
 pub fn pinned(dir: &Path, key: Key) -> io::Result<fs::File> {
     use std::os::fd::AsRawFd;
-    let fd = here(dir, true).map_err(|_| io::Error::other(Stale::Changed))?;
+    let fd = here(dir, true).map_err(|_| Stale::Changed.err())?;
     same(fd.as_raw_fd(), Path::new(""), key, Stale::Changed).map(|()| fd)
 }
 
 /// Fine when `name` in the folder `fd` is the item `key`, with no link follow, else the error `why`.
 pub fn same(fd: libc::c_int, name: &Path, key: Key, why: Stale) -> io::Result<()> {
-    if tree::key_at(fd, name, false).is_ok_and(|k| k.0 == key) { Ok(()) } else { Err(io::Error::other(why)) }
+    if tree::key_at(fd, name, false).is_ok_and(|k| k.0 == key) { Ok(()) } else { Err(why.err()) }
+}
+
+/// Lets this thread change files only in the folder `root` that frn shows, with `links` also symlinks. The folder `dir` of
+/// the action must be in it: a link in the tree can lead to another place, and frn changes nothing there.
+fn enter(own: &Own, root: &RootPin, dir: &fs::File, links: bool) -> io::Result<()> {
+    inside(root, dir)?;
+    own.confine(&[&root.fd], links)
+}
+
+/// Fine when the folder `dir` is in the folder `root` that frn shows.
+pub fn inside(root: &RootPin, dir: &fs::File) -> io::Result<()> {
+    match beneath(root, dir) {
+        Beneath::Inside(_) => Ok(()),
+        Beneath::Outside(at) => {
+            Err(crate::fsio::other_s(format!("{} is outside the folder that frn shows", pathbar::shown(&at))))
+        }
+        Beneath::Replaced => Err(crate::fsio::other("the folder that frn shows moved or was replaced")),
+        Beneath::Unchecked(e) => Err(why("cannot verify folder boundary", e)),
+    }
 }
 
 /// A name for Ctrl-N or F2 must stay in its folder: no root and no `..`.
@@ -73,72 +97,42 @@ pub(super) fn plain(name: &str) -> io::Result<&Path> {
 /// Opens or creates one intermediate directory component relative to `cur`, refusing symlinks so nested `Ctrl-N`
 /// creation cannot escape the selected folder.
 pub(super) fn step_dir(cur: &fs::File, name: &std::ffi::OsStr) -> io::Result<fs::File> {
-    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
-    let opened = match open_at(cur.as_raw_fd(), Path::new(name), flags) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let cname = std::ffi::CString::new(name.as_bytes()).map_err(io::Error::other)?;
-            // SAFETY: `cur` is an open directory descriptor and `cname` is NUL-terminated.
-            if unsafe { libc::mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o777) } != 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(err);
-                }
-            }
-            open_at(cur.as_raw_fd(), Path::new(name), flags)
-        }
-        other => other,
+    use std::os::fd::AsRawFd;
+    let (cur, name) = (cur.as_raw_fd(), Path::new(name));
+    // With both flags, only a folder opens, and a link gives ENOTDIR as a file does.
+    let open = || open_at(cur, name, libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let opened = match open() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match mkdir_at(cur, name, 0o777) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+            _ => open(),
+        },
+        opened => opened,
     };
-    match opened {
-        Ok(next) => {
-            // SAFETY: `next` is a valid open descriptor and `stat` is zero-initialized writable storage.
-            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(next.as_raw_fd(), &mut stat) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-                return Err(crate::fsio::other("cannot create through a link"));
-            }
-            Ok(next)
-        }
-        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
-            let cname = std::ffi::CString::new(name.as_bytes()).map_err(io::Error::other)?;
-            // SAFETY: `cur` is open, `cname` is NUL-terminated, and `stat` is writable storage.
-            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstatat(cur.as_raw_fd(), cname.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } == 0
-                && (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK
-            {
-                return Err(crate::fsio::other("cannot create through a link"));
-            }
-            Err(err)
-        }
-        Err(err) => Err(err),
-    }
+    opened.map_err(|e| match tree::key_at(cur, name, false) {
+        Ok((_, mode)) if mode & libc::S_IFMT == libc::S_IFLNK => crate::fsio::other("cannot create through a link"),
+        _ => e,
+    })
 }
 
 /// Creates the final file or directory entry relative to `cur` without overwriting or following links, and gives its
 /// key: of the new file from its descriptor, or of the new folder just after it is made.
 pub(super) fn create_leaf(cur: &fs::File, leaf: &std::ffi::OsStr, make_dir: bool) -> io::Result<Key> {
-    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    use std::os::fd::AsRawFd;
     let key = if make_dir {
-        let cname = std::ffi::CString::new(leaf.as_bytes()).map_err(io::Error::other)?;
-        // SAFETY: `cur` is an open directory descriptor and `cname` is NUL-terminated.
-        if unsafe { libc::mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o777) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        mkdir_at(cur.as_raw_fd(), Path::new(leaf), 0o777)?;
         tree::key_at(cur.as_raw_fd(), Path::new(leaf), false).ok().map(|k| k.0)
     } else {
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
         tree::key_of(&open_at_mode(cur.as_raw_fd(), Path::new(leaf), flags, 0o666)?)
     };
-    key.ok_or_else(|| io::Error::other(Stale::Unconfirmed))
+    key.ok_or_else(|| Stale::Unconfirmed.err())
 }
 
 /// Ctrl-N: a name that ends with `/` makes a folder, and intermediate folders are created too. An item that is already
 /// there stays as it is. Intermediate folders are walked relative to the opened target directory handle without
 /// following symlinks. The walk starts in the folder `key` that frn listed, and the item at the path must be the one
 /// that it made.
-pub(super) fn create(dir: &Path, name: &str, key: Key) -> io::Result<(PathBuf, Key)> {
+pub(super) fn create(own: &Own, root: &RootPin, dir: &Path, name: &str, key: Key) -> io::Result<(PathBuf, Key)> {
     let rel = plain(name)?;
     let parts: Vec<&std::ffi::OsStr> = rel
         .components()
@@ -149,6 +143,9 @@ pub(super) fn create(dir: &Path, name: &str, key: Key) -> io::Result<(PathBuf, K
         .collect();
     let (&leaf, parents) = parts.split_last().ok_or_else(|| crate::fsio::other("the name must stay in the folder"))?;
     let mut cur = pinned(dir, key)?;
+    enter(own, root, &cur, false)?;
+    #[cfg(test)]
+    crate::tests::at("create", dir);
     #[cfg(test)]
     crate::tests::wait_if_held(&dir.join(".frn-move"));
     for &part in parents {
@@ -167,17 +164,32 @@ pub fn moved(name: &str) -> (String, Tone) {
 
 /// F2: a new name in the same folder, for the item `item` in the folder `parent` that frn listed. An item
 /// with that name is never replaced, atomically via `renameat2(RENAME_NOREPLACE)`. A kernel or file system without it
-/// gives an error, and nothing moves.
-pub(super) fn rename(old: &Path, name: &str, (parent, item): (Key, Key)) -> io::Result<PathBuf> {
-    use std::{ffi::CString, os::fd::AsRawFd};
+/// gives an error, and nothing moves. Landlock lets frn move no device, socket or FIFO, so frn refuses one on each kernel.
+pub(super) fn rename(
+    own: &Own,
+    root: &RootPin,
+    old: &Path,
+    name: &str,
+    (parent, item): (Key, Key),
+) -> io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
     let name = name.trim_end_matches('/');
     if plain(name)?.components().count() != 1 {
         return Err(crate::fsio::other("the new name cannot hold a folder"));
     }
     let (new, from, to) = (old.with_file_name(name), Path::new(old.file_name().unwrap_or_default()), Path::new(name));
     let dir = pinned(old.parent().unwrap_or(old), parent)?;
-    let (fd, from_c, to_c) = (dir.as_raw_fd(), CString::new(from.as_os_str().as_encoded_bytes())?, CString::new(name)?);
-    same(fd, from, item, Stale::Changed)?;
+    let (fd, from_c, to_c) = (dir.as_raw_fd(), cstring(from)?, cstring(to)?);
+    let (key, mode) = tree::key_at(fd, from, false).map_err(|_| Stale::Changed.err())?;
+    if key != item {
+        return Err(Stale::Changed.err());
+    }
+    if !matches!(mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK) {
+        return Err(crate::fsio::other("frn renames only files, folders and links"));
+    }
+    enter(own, root, &dir, true)?;
+    #[cfg(test)]
+    crate::tests::at("rename", old);
     #[cfg(test)]
     crate::tests::wait_if_held(&old.with_file_name(".frn-move"));
     rename_at(fd, &from_c, fd, &to_c, libc::RENAME_NOREPLACE).map_err(|e| match e.kind() {
@@ -191,6 +203,13 @@ pub(super) fn rename(old: &Path, name: &str, (parent, item): (Key, Key)) -> io::
 }
 
 impl App {
+    /// The pin of the folder that frn shows, for an action that changes it.
+    fn pin_to_change(&self) -> io::Result<RootPin> {
+        let why =
+            if self.root_rejected { "the folder that frn shows was replaced" } else { "frn still checks the folder" };
+        self.root_pin.clone().ok_or_else(|| crate::fsio::other(why))
+    }
+
     pub(super) fn name_key(&mut self, code: KeyCode, ctrl: bool, alt: bool, shift: bool, repeat: bool) {
         let Some((naming, bar)) = &mut self.naming else { return };
         match code {
@@ -338,8 +357,8 @@ impl App {
             Naming::New(dir, want) => check(want.or(tree.folder_key(dir)), tree.folder_key(dir)).map(|k| (k, k)),
             Naming::Rename(old, want) => check(*want, tree.listed(old)),
         };
-        let ids = match ids {
-            Ok(ids) => ids,
+        let (ids, root) = match ids.and_then(|ids| Ok((ids, self.pin_to_change()?))) {
+            Ok(got) => got,
             Err(e) => return self.named(naming, bar, &name, self.opens, after, Err(e), None, None, true),
         };
         // The item is made or renamed on its own thread (R-F5-1 of fix 5).
@@ -354,7 +373,7 @@ impl App {
                     Naming::New(dir, _) => (
                         None,
                         None,
-                        create(dir, &name, ids.0).and_then(|(path, made)| {
+                        writelock::alone(|own| create(&own, &root, dir, &name, ids.0)).and_then(|(path, made)| {
                             #[cfg(test)]
                             crate::tests::wait_if_held(&dir.join(".frn-verify-create"));
                             // Keep the physical spelling for a later root change, and verify it still names this item.
@@ -373,7 +392,7 @@ impl App {
                     Naming::Rename(old, _) => {
                         // Only the open file needs its stamps, so a rename of a link does not follow it.
                         let before = watch.then(|| stamp(old)).flatten();
-                        let got = rename(old, &name, ids);
+                        let got = writelock::alone(|own| rename(&own, &root, old, &name, ids));
                         // The open file follows only when its new path, resolved to the end, leads to the file of its key,
                         // and its stamp after the move comes from that one pin.
                         let doc = cap.zip(got.as_ref().ok()).and_then(|(cap, new)| {
@@ -562,20 +581,22 @@ impl App {
     /// Moves an item to the trash. A clean open file in it closes. Unsaved edits stay in memory. An item that cannot go
     /// to the trash stays where it is.
     pub(super) fn delete(&mut self, path: PathBuf, id: (Key, Key)) {
-        let (trash, cap) = (self.trash.clone().ok_or_else(|| crate::fsio::other("no home folder")), self.cap(&path));
+        let trash = self.trash.clone().ok_or_else(|| crate::fsio::other("no home folder"));
+        let (ready, cap) = (trash.and_then(|trash| Ok((trash, self.pin_to_change()?))), self.cap(&path));
         self.act(
             &path.clone(),
             Lost::None,
             Box::new(move || {
-                let got = trash.and_then(|trash| trash::put_at(&path, id, &trash));
+                let mut slot = None;
+                let got = ready.and_then(|(trash, root)| trash::put_at(&path, id, &trash, &root, &mut slot));
                 // A clean open file closes only when it went to the Trash with the item.
                 let gone = |(_, p, key): &Cap| {
-                    let (files, item) = got.as_ref().ok()?;
-                    let at = tree::moved(p, &path, Path::new(item))?;
-                    Some(tree::key_at(std::os::fd::AsRawFd::as_raw_fd(files), &at, true).ok()?.0 == *key)
+                    let at = tree::moved(p, &path, Path::new(slot.as_ref()?))?;
+                    let files = std::os::fd::AsRawFd::as_raw_fd(got.as_ref().ok()?);
+                    Some(tree::key_at(files, &at, true).ok()?.0 == *key)
                 };
                 let own = cap.filter(|cap| gone(cap) == Some(true));
-                Box::new(move |app: &mut App| app.trashed(&path, got.map(drop), own))
+                Box::new(move |app: &mut App| app.trashed(&path, got.map(drop), slot, own))
             }),
         );
     }
@@ -591,9 +612,16 @@ impl App {
         self.doc.as_ref().zip(cap).is_some_and(|(d, c)| (d.open, &d.path, d.key) == (c.0, &c.1, Some(c.2)))
     }
 
-    /// The end of a delete (R-F5-1 of fix 5).
+    /// The end of a delete (R-F5-1 of fix 5). frn removes nothing from the Trash, so an error after the record was there
+    /// names its `slot`: the name in `files`, and with `.trashinfo` in `info`.
     #[inline(never)]
-    pub(super) fn trashed(&mut self, path: &Path, got: io::Result<()>, own: Option<Cap>) {
+    pub(super) fn trashed(
+        &mut self,
+        path: &Path,
+        got: io::Result<()>,
+        slot: Option<std::ffi::OsString>,
+        own: Option<Cap>,
+    ) {
         if let Err(e) = got {
             let (name, leaf) = (self.rel(path), path.file_name().unwrap_or_default().display());
             let text = match stale(&e) {
@@ -604,6 +632,8 @@ impl App {
                 None if e.kind() == io::ErrorKind::Unsupported => format!("kept {name}: {e}"),
                 None => format!("cannot delete {name}: {e}"),
             };
+            let slot = slot.map(|s| crate::text::clean(&s.to_string_lossy()));
+            let text = text + &slot.map_or_else(String::new, |s| format!(" (see {s} in {})", trash::BIN));
             if stale(&e).is_some() {
                 self.tree.changed_path(path);
             }

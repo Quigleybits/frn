@@ -40,9 +40,11 @@ mod save;
 mod security;
 mod signals;
 mod slow_io;
+mod trash;
 mod tree_alias;
 mod tree_filter;
 mod ui_misc;
+mod writelock;
 
 /// The folders that the test of this thread made. Each test runs on its own thread, so they go when the test ends,
 /// also when it fails.
@@ -77,8 +79,11 @@ fn fixture(name: &str) -> PathBuf {
     MADE.with(|made| made.0.borrow_mut().push(outer.clone()));
     // The name ends with the name of the test, which a test can look for.
     let root = outer.join(name);
-    for dir in ["b", "A", ".git"] {
-        fs::create_dir_all(root.join(dir)).unwrap();
+    // With a umask of 002, other users could change these folders, and frn then keeps the folder of a save and refuses
+    // the Trash.
+    for dir in ["", "b", "A", ".git"] {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o755).create(root.join(dir)).unwrap();
     }
     fs::write(root.join("A/inner.md"), "# inner\n").unwrap();
     fs::write(root.join("z.toml"), "x = 1\n").unwrap();
@@ -255,12 +260,11 @@ fn git_idle(app: &mut App) {
 
 /// Runs git in `root` with a fixed name, and gives true when it succeeds.
 fn git_ok(root: &std::path::Path, args: &[&str]) -> bool {
-    std::process::Command::new("git")
-        .args(["-c", "user.name=frn", "-c", "user.email=frn@example.invalid", "-c", "init.defaultBranch=main"])
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["-c", "user.name=frn", "-c", "user.email=frn@example.invalid", "-c", "init.defaultBranch=main"])
         .args(args)
-        .current_dir(root)
-        .output()
-        .is_ok_and(|o| o.status.success())
+        .current_dir(root);
+    cmd_output(&mut cmd).is_ok_and(|o| o.status.success())
 }
 
 /// Says that git could not make the repo of a test, so `what` did not run. A strict run must make it, so it cannot
@@ -750,9 +754,13 @@ fn before_fork() -> std::sync::MutexGuard<'static, ()> {
 pub unsafe fn fork() -> std::io::Result<libc::pid_t> {
     let (forks, slow) = (before_fork(), crate::slow::hold());
     // The locks of the test hooks come last: no thread takes a lock while it holds one of them.
-    let _hooks = (REFUSED.lock(), HELD.lock(), RAN.lock());
+    let _hooks = (REFUSED.lock(), HELD.lock(), RAN.lock(), NO_SWAP.lock(), BAD_SYNC.lock(), NO_NAMELESS.lock());
+    let _more = (JOBS.lock(), FIXED.lock(), LANDLOCK.lock());
     #[cfg(feature = "git")]
     let _git_started = git::STARTED.lock();
+    // A child that starts a program takes this lock, and would wait for ever when another thread had it at the fork.
+    #[cfg(any(feature = "git", feature = "desktop"))]
+    let _spawn = crate::spawn::SPAWN_LOCK.lock();
     // SAFETY: the caller keeps the contract of `fork` in a process with threads.
     let pid = unsafe { libc::fork() };
     let err = std::io::Error::last_os_error();
@@ -766,6 +774,42 @@ pub unsafe fn fork() -> std::io::Result<libc::pid_t> {
         }
         pid => Ok(pid),
     }
+}
+
+/// Writes an executable test script while holding the fork gate (`SPAWN_LOCK`, or `FORKS` when subprocess modules
+/// are compiled out) so no concurrent `fork()` can inherit the open writable descriptor and cause `ETXTBSY` on a
+/// subsequent `execve()`. Drops the guard before returning so callers never deadlock `Command::spawn()`.
+pub fn write_exec(path: &Path, content: impl AsRef<[u8]>, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(any(feature = "git", feature = "desktop"))]
+    let _guard = crate::spawn::SPAWN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(not(any(feature = "git", feature = "desktop")))]
+    let _guard = FORKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Spawns a test-only `std::process::Command` while holding the same fork gate as `write_exec` (`SPAWN_LOCK` when
+/// subprocess modules are compiled, else `FORKS`), dropping the guard immediately after `spawn()` and before any wait.
+/// Prevents a concurrent `fork()` inside `std::process::Command` from inheriting an open writable descriptor from
+/// `write_exec` and causing `ETXTBSY`.
+pub fn spawn_cmd(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    #[cfg(any(feature = "git", feature = "desktop"))]
+    let _guard = crate::spawn::SPAWN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(not(any(feature = "git", feature = "desktop")))]
+    let _guard = FORKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    cmd.spawn()
+}
+
+/// Runs a test-only `std::process::Command` to completion through `spawn_cmd` (fork-gated spawn, unlocked wait).
+pub fn cmd_status(cmd: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
+    spawn_cmd(cmd)?.wait()
+}
+
+/// Captures stdout/stderr of a test-only `std::process::Command` through `spawn_cmd` (fork-gated spawn, unlocked wait).
+pub fn cmd_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    spawn_cmd(cmd)?.wait_with_output()
 }
 
 /// The action of `sig` now.
@@ -814,6 +858,11 @@ fn temp_files(dir: &std::path::Path) -> Vec<String> {
     names.filter(|n| n.starts_with(".frn-") && n.ends_with('~')).collect()
 }
 
+/// The file in each temporary folder of a save in `dir`: the new text before the swap, and the old file after it.
+fn staged(dir: &std::path::Path) -> Vec<String> {
+    temp_files(dir).iter().map(|n| format!("{n}/s")).collect()
+}
+
 // C9: a save never replaces a file that another program changed after frn last looked, and it keeps the old file when
 // it changes at the last moment. A "direct" test calls
 // `app::write_file` on a thread that waits at a test gate.
@@ -830,6 +879,76 @@ pub fn swap_off(path: &std::path::Path) -> bool {
 
 pub fn sync_off(dir: &std::path::Path) -> bool {
     BAD_SYNC.lock().unwrap().contains(&crate::slow::key(dir))
+}
+
+/// The folders that stand for a file system with no `O_TMPFILE`, with each folder in them.
+static NO_NAMELESS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+pub fn nameless_off(dir: libc::c_int) -> bool {
+    let dir = fs::read_link(format!("/proc/self/fd/{dir}")).unwrap_or_default();
+    NO_NAMELESS.lock().unwrap().iter().any(|p| dir.starts_with(p))
+}
+
+type AtStep = std::sync::Arc<dyn Fn(&std::path::Path) + Send + Sync>;
+
+/// The jobs that tests run at a step of a write: the step, the folder of the test, and the job.
+static JOBS: std::sync::Mutex<Vec<(&str, PathBuf, AtStep)>> = std::sync::Mutex::new(Vec::new());
+
+/// The `step` of a write at `path`. The jobs run on the thread of the write, with its limits.
+pub fn at(step: &str, path: &std::path::Path) {
+    let mut jobs = JOBS.lock().unwrap().clone();
+    jobs.retain(|j| j.0 == step && path.starts_with(&j.1));
+    jobs.iter().for_each(|j| j.2(path));
+}
+
+/// Runs `job` at each `step` of a write in `dir`.
+fn on(step: &'static str, dir: &std::path::Path, job: impl Fn(&std::path::Path) + Send + Sync + 'static) {
+    JOBS.lock().unwrap().push((step, dir.to_path_buf(), std::sync::Arc::new(job)));
+}
+
+/// The folders that keep their mode, as on FAT, and the error of a change. With 0 there is no error, as with `quiet`.
+static FIXED: std::sync::Mutex<Vec<(PathBuf, i32)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn fixed_mode(path: &std::path::Path) -> Option<std::io::Result<()>> {
+    let code = FIXED.lock().unwrap().iter().find(|f| f.0 == path)?.1;
+    Some(if code == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(code)) })
+}
+
+/// Another result of a Landlock call for a thread that writes in a folder: the folder, the call, and the ABI or the error.
+type Faked = (PathBuf, &'static str, Result<i64, i32>);
+static LANDLOCK: std::sync::Mutex<Vec<Faked>> = std::sync::Mutex::new(Vec::new());
+
+/// One call of `writelock::Own::confine` for the folders `dirs`.
+pub fn landlock_call<T: 'static>(
+    name: &str,
+    dirs: &[&fs::File],
+    real: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let dir = fs::read_link(crate::fsio::fd_path(dirs[0]))?;
+    let fake = LANDLOCK.lock().unwrap().iter().find(|f| f.1 == name && dir.starts_with(&f.0)).map(|f| f.2);
+    match fake {
+        None => real(),
+        Some(Err(code)) => Err(std::io::Error::from_raw_os_error(code)),
+        Some(Ok(abi)) => Ok(*(Box::new(abi) as Box<dyn std::any::Any>).downcast().expect("only `abi` is a number")),
+    }
+}
+
+thread_local! {
+    static REAL_ROOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The user id that `trash` takes for root: the owner of `/`, or the one of the release in `real_root`.
+pub fn root_id() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    if REAL_ROOT.get() { crate::trash::ROOT } else { fs::metadata("/").unwrap().uid() }
+}
+
+/// Runs `job` with the user id of root that the release uses.
+fn real_root<T>(job: impl FnOnce() -> T) -> T {
+    REAL_ROOT.set(true);
+    let got = job();
+    REAL_ROOT.set(false);
+    got
 }
 
 /// Runs `job` on a thread and gives its result, so that a test can wait for it with a deadline.
@@ -888,19 +1007,17 @@ fn panic_hook_helper_sanitizes_escape() {
 #[test]
 fn the_panic_note_shows_no_control_character_of_its_message() {
     // S6: a panic message can quote file text, and the hook wrote it raw to the terminal.
-    let out = helper("tests::panic_hook_helper_sanitizes_escape", "FRN_PANIC_ESC_TEST")
-        .env("RUST_BACKTRACE", "0")
-        .output()
-        .unwrap();
+    let mut cmd = helper("tests::panic_hook_helper_sanitizes_escape", "FRN_PANIC_ESC_TEST");
+    cmd.env("RUST_BACKTRACE", "0");
+    let out = cmd_output(&mut cmd).unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && stdout.contains("1 failed"), "helper did not run: {stdout}");
     assert!(err.contains("quoted") && !err.contains('\x1b'), "{err:?}");
     // RUST_BACKTRACE gives the trace of the panic in unstripped debug builds.
-    let out = helper("tests::panic_hook_helper_sanitizes_escape", "FRN_PANIC_ESC_TEST")
-        .env("RUST_BACKTRACE", "1")
-        .output()
-        .unwrap();
+    let mut cmd = helper("tests::panic_hook_helper_sanitizes_escape", "FRN_PANIC_ESC_TEST");
+    cmd.env("RUST_BACKTRACE", "1");
+    let out = cmd_output(&mut cmd).unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && stdout.contains("1 failed"), "helper did not run: {stdout}");

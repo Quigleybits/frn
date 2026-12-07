@@ -22,6 +22,7 @@ mod preview;
 mod push;
 #[cfg(feature = "git")]
 mod sandbox;
+mod simd;
 mod slow;
 #[cfg(any(feature = "git", feature = "desktop"))]
 mod spawn;
@@ -36,6 +37,8 @@ mod trash;
 mod tree;
 mod ui;
 mod watch;
+mod width_table;
+mod writelock;
 
 #[cfg(test)]
 use input::SIGNAL;
@@ -157,16 +160,16 @@ fn main() {
     // end frn also when stdout or stderr takes no bytes.
     let (path, theme_flag, write_cwd_path) = match parse_args(std::env::args_os()) {
         Ok(CliAction::Version) => {
-            println!("{}", ui::VERSION);
+            say(1, &format!("{}\n", ui::VERSION));
             return;
         }
         Ok(CliAction::Help) => {
-            print!("{USAGE}");
+            say(1, USAGE);
             return;
         }
         Ok(CliAction::Run { path, theme, write_cwd }) => (path, theme, write_cwd),
         Err(e) => {
-            eprintln!("frn: {e}");
+            say(2, &format!("frn: {e}\n"));
             std::process::exit(2);
         }
     };
@@ -175,19 +178,19 @@ fn main() {
     match ui::resolve_theme(theme_flag.as_deref(), env_theme.as_deref(), no_color.as_deref()) {
         Ok(t) => ui::set_theme(t),
         Err(e) => {
-            eprintln!("frn: {e}");
+            say(2, &format!("frn: {e}\n"));
             std::process::exit(2);
         }
     }
     // Before any thread starts, so only the main loop takes the signals of frn.
     if let Err(e) = input::block_signals() {
-        eprintln!("frn: cannot block the signals of frn: {e}");
+        say(2, &format!("frn: cannot block the signals of frn: {e}\n"));
         std::process::exit(2);
     }
     let target = match start(path.as_deref().unwrap_or(".".as_ref()), START) {
         Ok(target) => target,
         Err(e) => {
-            input::with_endings_open(|| eprintln!("frn: {e}"));
+            input::with_endings_open(|| say(2, &format!("frn: {e}\n")));
             std::process::exit(2);
         }
     };
@@ -822,7 +825,27 @@ const TELL_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 /// the wait of frn, not on the write: a write that still waits stays in the helper thread until the exit ends it
 #[inline(never)]
 fn tell(line: String) {
-    tell_to(io::stderr(), line, TELL_LIMIT, || held_by_another_group(libc::STDERR_FILENO));
+    tell_to(Out(libc::STDERR_FILENO), line, TELL_LIMIT, || held_by_another_group(libc::STDERR_FILENO));
+}
+
+/// The standard stream of a descriptor, with no lock and no buffer, which `print!` and `eprint!` bring into the binary.
+struct Out(libc::c_int);
+
+impl Write for Out {
+    fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+        // SAFETY: `text` is readable for its whole length.
+        let n = unsafe { libc::write(self.0, text.as_ptr().cast(), text.len()) };
+        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes `text` to the output (1) or the error output (2) before the terminal session. An error has no place to go.
+fn say(fd: libc::c_int, text: &str) {
+    let _ = Out(fd).write_all(text.as_bytes());
 }
 
 /// True when `fd` is a terminal that another process group holds, as after `bg` or when the shell took it back. A

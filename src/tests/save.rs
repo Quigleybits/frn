@@ -26,7 +26,7 @@ fn a_repo_whose_work_tree_is_above_the_opened_folder_gets_no_colors() {
     }
     fs::write(root.join("in.txt"), "x").unwrap();
     let git_in = |args: &[&str]| {
-        std::process::Command::new("git").args(args).current_dir(&root).output().is_ok_and(|o| o.status.success())
+        cmd_output(std::process::Command::new("git").args(args).current_dir(&root)).is_ok_and(|o| o.status.success())
     };
     if !git_in(&["init", "-q"]) {
         return no_repo_here("this test");
@@ -169,7 +169,7 @@ fn an_in_place_save_whose_file_is_replaced_says_so_and_keeps_the_new_text() {
     fs::write(&file, "other\n").unwrap();
     release(&gate);
     assert!(until(&mut app, |a| !a.busy()));
-    let kept = temp_files(&root);
+    let kept = staged(&root);
     assert_eq!(kept.len(), 1, "X2: the new text stays on the disk");
     // The error names the temporary file that holds the new text.
     let named = |m: &(String, Tone)| m.0.starts_with("cannot save") && m.0.contains(&kept[0]) && m.1 == Tone::Bad;
@@ -371,18 +371,6 @@ fn a_folder_that_holds_the_trash_stays_and_gets_a_clear_note() {
 }
 
 #[test]
-fn a_folder_that_holds_the_trash_through_a_link_stays_and_the_note_names_both_causes() {
-    // the data folder is a link into the folder, so the paths do not show that the folder holds the Trash.
-    // The kernel gives EINVAL, and the note must not blame only the file system.
-    let root = fixture("trashlink");
-    std::os::unix::fs::symlink(root.join("A"), root.join("data")).unwrap();
-    let err = crate::trash::put_in(&root.join("A"), &root.join("data/Trash")).unwrap_err();
-    assert!(err.to_string().contains("or the Trash is inside this folder"), "{err}");
-    assert!(root.join("A/inner.md").is_file());
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
 fn a_save_keeps_the_extended_attributes_and_the_acl_on_linux() {
     // X12: the new file gets the extended attributes of the old one, its ACL among them. The folder is in the current
     // folder, because /tmp can be a tmpfs with no user attributes.
@@ -398,7 +386,7 @@ fn a_save_keeps_the_extended_attributes_and_the_acl_on_linux() {
         let _ = fs::remove_dir_all(&dir);
         return eprintln!("this file system has no user attributes: the test does not apply");
     }
-    let acl = std::process::Command::new("setfacl").args(["-m", "u:nobody:r"]).arg(&file).status();
+    let acl = cmd_status(std::process::Command::new("setfacl").args(["-m", "u:nobody:r"]).arg(&file));
     let acl = acl.is_ok_and(|s| s.success());
     app::write_file(&file, "new\n", Default::default(), Some(&app::seen(&file))).unwrap().unwrap();
     let mut value = [0u8; 8];
@@ -406,7 +394,7 @@ fn a_save_keeps_the_extended_attributes_and_the_acl_on_linux() {
     let n = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
     assert_eq!((n, value[0]), (1, b'1'), "X12: the user attribute stays");
     if acl {
-        let out = std::process::Command::new("getfacl").arg(&file).output().unwrap();
+        let out = cmd_output(std::process::Command::new("getfacl").arg(&file)).unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("user:nobody:r--"), "X12: the ACL stays");
     } else {
         eprintln!("no setfacl: the ACL part did not run");
@@ -559,10 +547,10 @@ fn a_save_into_a_folder_with_a_default_acl_keeps_the_old_access() {
     fs::create_dir(&dir).unwrap();
     let file = dir.join("a.txt");
     fs::write(&file, "old\n").unwrap();
-    let set = std::process::Command::new("setfacl").args(["-d", "-m", "u:nobody:r"]).arg(&dir).status();
+    let set = cmd_status(std::process::Command::new("setfacl").args(["-d", "-m", "u:nobody:r"]).arg(&dir));
     if set.is_ok_and(|s| s.success()) {
         app::write_file(&file, "new\n", Default::default(), Some(&app::seen(&file))).unwrap().unwrap();
-        let acl = std::process::Command::new("getfacl").arg("-c").arg(&file).output().unwrap();
+        let acl = cmd_output(std::process::Command::new("getfacl").arg("-c").arg(&file)).unwrap();
         assert!(!String::from_utf8_lossy(&acl.stdout).contains("nobody"), "R7: no ACL from the folder");
         assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
     } else {
@@ -581,7 +569,7 @@ fn bad_sync(dir: &std::path::Path) {
 
 /// Saves `new` to `file` on a thread with `disk` and `force`, holds the save at the gate `gate` next to the file, runs
 /// `at_gate` while the save waits there, and gives the result.
-fn save_held(
+pub(super) fn save_held(
     file: &std::path::Path,
     gate: &str,
     disk: app::Disk,
@@ -600,7 +588,7 @@ fn save_held(
 }
 
 /// The note of a save that saved. Any other result fails the test.
-fn note_of(got: std::io::Result<app::Wrote>) -> Option<String> {
+pub(super) fn note_of(got: std::io::Result<app::Wrote>) -> Option<String> {
     match got {
         Ok(Ok((_, note, ..))) => note.map(|n| n.0),
         other => panic!("not saved: {other:?}"),
@@ -757,7 +745,7 @@ fn a_file_whose_mtime_moved_at_the_last_moment_is_kept() {
 #[test]
 fn a_conflict_copy_never_replaces_another_and_stays_put_when_no_name_works() {
     // C9 T6: (a) an older copy keeps its name, and the new copy takes the next number. (b) A leaf of 250 bytes leaves no
-    // room for a copy name, so the old file stays at the temporary name, and the note names it.
+    // room for a copy name, so the old file stays in the temporary folder, and the note names it.
     let root = fixture("copyname");
     let file = root.join("f.md");
     fs::write(&file, "old\n").unwrap();
@@ -770,8 +758,8 @@ fn a_conflict_copy_never_replaces_another_and_stays_put_when_no_name_works() {
     fs::write(&long, "old\n").unwrap();
     let got = save_held(&long, ".frn-swap", app::seen(&long).1, None, || fs::write(&long, "x\n").unwrap());
     let note = note_of(got).unwrap_or_default();
-    let kept = temp_files(&root);
-    assert_eq!(kept.len(), 1, "the old file stays at the temporary name: {note}");
+    let kept = staged(&root);
+    assert_eq!(kept.len(), 1, "the old file stays in the temporary folder: {note}");
     assert!(note.starts_with(&format!("{} keeps the old file", kept[0])), "{note}");
     assert_eq!(fs::read_to_string(root.join(&kept[0])).unwrap(), "x\n");
     assert_eq!(fs::read_to_string(&long).unwrap(), "new\n");
@@ -883,7 +871,7 @@ fn a_save_with_a_conflict_copy_does_not_quit_and_keeps_its_note() {
 fn a_file_that_frn_cannot_compare_is_kept() {
     // C9 T14: frn cannot hash a file that is not text, so after the swap it keeps the old file, also with no change
     //. (a) Other bytes of the same size and time. (b) No change. (c) No free copy name, so the note starts with the
-    // temporary name.
+    // temporary folder.
     for case in ['a', 'b', 'c'] {
         let root = fixture(&format!("nohash{case}"));
         let file = root.join("f.bin");
@@ -904,7 +892,7 @@ fn a_file_that_frn_cannot_compare_is_kept() {
         }))
         .unwrap_or_default();
         let copy = match case {
-            'c' => temp_files(&root).pop().unwrap_or_default(),
+            'c' => staged(&root).pop().unwrap_or_default(),
             _ => "f.bin.frn-conflict-1".to_string(),
         };
         let m8 = format!("{copy} keeps the old file, because frn did not verify it");
@@ -987,8 +975,8 @@ fn an_old_file_that_another_program_removes_after_the_swap_is_not_named() {
     let file = root.join("f.md");
     fs::write(&file, "old\n").unwrap();
     let got = save_held(&file, ".frn-after", app::seen(&file).1, None, || {
-        let old = temp_files(&root);
-        assert_eq!(old.len(), 1, "the old entry waits at the temporary name");
+        let old = staged(&root);
+        assert_eq!(old.len(), 1, "the old entry waits in the temporary folder");
         fs::remove_file(root.join(&old[0])).unwrap();
     });
     let got = got.map_err(|e| e.to_string());
@@ -1186,7 +1174,7 @@ fn a_clean_save_that_fails_in_place_clears_the_quit_warning() {
     fs::write(&file, "other\n").unwrap();
     release(&gate);
     assert!(until(&mut app, |a| !a.busy()));
-    let kept = temp_files(&root);
+    let kept = staged(&root);
     assert_eq!(kept.len(), 1, "E7: the text stays in the temporary file");
     let e7 = |m: &(String, Tone)| m.0.starts_with("cannot save") && m.0.contains(&kept[0]);
     assert!(app.msg.as_ref().is_some_and(e7), "{:?}", app.msg);

@@ -76,6 +76,12 @@ pub(crate) fn other_s(msg: String) -> io::Error {
     io::Error::other(msg)
 }
 
+/// The error `e` with what frn could not do before it.
+#[inline(never)]
+pub(crate) fn why(what: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
 /// The I/O error of the OS error `code`. `io::Error::from_raw_os_error` goes inline at each use with ~30 bytes of
 /// setup, so the uses share this one copy.
 #[inline(never)]
@@ -113,40 +119,81 @@ pub(crate) fn read_to_string(path: &Path) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"))
 }
 
+#[cfg(feature = "git-write")]
+pub(crate) fn mkdir_700(path: &Path) -> io::Result<()> {
+    mkdir_at(libc::AT_FDCWD, path, 0o700)
+}
+
+/// Makes the folder `name` in the folder `dir`.
 #[inline(never)]
-pub(crate) fn mkdir_700(path: &Path, recursive: bool) -> io::Result<()> {
-    let c = cstring(path)?;
-    // SAFETY: `c` is a live NUL-terminated path.
-    if unsafe { libc::mkdir(c.as_ptr(), 0o700) } == 0 {
-        return Ok(());
+pub(crate) fn mkdir_at(dir: libc::c_int, name: &Path, mode: libc::mode_t) -> io::Result<()> {
+    let name = cstring(name)?;
+    // SAFETY: `name` is a C string that lives to the end of the call, and `dir` is a descriptor or AT_FDCWD.
+    if unsafe { libc::mkdirat(dir, name.as_ptr(), mode) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Sets the mode of the file or folder that `f` holds, also of a folder with mode 000. `fchmod` takes no `O_PATH` handle,
+/// so the call goes through `/proc`.
+pub(crate) fn chmod_fd(f: &fs::File, mode: u32) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(fixed) = crate::tests::fixed_mode(&fs::read_link(fd_path(f))?) {
+        return fixed;
     }
-    let e = io::Error::last_os_error();
-    if !recursive {
-        return Err(e);
+    let path = cstring(&fd_path(f))?;
+    // SAFETY: `path` is a C string that lives to the end of the call.
+    if unsafe { libc::chmod(path.as_ptr(), mode) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Gives the open file `f`, also one with no name yet (`O_TMPFILE`), the name `name` in the folder `dir`. An item that is
+/// there stays.
+pub(crate) fn link_fd(f: &fs::File, dir: libc::c_int, name: &Path) -> io::Result<()> {
+    let (from, name) = (cstring(&fd_path(f))?, cstring(name)?);
+    let flags = libc::AT_SYMLINK_FOLLOW;
+    // SAFETY: both names are C strings that live to the end of the call, and `dir` is an open descriptor.
+    let rc = unsafe { libc::linkat(libc::AT_FDCWD, from.as_ptr(), dir, name.as_ptr(), flags) };
+    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// A new file in the folder `dir` that has no name, with mode 600, or `None` when the file system has no such files.
+pub(crate) fn nameless(dir: libc::c_int) -> io::Result<Option<fs::File>> {
+    #[cfg(test)]
+    if crate::tests::nameless_off(dir) {
+        return Ok(None);
     }
-    if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() {
-        return Ok(());
+    match open_at(dir, Path::new("."), libc::O_TMPFILE | libc::O_RDWR) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL | libc::EISDIR)) => Ok(None),
+        Err(e) => Err(e),
     }
-    if e.kind() == io::ErrorKind::NotFound
-        && let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        mkdir_700(parent, true)?;
-        // SAFETY: `c` is a live NUL-terminated path.
-        if unsafe { libc::mkdir(c.as_ptr(), 0o700) } == 0 {
-            return Ok(());
-        }
-        let e2 = io::Error::last_os_error();
-        if e2.kind() == io::ErrorKind::AlreadyExists && path.is_dir() {
-            return Ok(());
-        }
-        return Err(e2);
+}
+
+/// Puts the names in the folder that `dir` holds on the disk. The handle can be `O_PATH`.
+pub(crate) fn sync_dir(dir: &fs::File) -> io::Result<()> {
+    // A test can mark the folder, and the sync then fails as one of an `O_PATH` handle does (C9 T19).
+    #[cfg(test)]
+    if crate::tests::sync_off(&fs::read_link(fd_path(dir))?) {
+        return dir.sync_all();
     }
-    Err(e)
+    open_at(libc::AT_FDCWD, &fd_path(dir), libc::O_RDONLY | libc::O_DIRECTORY)?.sync_all()
 }
 
 /// The volume and the number of a file or a folder.
 pub(crate) type Id = (u64, u64);
+
+/// What frn checks of an open file or folder. `Metadata` has 176 bytes, and each use copies them.
+pub(crate) struct Facts {
+    pub id: Id,
+    pub uid: u32,
+    pub mode: u32,
+    pub links: u64,
+}
+
+#[inline(never)]
+pub(crate) fn facts(f: &fs::File) -> io::Result<Facts> {
+    use std::os::unix::fs::MetadataExt;
+    let m = f.metadata()?;
+    Ok(Facts { id: (m.dev(), m.ino()), uid: m.uid(), mode: m.mode(), links: m.nlink() })
+}
 
 /// The device, inode number, and hard-link count of an open file.
 fn unix_ident(m: fs::Metadata) -> (u64, u64, u32) {
@@ -160,12 +207,7 @@ pub fn ident(file: &fs::File) -> io::Result<(u64, u64, u32)> {
 
 /// `renameat2` with one flag, `RENAME_EXCHANGE` or `RENAME_NOREPLACE`, from `from` in the folder `fd` to `to` in the
 /// folder `td` (folder handles, or `AT_FDCWD` for full paths), so a folder that becomes a link during the call gets no
-/// text.
-pub(crate) fn rename2(dir: libc::c_int, from: &Path, to: &Path, flag: libc::c_uint) -> io::Result<()> {
-    rename_at(dir, &cstring(from)?, dir, &cstring(to)?, flag)
-}
-
-/// `renameat2` of `from` in the folder `fd` to `to` in the folder `td`, with names made before the last check.
+/// text. The names come from before the last check.
 pub fn rename_at(fd: i32, from: &std::ffi::CStr, td: i32, to: &std::ffi::CStr, flag: u32) -> io::Result<()> {
     let (fd, td) = (libc::c_long::from(fd), libc::c_long::from(td));
     // SAFETY: both names are C strings that live to the end of the call, and `fd` and `td` are descriptors or AT_FDCWD.
@@ -183,11 +225,11 @@ pub(crate) fn no_flag(e: io::Error, what: &str) -> io::Error {
     }
 }
 
-/// Removes the file `name` in the folder `dir`, with no link follow, and gives the error of the removal.
-pub(crate) fn unlink_at(dir: libc::c_int, name: &Path) -> io::Result<()> {
+/// Removes the file `name` in the folder `dir`, with no link follow, or with `AT_REMOVEDIR` the empty folder `name`.
+pub(crate) fn unlink_at(dir: libc::c_int, name: &Path, flag: libc::c_int) -> io::Result<()> {
     let name = cstring(name)?;
     // SAFETY: `name` is a C string that lives to the end of the call, and `dir` is an open descriptor.
-    if unsafe { libc::unlinkat(dir, name.as_ptr(), 0) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    if unsafe { libc::unlinkat(dir, name.as_ptr(), flag) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// The path that opens the file of the descriptor `f` again, also for an `O_PATH` handle.
@@ -210,7 +252,13 @@ pub(crate) fn here(path: &Path, follow: bool) -> io::Result<fs::File> {
 
 /// The device and inode number of the file or folder at `path`, without following symlinks.
 pub fn id_of(path: &Path) -> Option<Id> {
-    here(path, false).and_then(|f| ident(&f)).ok().map(|i| (i.0, i.1))
+    id_at(libc::AT_FDCWD, path)
+}
+
+/// As `id_of`, for `name` in the folder `dir`.
+#[inline(never)]
+pub(crate) fn id_at(dir: libc::c_int, name: &Path) -> Option<Id> {
+    Some(facts(&open_at(dir, name, libc::O_PATH | libc::O_NOFOLLOW).ok()?).ok()?.id)
 }
 
 /// `openat` via libc so `O_PATH` is always preserved. A new file gets mode 600.

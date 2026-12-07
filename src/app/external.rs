@@ -348,6 +348,19 @@ mod imp {
         }
     }
 
+    /// Starts `opener`, or `xdg-open` when no `PATH` folder has `opener`. An opener that is installed but cannot start
+    /// gives its error, and `xdg-open` does not run. Gives the child and the program that ran.
+    pub(crate) fn spawn_opener(
+        opener: (&'static str, &'static [&'static str]),
+        command: &dyn Fn((&'static str, &'static [&'static str])) -> io::Result<crate::spawn::Command>,
+    ) -> io::Result<(crate::spawn::Child, &'static str)> {
+        match command(opener)?.spawn_found()? {
+            Some(child) => Ok((child, opener.0)),
+            None if opener.0 != "xdg-open" => Ok((command(("xdg-open", &[]))?.spawn()?, "xdg-open")),
+            None => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+        }
+    }
+
     /// Opens `target` with `program`, and with `xdg-open` when `program` is not installed. Holds `target._pin` alive
     /// across `spawn()` so the verified inode cannot be recycled before `pre_exec` re-checks it. Gives the program that ran.
     pub(super) fn launch_external(
@@ -380,22 +393,15 @@ mod imp {
             let Some(slot) = reaper.reserve(MAX_EXTERNAL_CHILDREN) else {
                 return Err(io::Error::other("too many external programs running"));
             };
-            let mut active = (program, args);
-            let child = match external_command(target, active)?.spawn() {
-                Err(e) if program != "xdg-open" && e.kind() == io::ErrorKind::NotFound => {
-                    active = ("xdg-open", &[]);
-                    external_command(target, active)?.spawn()?
-                }
-                other => other?,
-            };
+            let (child, ran) = spawn_opener((program, args), &|opener| external_command(target, opener))?;
             slot.commit(child);
-            Ok(active.0)
+            Ok(ran)
         }
     }
 } // mod imp
 
 #[cfg(all(test, feature = "desktop"))]
-pub(crate) use imp::{EXTERNAL_OPENED, ExternalReaper, check_external_target, external_command};
+pub(crate) use imp::{EXTERNAL_OPENED, ExternalReaper, check_external_target, external_command, spawn_opener};
 
 impl App {
     /// Alt-O: opens the active file or selected tree item with the system external opener.

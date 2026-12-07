@@ -216,7 +216,7 @@ fn a_save_over_a_fifo_does_not_block_a_setgid_mode_stays_and_a_chmod_warns() {
     open_file(&mut app, "a.rs");
     type_text(&mut app, "x");
     fs::remove_file(root.join("a.rs")).unwrap();
-    assert!(std::process::Command::new("mkfifo").arg(root.join("a.rs")).status().unwrap().success());
+    assert!(cmd_status(std::process::Command::new("mkfifo").arg(root.join("a.rs"))).unwrap().success());
     ctrl(&mut app, 's');
     assert!(
         matches!(app.prompt, Some(Prompt::Overwrite(Then::Stay, ..))),
@@ -392,7 +392,7 @@ fn a_long_field_shows_the_same_end_as_a_cut_of_one_character_at_a_time() {
     // the field finds the part that shows in one pass from the end.
     let old = |s: &str, room: usize| {
         let mut head = s.to_string();
-        while unicode_width::UnicodeWidthStr::width(head.as_str()) > room && !head.is_empty() {
+        while crate::width_table::str_width(head.as_str()) > room && !head.is_empty() {
             head.remove(0);
         }
         head

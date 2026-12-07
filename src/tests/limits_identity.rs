@@ -199,8 +199,9 @@ fn delete_f2_and_ctrl_n_refuse_an_item_that_changed_after_frn_listed_it() {
 
 #[test]
 fn delete_checks_the_item_after_each_record_and_after_the_move() {
-    // C10 T3, T4 and T5: the item changes at the gate after the record, or before the move. In T4 the first move
-    // finds a.rs in `files`, so the second record is checked too. In case 6 another program puts a record at the name.
+    // C10 T3, T4 and T5: the item changes at the gate after the record, or before the move. In T4 another program takes
+    // `files/a.rs`, so frn stops. In case 6 another program puts its record at the name. frn removes no record, and the
+    // notice names the slot.
     for (case, gate) in [(3, ".frn-check"), (4, ".frn-move"), (5, ".frn-move"), (6, ".frn-check")] {
         let root = fixture(&format!("c10trash{case}"));
         let (mut app, trash) = trash_app(&root);
@@ -219,16 +220,15 @@ fn delete_checks_the_item_after_each_record_and_after_the_move() {
             swap(&file);
         });
         let count = |dir: &str| fs::read_dir(trash.join(dir)).unwrap().count();
-        if case == 5 {
-            assert_eq!(msg(&app), "moved a.rs to the Trash, but frn could not verify the item there");
-            assert_eq!(fs::read_to_string(trash.join("files/a.rs")).unwrap(), "other");
-            assert!(fs::read_to_string(&info).unwrap().contains(record));
-        } else {
-            assert_eq!(msg(&app), "frn did not move a.rs to the Trash: it changed after frn listed it");
-            assert_eq!(fs::read_to_string(&file).unwrap(), "other");
-            assert_eq!((count("files"), count("info")), (usize::from(case == 4), usize::from(case == 6)), "T{case}");
-            assert!(case != 6 || fs::read_to_string(&info).unwrap() == "theirs", "the other record stays");
-        }
+        let why = match case {
+            4 => "cannot delete a.rs: another program took its place in the Trash",
+            5 => "moved a.rs to the Trash, but frn could not verify the item there",
+            _ => "frn did not move a.rs to the Trash: it changed after frn listed it",
+        };
+        assert_eq!(msg(&app), format!("{why} (see a.rs in the Trash)"));
+        assert_eq!((count("files"), count("info")), (usize::from(matches!(case, 4 | 5)), 1), "T{case}");
+        assert_eq!(fs::read_to_string(&info).unwrap().contains(record), case != 6, "each record stays");
+        assert_eq!(fs::read_to_string(if case == 5 { trash.join("files/a.rs") } else { file }).unwrap(), "other");
         assert_eq!(fs::read_to_string(root.join("a.rs.old")).unwrap(), "fn main() {}\n");
     }
 }
@@ -259,7 +259,11 @@ fn an_action_stays_in_the_folder_that_it_checked_when_the_folder_moves() {
             }
         });
         let (text, at) = match case {
-            'a' => ("inner.md moved to the Trash", trash.join("files/inner.md")),
+            // The record names A/inner.md, and the item came from A.moved.
+            'a' => (
+                "moved inner.md to the Trash, but frn could not verify the item there (see inner.md in the Trash)",
+                trash.join("files/inner.md"),
+            ),
             'b' => ("renamed inner.md to x.md, but frn could not verify the item at A/x.md", moved.join("x.md")),
             _ => (
                 "made new.md, but frn could not verify the item at A/new.md, so it does not open it",

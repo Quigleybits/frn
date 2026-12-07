@@ -296,7 +296,7 @@ impl Row {
 }
 
 #[inline(never)]
-fn fold(name: &str) -> Option<String> {
+pub(crate) fn fold(name: &str) -> Option<String> {
     if name.is_ascii() {
         return name.bytes().any(|b| b.is_ascii_uppercase()).then(|| name.to_ascii_lowercase());
     }
@@ -312,7 +312,7 @@ fn fold(name: &str) -> Option<String> {
 
 #[inline(never)]
 fn clean_opt(name: &str) -> Option<String> {
-    if name.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+    if crate::simd::printable(name.as_bytes()) == name.len() {
         return None;
     }
     let cleaned = crate::text::clean(name);
@@ -566,7 +566,7 @@ pub fn key_at(dir: RawFd, name: &Path, follow: bool) -> io::Result<(Key, u32)> {
     /// `struct file_handle` with room for 128 bytes, the most that a handle holds.
     #[repr(C)]
     struct Handle(libc::c_uint, libc::c_int, [u8; 128]);
-    let c = std::ffi::CString::new(name.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
+    let c = crate::fsio::cstring(name)?;
     let empty = if name.as_os_str().is_empty() { libc::AT_EMPTY_PATH } else { 0 };
     let mask = libc::STATX_TYPE | libc::STATX_INO;
     // SAFETY: statx is plain data, and all zero bytes is a valid value.
@@ -1510,7 +1510,7 @@ impl<'a> Filter<'a> {
 
     fn matches(&self, mut rest: &str) -> bool {
         for &part in &self.parts {
-            let Some(i) = rest.find(part) else { return false };
+            let Some(i) = crate::simd::find(rest, part) else { return false };
             rest = &rest[i + part.len()..];
         }
         true

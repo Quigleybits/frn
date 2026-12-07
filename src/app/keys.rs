@@ -454,7 +454,16 @@ impl App {
     pub(super) fn go_path(&mut self, text: String, path: &str, at: Option<Pos>) {
         let (tx, rx) = slow::once();
         let path = pathbar::expand(path, &self.tree.root);
-        slow::spawn(&path.clone(), move || tx.send(canon_start_target(&path)));
+        slow::spawn(&path.clone(), move || {
+            let got = match canon_start_target(&path) {
+                Err(StartErr::Missing(e)) => match pathbar::resolve_ci_path(&path) {
+                    Some(resolved) => canon_start_target(&resolved),
+                    None => Err(StartErr::Missing(e)),
+                },
+                other => other,
+            };
+            tx.send(got);
+        });
         match rx.recv_timeout(self.go_until.saturating_duration_since(Instant::now())) {
             Ok(got) => self.went(&text, got, true, at),
             Err(_) => {
@@ -575,7 +584,7 @@ impl App {
             }
             (Prompt::Delete(path, id), KeyCode::Enter) if plain => match check(id, self.tree.listed(&path)) {
                 Ok(id) => self.delete(path, id),
-                Err(e) => self.trashed(&path, Err(e), None),
+                Err(e) => self.trashed(&path, Err(e), None, None),
             },
             (prompt, _) => {
                 self.prompt = Some(prompt);
@@ -748,7 +757,10 @@ impl App {
                 if let Some(path) =
                     selected.as_ref().map(|s| &s.0).or(self.tree.root_selected.then_some(&self.tree.root))
                 {
-                    self.copy_full_path(pathbar::shown(path));
+                    match self.path_now(path) {
+                        Some(path) => self.copy_full_path(pathbar::shown(&path)),
+                        None => self.bad("not copied: frn cannot tell where the folder is now"),
+                    }
                 }
                 return;
             }

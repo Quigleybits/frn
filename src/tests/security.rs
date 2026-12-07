@@ -180,7 +180,7 @@ fn external_openers_hardening_and_reaper() {
     fs::write(root.join(".desktop"), "[Desktop Entry]\n").unwrap();
     fs::write(root.join(".directory"), "[Desktop Entry]\n").unwrap();
     fs::write(root.join(".DIRECTORY"), "[Desktop Entry]\n").unwrap();
-    assert!(std::process::Command::new("mkfifo").arg(root.join("pipe.fifo")).status().unwrap().success());
+    assert!(cmd_status(std::process::Command::new("mkfifo").arg(root.join("pipe.fifo"))).unwrap().success());
     let sock_path = root.join("s");
     let _sock = UnixListener::bind(&sock_path).unwrap();
     std::os::unix::fs::symlink(&outside_file, root.join("escape.txt")).unwrap();
@@ -291,6 +291,13 @@ fn external_openers_hardening_and_reaper() {
         !envs.iter().any(|(k, _)| k.as_encoded_bytes().starts_with(b"LD_")),
         "external_command must clear env and omit all LD_* variables: {envs:?}"
     );
+    // The opener gets the same PATH as the clipboard helpers: always set, with only absolute folders.
+    let path_of = |cmd: &crate::spawn::Command| {
+        cmd.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v).map(std::ffi::OsStr::to_os_string)
+    };
+    let path = path_of(&cmd).expect("external_command sets PATH");
+    assert!(std::env::split_paths(&path).all(|dir| dir.is_absolute()), "{path:?}");
+    assert_eq!(Some(path), path_of(&crate::clip::clip_cmd("wl-copy")));
     // Also verify a live spawned external_command sees zero LD_* variables in its actual environment.
     let env_out = app::external_command(&verified_a, ("/bin/sh", &["-c", "env", "--"]))
         .unwrap()
@@ -832,7 +839,7 @@ fn clip_cmd_size_cap_xattr_and_temp_retry() {
         assert!(!cmd.get_envs().any(|(k, _)| k.as_encoded_bytes().starts_with(b"LD_")));
         crate::clip::strip_ld_env_from(
             &mut cmd,
-            &[
+            [
                 (OsString::from("LD_PRELOAD"), OsString::from("/tmp/evil.so")),
                 (OsString::from("LD_LIBRARY_PATH"), OsString::from("/tmp/lib")),
                 (OsString::from("LD_AUDIT"), OsString::from("/tmp/audit.so")),
@@ -845,7 +852,8 @@ fn clip_cmd_size_cap_xattr_and_temp_retry() {
         for var in ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DEBUG", "LD_DEBUG_OUTPUT"] {
             assert!(!envs.iter().any(|(k, _)| *k == var), "strip_ld_env_from must omit {var}: {envs:?}");
         }
-        assert_eq!(envs, vec![(std::ffi::OsStr::new("HOME"), Some(std::ffi::OsStr::new("/home/u")))]);
+        let want = [("PATH", "/usr/bin:/bin"), ("HOME", "/home/u")].map(|(k, v)| (k.as_ref(), Some(v.as_ref())));
+        assert_eq!(envs, want, "an unset PATH gives the default");
 
         // 2. wl-copy byte cap matches preview::MAX_BYTES and CopyStatus carries the applicable limit string (NIT #1).
         assert!(!crate::clip::wl_copy_too_large(preview::MAX_BYTES as usize));
@@ -864,16 +872,141 @@ fn clip_cmd_size_cap_xattr_and_temp_retry() {
     assert_eq!(full[4], 0, "sentinel NUL written at buf[n]");
     assert_eq!(app::xattr_names(&mut full, 5), None, "n >= buf.len() must fail closed");
 
-    // 4. create_save_temp retries past an existing `.frn-{pid}-{nanos}~` without modifying it.
+    // 4. The private folder of a save retries past an existing `.frn-{pid}-{nanos}~` without modifying it.
     let root = fs::canonicalize(fixture("clip-xattr-retry")).unwrap();
     let dir_fd = app::here(&root, true).unwrap();
     let (pid, nanos) = (4242u32, 999u32);
     let pre = root.join(format!(".frn-{pid}-{nanos}~"));
     fs::write(&pre, "existing-sentinel").unwrap();
-    let (created_name, _file) = app::create_save_temp(&dir_fd, pid, nanos).unwrap();
-    assert_ne!(created_name, format!(".frn-{pid}-{nanos}~"), "must retry past EEXIST");
+    let stage = app::Stage::new(&dir_fd, pid, nanos).unwrap();
+    assert_ne!(root.join(&stage.name), pre, "must retry past EEXIST");
     assert_eq!(fs::read_to_string(&pre).unwrap(), "existing-sentinel", "pre-existing file untouched");
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn desktop_helpers_get_only_absolute_path_folders() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+    let mut cmd = crate::clip::clip_cmd("wl-copy");
+    for (path, want) in [
+        (&b"/usr/local/bin:/usr/bin"[..], &b"/usr/local/bin:/usr/bin"[..]),
+        (b".:/usr/bin:./bin:bin:../x:~/bin", b"/usr/bin"),
+        (b":/opt/a::/usr/bin:", b"/opt/a:/usr/bin"),
+        (b"/opt/\xff:rel\xff:/bin", b"/opt/\xff:/bin"),
+        (b"/b:/a:rel:/b:/a", b"/b:/a:/b:/a"),
+        (b"", b"/usr/bin:/bin"),
+        (b":::", b"/usr/bin:/bin"),
+        (b".:bin:./x", b"/usr/bin:/bin"),
+    ] {
+        let vars = [("PATH", OsStr::from_bytes(path)), ("MANPATH", "rel:".as_ref()), ("LD_PRELOAD", "x".as_ref())];
+        crate::clip::strip_ld_env_from(&mut cmd, vars.map(|(k, v)| (OsString::from(k), v.to_os_string())));
+        let want = [("PATH".as_ref(), Some(OsStr::from_bytes(want))), ("MANPATH".as_ref(), Some("rel:".as_ref()))];
+        assert_eq!(cmd.get_envs().collect::<Vec<_>>(), want, "{:?}", OsStr::from_bytes(path));
+    }
+    let mut check = |vars: &[(&str, &str)], want: &[(&str, &str)]| {
+        crate::clip::strip_ld_env_from(&mut cmd, vars.iter().map(|&(k, v)| (k.into(), v.into())));
+        let got: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap())).collect();
+        assert_eq!(got, want, "{vars:?}");
+    };
+    check(&[], &[("PATH", "/usr/bin:/bin")]);
+    check(&[("PATH", "/a:rel"), ("PATH", "rel:/b")], &[("PATH", "/b")]);
+    check(&[("PATH", "/a"), ("PATH", "rel")], &[("PATH", "/usr/bin:/bin")]);
+    check(&[("path", "rel:/a")], &[("PATH", "/usr/bin:/bin"), ("path", "rel:/a")]);
+}
+
+/// A program that is in `PATH` but cannot run keeps its errno, wherever it is. Only a program that no folder has is a
+/// miss.
+#[cfg(feature = "desktop")]
+#[test]
+fn path_lookup_keeps_permission_denied_for_a_program_that_cannot_run() {
+    use crate::spawn::{Command, Stdio};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = private_dir("path-eacces");
+    let names = ["plain", "folder", "empty", "looped", "closed", "gone", "dangling", "through", "good"];
+    let dirs = names.map(|name| root.join(name));
+    let [plain, folder, empty, looped, closed, gone, dangling, through, good] = &dirs;
+    for dir in [plain, &folder.join("omacut"), empty, looped, closed, dangling, through, good] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(plain.join("omacut"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(plain.join("omacut"), fs::Permissions::from_mode(0o644)).unwrap();
+    symlink("omacut", looped.join("omacut")).unwrap();
+    symlink(gone, dangling.join("omacut")).unwrap();
+    symlink(plain.join("omacut/below"), through.join("omacut")).unwrap();
+    symlink("/bin/sh", good.join("omacut")).unwrap();
+    fs::set_permissions(closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // `Ok(false)` is a miss.
+    let found = |dirs: &[&PathBuf]| {
+        let mut cmd = Command::new("omacut");
+        crate::clip::strip_ld_env_from(&mut cmd, [("PATH".into(), std::env::join_paths(dirs).unwrap())]);
+        let child = cmd.stdin(Stdio::null()).spawn_found().map_err(|e| e.raw_os_error())?;
+        Ok(child.map(|mut child| child.wait().unwrap()).is_some())
+    };
+    let denied = Err(Some(libc::EACCES));
+    assert_eq!(found(&[plain]), denied, "a 0644 file");
+    assert_eq!(found(&[folder]), denied, "a folder with the name of the program");
+    assert_eq!(found(&[plain, empty]), denied, "a later folder does not have it");
+    assert_eq!(found(&[empty, gone, plain]), denied, "an earlier folder does not have it");
+    // Root can search each folder, and this one is empty.
+    let locked = fs::metadata(closed.join("omacut")).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    assert_eq!(found(&[closed]), if locked { denied } else { Ok(false) }, "a PATH folder of mode 0000");
+    assert_eq!(found(&[looped, empty]), Err(Some(libc::ELOOP)), "a symlink loop");
+    assert_eq!(found(&[looped, plain]), Err(Some(libc::ELOOP)), "the first error stays");
+    assert_eq!(found(&[dangling, empty]), Err(Some(libc::ENOENT)), "a dangling symlink");
+    assert_eq!(found(&[empty, through]), Err(Some(libc::ENOTDIR)), "a symlink to a place below a file");
+    assert_eq!(found(&[dangling, through, plain, good]), Ok(true), "a later program that can run wins");
+    assert_eq!(found(&[empty, gone, &plain.join("omacut")]), Ok(false), "control: no folder has it");
+    fs::set_permissions(closed, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn xdg_open_runs_only_when_the_launcher_is_not_installed() {
+    use crate::spawn::{Command, Stdio};
+    use std::os::unix::fs::symlink;
+    let root = private_dir("opener-fallback");
+    let dirs = ["none", "xdg", "good", "broken", "plain", "dangling"].map(|name| root.join(name));
+    let [none, xdg, good, broken, plain, dangling] = &dirs;
+    for dir in &dirs {
+        fs::create_dir(dir).unwrap();
+    }
+    // A shell with no arguments and an empty stdin ends at once with status 0.
+    symlink("/bin/sh", xdg.join("xdg-open")).unwrap();
+    symlink("/bin/sh", good.join("omacut")).unwrap();
+    symlink(root.join("gone"), dangling.join("omacut")).unwrap();
+    for (dir, text, mode) in [(broken, "#!/nonexistent-frn-interp\n", 0o755), (plain, "#!/bin/sh\n", 0o644)] {
+        write_exec(&dir.join("omacut"), text, mode);
+    }
+    // The program that ran or the errno, and each program that frn tried.
+    let open_with = |opener, dirs: &[&PathBuf]| {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let got = app::spawn_opener((opener, &[]), &|(program, args)| {
+            tried.borrow_mut().push(program);
+            let mut cmd = Command::new(program);
+            crate::clip::strip_ld_env_from(&mut cmd, [("PATH".into(), std::env::join_paths(dirs).unwrap())]);
+            cmd.args(args).stdin(Stdio::null());
+            Ok(cmd)
+        });
+        let got = got.map(|(mut child, ran)| {
+            assert!(child.wait().unwrap().success());
+            ran
+        });
+        (got.map_err(|e| e.raw_os_error()), tried.into_inner())
+    };
+    let open = |dirs: &[&PathBuf]| open_with("omacut", dirs);
+    assert_eq!(open(&[good, xdg]), (Ok("omacut"), vec!["omacut"]));
+    assert_eq!(open(&[none, xdg]), (Ok("xdg-open"), vec!["omacut", "xdg-open"]), "not installed");
+    assert_eq!(open(&[broken, xdg]), (Err(Some(libc::ENOENT)), vec!["omacut"]), "its interpreter is missing");
+    assert_eq!(open(&[plain, xdg]), (Err(Some(libc::EACCES)), vec!["omacut"]), "not executable");
+    assert_eq!(open(&[dangling, xdg]), (Err(Some(libc::ENOENT)), vec!["omacut"]), "a dangling symlink");
+    assert_eq!(open(&[dangling, good, xdg]), (Ok("omacut"), vec!["omacut"]), "a later folder has it");
+    assert_eq!(open(&[none]), (Err(Some(libc::ENOENT)), vec!["omacut", "xdg-open"]), "neither is installed");
+    assert_eq!(open_with("xdg-open", &[xdg]), (Ok("xdg-open"), vec!["xdg-open"]));
+    assert_eq!(open_with("xdg-open", &[none]), (Err(Some(libc::ENOENT)), vec!["xdg-open"]), "no second try");
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -932,34 +1065,30 @@ fn duplicate_write_cwd_cpr_drop_and_frn_cd() {
     // 3. contrib/frn-cd.sh passes bash -n, handles `-`, cleans up tmp, AND preserves caller INT/TERM/HUP traps
     //    across both error and success exits in an isolated bash subprocess.
     let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("contrib/frn-cd.sh");
-    assert!(std::process::Command::new("bash").arg("-n").arg(&script_path).status().unwrap().success());
+    assert!(cmd_status(std::process::Command::new("bash").arg("-n").arg(&script_path)).unwrap().success());
     let work = fs::canonicalize(fixture("frncd-shell")).unwrap();
     let dash_dir = work.join("-");
     fs::create_dir(&dash_dir).unwrap();
     let mock_bin = work.join("bin");
     fs::create_dir(&mock_bin).unwrap();
     let mock_frn = mock_bin.join("frn");
-    fs::write(
+    write_exec(
         &mock_frn,
         "#!/bin/sh\nif [ -n \"${FRN_LAUNCHED:-}\" ]; then printf '%s' \"$2\" > \"$FRN_LAUNCHED\"; fi\nif [ \"$3\" = --version ]; then echo 'frn test-version'; exit 0; fi\nif [ \"$3\" = fail ]; then exit 42; fi\nif [ \"$3\" = slow ]; then printf '%s' \"$2\" > \"$TMP_SEEN\"; sleep 0.3; exit 0; fi\nprintf '%s' \"$3\" > \"$2\"\n",
-    )
-    .unwrap();
+        0o755,
+    );
     let mock_rm = mock_bin.join("rm");
-    fs::write(
+    write_exec(
         &mock_rm,
         "#!/bin/sh\nif [ -n \"${RM_LOG:-}\" ]; then printf '%s\\n' \"$*\" >> \"$RM_LOG\"; fi\nif [ -n \"${KILL_INSIDE_RM:-}\" ] && [ ! -e \"$KILL_INSIDE_RM\" ]; then : > \"$KILL_INSIDE_RM\"; kill -TERM \"$TARGET_PID\"; fi\nif [ -n \"${PG_KILL_IN_RM:-}\" ] && [ ! -e \"$PG_KILL_IN_RM\" ]; then : > \"$PG_KILL_IN_RM\"; kill -TERM -- -\"$PG_TARGET\"; sleep 0.05; fi\nif [ -n \"${RM_FAIL_CODE:-}\" ]; then /bin/rm \"$@\"; exit \"$RM_FAIL_CODE\"; fi\nexec /bin/rm \"$@\"\n",
-    )
-    .unwrap();
+        0o755,
+    );
     let mock_mktemp = mock_bin.join("mktemp");
-    fs::write(
+    write_exec(
         &mock_mktemp,
         "#!/bin/sh\nout=$(/bin/mktemp \"$@\") || exit $?\nif [ -n \"${MKTEMP_LOG:-}\" ]; then printf '%s\\n' \"$out\" >> \"$MKTEMP_LOG\"; fi\nif [ -n \"${PG_KILL_IN_MKTEMP:-}\" ]; then kill -TERM -- -\"$PG_TARGET\"; sleep 0.05; fi\nprintf '%s\\n' \"$out\"\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    for p in [&mock_frn, &mock_rm, &mock_mktemp] {
-        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        0o755,
+    );
 
     let parent_hit = work.join("parent_hit");
     let tmp_seen = work.join("tmp_seen");
@@ -1263,7 +1392,7 @@ td_j=$(cat "{work}/mk_j.log")
             Ok(())
         });
     }
-    let st = bash_cmd.status().unwrap();
+    let st = cmd_status(&mut bash_cmd).unwrap();
     assert!(st.success(), "frn-cd.sh isolated bash trap/dash test failed with status {st}");
     let _ = fs::remove_dir_all(&work);
 }
@@ -2105,17 +2234,9 @@ fn save_conflict_recovery_rechecks_beneath() {
     assert!(r11_wait_held(&after_gate), "save must pause at .frn-after right after RENAME_EXCHANGE");
 
     // Mutate the swapped-out temp file so the post-swap `after` check sees a conflict (`!clean`), then move `sub`
-    // outside the pinned root before conflict recovery attempts `rename2(..., ".frn-conflict-1")`.
-    let tmp = fs::read_dir(&sub)
-        .unwrap()
-        .flatten()
-        .find(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n.starts_with(".frn-") && n.ends_with('~')
-        })
-        .expect("temp file must hold old file after RENAME_EXCHANGE")
-        .path();
-    fs::write(&tmp, "external-write-during-save\n").unwrap();
+    // outside the pinned root before conflict recovery renames it to `.frn-conflict-1`.
+    let tmp = staged(&sub).pop().expect("the private folder must hold the old file after RENAME_EXCHANGE");
+    fs::write(sub.join(&tmp), "external-write-during-save\n").unwrap();
     let escaped = outside.join("escaped-sub");
     fs::rename(&sub, &escaped).unwrap();
     release(&after_gate);
@@ -2125,7 +2246,7 @@ fn save_conflict_recovery_rechecks_beneath() {
         !escaped.join("a.txt.frn-conflict-1").exists(),
         "conflict recovery rename must abort when parent moved outside pinned root"
     );
-    let retained = escaped.join(tmp.file_name().unwrap());
+    let retained = escaped.join(&tmp);
     assert!(retained.exists(), "existing temp file name must be retained when recovery aborts");
     assert_eq!(fs::read_to_string(&retained).unwrap(), "external-write-during-save\n");
 

@@ -559,12 +559,13 @@ fn a_root_below_the_repo_top_gets_its_marks_from_the_git_prefix() {
     }
     let _ = fs::remove_dir_all(root.join(".git"));
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(["-c", "user.name=frn", "-c", "user.email=frn@example.invalid", "-c", "init.defaultBranch=main"])
-            .args(args)
-            .current_dir(&root)
-            .output()
-            .is_ok_and(|o| o.status.success())
+        cmd_output(
+            std::process::Command::new("git")
+                .args(["-c", "user.name=frn", "-c", "user.email=frn@example.invalid", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .current_dir(&root),
+        )
+        .is_ok_and(|o| o.status.success())
     };
     if !git(&["init", "-q"]) {
         return no_repo_here("this test");
@@ -806,7 +807,7 @@ fn a_hangup_waits_for_a_write_in_place_and_then_lets_no_new_one_start() {
     ctrl(&mut app, 's');
     assert!(until(&mut app, |app| !app.saving()));
     assert_eq!(texts(), ("text\n".into(), "text\n".into()), "a write in place started after the gate closed");
-    let temp = temp_files(&root);
+    let temp = staged(&root);
     assert_eq!(temp.len(), 1, "the temporary file with the text stays");
     assert_eq!(fs::read_to_string(root.join(&temp[0])).unwrap(), "Ytext\n", "the temporary file has the whole text");
 }

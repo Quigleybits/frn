@@ -102,7 +102,9 @@ fn base64(bytes: &[u8]) -> String {
 mod linux {
     use super::CopyStatus;
     use crate::spawn::{Child, Command, Output, Stdio};
+    use std::ffi::{OsStr, OsString};
     use std::io::Write;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
     fn wayland() -> bool {
         std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -115,29 +117,43 @@ mod linux {
         len > MAX_WL_COPY_BYTES
     }
 
-    /// Clears `cmd`'s environment and copies every entry in `vars` except `LD_*` loader variables.
+    const DEFAULT_PATH: &str = "/usr/bin:/bin";
+
+    /// Clears `cmd`'s environment and copies every entry in `vars` except `LD_*` loader variables. `PATH` keeps only its
+    /// absolute folders, so neither frn nor a helper that looks up its own tools runs a program from a relative folder.
+    /// With no `PATH` in `vars`, the child gets `DEFAULT_PATH`, not the default of each helper.
     /// Using `env_clear()` + `env()` avoids pulling `Command::env_remove`'s `BTreeMap` removal paths into the binary
     /// and ensures no ambient `LD_*` variable can be inherited.
-    #[cfg(test)]
-    pub fn strip_ld_env_from(cmd: &mut Command, vars: &[(std::ffi::OsString, std::ffi::OsString)]) {
-        cmd.env_clear();
+    pub fn strip_ld_env_from(cmd: &mut Command, vars: impl IntoIterator<Item = (OsString, OsString)>) {
+        cmd.env_clear().env("PATH", DEFAULT_PATH);
         for (k, v) in vars {
             if !k.as_encoded_bytes().starts_with(b"LD_") {
+                let v = if k == "PATH" { absolute_dirs(&v) } else { v };
                 cmd.env(k, v);
             }
         }
+    }
+
+    /// The absolute folders of `path`, in order, or `DEFAULT_PATH` when it has none.
+    fn absolute_dirs(path: &OsStr) -> OsString {
+        let mut out = Vec::new();
+        for dir in path.as_bytes().split(|&b| b == b':').filter(|dir| dir.starts_with(b"/")) {
+            if !out.is_empty() {
+                out.push(b':');
+            }
+            out.extend_from_slice(dir);
+        }
+        if out.is_empty() {
+            return DEFAULT_PATH.into();
+        }
+        OsString::from_vec(out)
     }
 
     pub(crate) fn strip_ld_env(cmd: &mut Command) {
-        cmd.env_clear();
-        for (k, v) in std::env::vars_os() {
-            if !k.as_encoded_bytes().starts_with(b"LD_") {
-                cmd.env(k, v);
-            }
-        }
+        strip_ld_env_from(cmd, std::env::vars_os());
     }
 
-    /// Builds a `wl-copy`/`wl-paste` command with all `LD_*` loader variables stripped and a neutral working dir.
+    /// Builds a `wl-copy`/`wl-paste` command with the environment of `strip_ld_env_from` and a neutral working dir.
     pub fn clip_cmd(program: &str) -> Command {
         let mut cmd = Command::new(program);
         cmd.current_dir("/");

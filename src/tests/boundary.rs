@@ -510,7 +510,7 @@ fn r11_id_of(p: &Path) -> (u64, u64) {
 }
 
 fn mount_ns_available() -> bool {
-    match std::process::Command::new("unshare").args(["-r", "-m", "--", "true"]).output() {
+    match cmd_output(std::process::Command::new("unshare").args(["-r", "-m", "--", "true"])) {
         Ok(o) if o.status.success() => true,
         other => {
             #[cfg(feature = "git")]
@@ -557,7 +557,7 @@ fn self_bind_mount_alt_up() {
         let sub = PathBuf::from(sub_os);
         let parent = sub.parent().expect("parent").to_path_buf();
         assert!(
-            std::process::Command::new("mount").args(["--bind"]).arg(&parent).arg(&sub).status().unwrap().success(),
+            cmd_status(std::process::Command::new("mount").args(["--bind"]).arg(&parent).arg(&sub)).unwrap().success(),
             "mount --bind parent sub failed"
         );
         assert_eq!(r11_id_of(&sub), r11_id_of(&parent), "self-bind-mount child and parent must share exact (dev, ino)");
@@ -585,21 +585,22 @@ fn self_bind_mount_alt_up() {
     fs::create_dir_all(&sub).unwrap();
     let exe = std::env::current_exe().unwrap();
     let parent_ns = fs::read_link("/proc/thread-self/ns/mnt").expect("read parent mnt ns");
-    let out = std::process::Command::new("unshare")
-        .env("FRN_PARENT_MNT_NS", &parent_ns)
-        .args([
-            "-r",
-            "-m",
-            "--",
-            "sh",
-            "-c",
-            "FRN_SELF_BIND_MOUNT_DIR=\"$1\" \"$2\" --exact tests::boundary::self_bind_mount_alt_up --test-threads=1 --nocapture",
-            "--",
-        ])
-        .arg(&sub)
-        .arg(&exe)
-        .output()
-        .expect("spawn unshare -r -m");
+    let out = cmd_output(
+        std::process::Command::new("unshare")
+            .env("FRN_PARENT_MNT_NS", &parent_ns)
+            .args([
+                "-r",
+                "-m",
+                "--",
+                "sh",
+                "-c",
+                "FRN_SELF_BIND_MOUNT_DIR=\"$1\" \"$2\" --exact tests::boundary::self_bind_mount_alt_up --test-threads=1 --nocapture",
+                "--",
+            ])
+            .arg(&sub)
+            .arg(&exe),
+    )
+    .expect("spawn unshare -r -m");
     let _ = fs::remove_dir_all(&base);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -628,11 +629,11 @@ fn overmount_mnt_id_reselection() {
 
         // Bind-mount `dir` over itself (same pathname and `(dev, ino)`, DIFFERENT `mnt_id`) and mount `other` on `sub`.
         assert!(
-            std::process::Command::new("mount").args(["--bind"]).arg(&dir).arg(&dir).status().unwrap().success(),
+            cmd_status(std::process::Command::new("mount").args(["--bind"]).arg(&dir).arg(&dir)).unwrap().success(),
             "mount --bind dir dir failed"
         );
         assert!(
-            std::process::Command::new("mount").args(["--bind"]).arg(&other).arg(&sub).status().unwrap().success(),
+            cmd_status(std::process::Command::new("mount").args(["--bind"]).arg(&other).arg(&sub)).unwrap().success(),
             "mount --bind other sub failed"
         );
         assert_eq!(r11_id_of(&dir), orig_id, "overmounted dir shares exact (dev, ino)");
@@ -675,21 +676,22 @@ fn overmount_mnt_id_reselection() {
     fs::write(other.join("marker.txt"), "from-overmount\n").unwrap();
     let exe = std::env::current_exe().unwrap();
     let parent_ns = fs::read_link("/proc/thread-self/ns/mnt").expect("read parent mnt ns");
-    let out = std::process::Command::new("unshare")
-        .env("FRN_PARENT_MNT_NS", &parent_ns)
-        .args([
-            "-r",
-            "-m",
-            "--",
-            "sh",
-            "-c",
-            "FRN_OVERMOUNT_DIR=\"$1\" \"$2\" --exact tests::boundary::overmount_mnt_id_reselection --test-threads=1 --nocapture",
-            "--",
-        ])
-        .arg(&dir)
-        .arg(&exe)
-        .output()
-        .expect("spawn unshare -r -m");
+    let out = cmd_output(
+        std::process::Command::new("unshare")
+            .env("FRN_PARENT_MNT_NS", &parent_ns)
+            .args([
+                "-r",
+                "-m",
+                "--",
+                "sh",
+                "-c",
+                "FRN_OVERMOUNT_DIR=\"$1\" \"$2\" --exact tests::boundary::overmount_mnt_id_reselection --test-threads=1 --nocapture",
+                "--",
+            ])
+            .arg(&dir)
+            .arg(&exe),
+    )
+    .expect("spawn unshare -r -m");
     let _ = fs::remove_dir_all(&base);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -979,9 +981,9 @@ fn preview_cross_mount_prefix_spoof_refused() {
         // SAFETY: valid pipe arrays.
         assert_eq!(unsafe { libc::pipe(ready_pipe.as_mut_ptr()) }, 0);
         assert_eq!(unsafe { libc::pipe(done_pipe.as_mut_ptr()) }, 0);
-        // SAFETY: single-threaded child forks a short-lived mount-ns helper reaped by exact PID below.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0);
+        // SAFETY: forks a short-lived mount-ns helper through `crate::tests::fork()` (holding the fork gate
+        // `FORKS`/`SPAWN_LOCK` so it cannot race `write_exec` or deadlock `cmd_status` in the child); reaped below.
+        let pid = unsafe { fork() }.unwrap();
         if pid == 0 {
             let code = (|| -> i32 {
                 // SAFETY: closes unused ends and enters child's own mount namespace.
@@ -1004,11 +1006,7 @@ fn preview_cross_mount_prefix_spoof_refused() {
                 {
                     return 3;
                 }
-                let ok = std::process::Command::new("mount")
-                    .args(["--bind"])
-                    .arg(&outside)
-                    .arg(&root)
-                    .status()
+                let ok = cmd_status(std::process::Command::new("mount").args(["--bind"]).arg(&outside).arg(&root))
                     .is_ok_and(|s| s.success());
                 if !ok {
                     return 4;
@@ -1067,7 +1065,9 @@ fn preview_cross_mount_prefix_spoof_refused() {
         // Case 2: Bind-mount `outside` directly over `root` in this namespace -> preview refuses (`folder boundary changed`),
         // `beneath` returns `Replaced`, and `check_external_target` refuses `"folder boundary changed before launch"`.
         assert!(
-            std::process::Command::new("mount").args(["--bind"]).arg(&outside).arg(&root).status().unwrap().success()
+            cmd_status(std::process::Command::new("mount").args(["--bind"]).arg(&outside).arg(&root))
+                .unwrap()
+                .success()
         );
         let over_file = root.join("secret.txt");
         match preview::load_in_pin(&over_file, &orig_pin, 65536) {
@@ -1097,21 +1097,22 @@ fn preview_cross_mount_prefix_spoof_refused() {
     fs::write(outside.join("secret.txt"), "SUPER_SECRET\n").unwrap();
     let exe = std::env::current_exe().unwrap();
     let parent_ns = fs::read_link("/proc/thread-self/ns/mnt").expect("read parent mnt ns");
-    let out = std::process::Command::new("unshare")
-        .env("FRN_PARENT_MNT_NS", &parent_ns)
-        .args([
-            "-r",
-            "-m",
-            "--",
-            "sh",
-            "-c",
-            "FRN_CROSS_MOUNT_BASE=\"$1\" \"$2\" --exact tests::boundary::preview_cross_mount_prefix_spoof_refused --test-threads=1 --nocapture",
-            "--",
-        ])
-        .arg(&base)
-        .arg(&exe)
-        .output()
-        .expect("spawn unshare -r -m");
+    let out = cmd_output(
+        std::process::Command::new("unshare")
+            .env("FRN_PARENT_MNT_NS", &parent_ns)
+            .args([
+                "-r",
+                "-m",
+                "--",
+                "sh",
+                "-c",
+                "FRN_CROSS_MOUNT_BASE=\"$1\" \"$2\" --exact tests::boundary::preview_cross_mount_prefix_spoof_refused --test-threads=1 --nocapture",
+                "--",
+            ])
+            .arg(&base)
+            .arg(&exe),
+    )
+    .expect("spawn unshare -r -m");
     let _ = fs::remove_dir_all(&base);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(

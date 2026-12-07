@@ -20,6 +20,7 @@ use crate::syntax::Syntax;
 use crate::text::Wraps;
 use crate::trash;
 use crate::tree::{self, Key, Tree};
+use crate::writelock::{self, Own};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Write};

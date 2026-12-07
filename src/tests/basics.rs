@@ -926,11 +926,7 @@ fn a_repo_config_cannot_make_git_status_run_its_programs() {
     fs::remove_dir_all(root.join(".git")).unwrap();
     let git_in = |args: &[&str]| {
         let id = ["-c", "user.name=frn", "-c", "user.email=frn@example.invalid"];
-        std::process::Command::new("git")
-            .args(id)
-            .args(args)
-            .current_dir(&root)
-            .output()
+        cmd_output(std::process::Command::new("git").args(id).args(args).current_dir(&root))
             .is_ok_and(|o| o.status.success())
     };
     if !git_in(&["init", "-q"]) {

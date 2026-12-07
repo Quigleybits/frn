@@ -79,6 +79,7 @@ fn pathbar_tab_handles_ascii_and_unicode_prefixes() {
     let root = fixture("bar-tab-unicode");
     fs::create_dir_all(root.join("alpha_one")).unwrap();
     fs::create_dir_all(root.join("alpha_two")).unwrap();
+    fs::create_dir_all(root.join("AI_meetups")).unwrap();
     let mut bar = pathbar::Bar::new("al".into());
     bar.tab(&root);
     assert_eq!(bar.text(), "alpha_", "single common pass extends ASCII prefix");
@@ -87,14 +88,32 @@ fn pathbar_tab_handles_ascii_and_unicode_prefixes() {
     bar.tab(&root);
     assert_eq!(bar.text(), "alpha_two", "repeat Tab cycles");
 
-    // Unicode Kelvin sign U+212A stays distinct from ASCII 'k' on case-sensitive Linux filesystems.
+    let mut ci_prefix = pathbar::Bar::new("ai_m".into());
+    ci_prefix.tab(&root);
+    assert_eq!(ci_prefix.text(), "AI_meetups/", "case-insensitive prefix completes true on-disk casing");
+    let mut ci_exact = pathbar::Bar::new("ai_meetups".into());
+    ci_exact.tab(&root);
+    assert_eq!(ci_exact.text(), "AI_meetups/", "exact-length wrong-case Tab adopts on-disk casing");
+
+    // Unicode Kelvin sign U+212A folds to 'k' identically to tree::fold when no exact-case match exists,
+    // while exact-case `ke` prioritizes `kelvin_b`.
     let uni = fixture("bar-tab-kelvin");
     let k_dir = "\u{212a}elvin_a";
     let a_dir = "kelvin_b";
     if fs::create_dir_all(uni.join(k_dir)).is_ok() && fs::create_dir_all(uni.join(a_dir)).is_ok() {
-        let mut bar = pathbar::Bar::new("ke".into());
-        bar.tab(&uni);
-        assert_eq!(bar.text(), "kelvin_b/", "Linux stays case-sensitive");
+        let mut exact = pathbar::Bar::new("ke".into());
+        exact.tab(&uni);
+        assert_eq!(exact.text(), "kelvin_b/", "exact-case prefix takes priority over Unicode fold");
+
+        let mut common_ci = pathbar::Bar::new("KE".into());
+        common_ci.tab(&uni);
+        assert_eq!(common_ci.text(), "\u{212a}elvin_", "Unicode case-folding shares common prefix on CI fallback");
+
+        let mut cycle_ci = pathbar::Bar::new("KELVIN_".into());
+        cycle_ci.tab(&uni);
+        assert_eq!(cycle_ci.text(), k_dir, "CI fallback enters cycle at first sorted match");
+        cycle_ci.tab(&uni);
+        assert_eq!(cycle_ci.text(), a_dir, "repeat Tab cycles through ASCII match");
     }
     let _ = (fs::remove_dir_all(&root), fs::remove_dir_all(&uni));
 }
@@ -770,19 +789,20 @@ fn a_trash_that_other_users_can_reach_is_made_private_before_the_move() {
 fn a_trash_folder_that_stays_shared_after_the_mode_change_is_refused() {
     // vfat with `quiet` takes the mode change and keeps the mode, so frn checks the mode that it reads
     // again, and refuses a folder that other users can still open.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `geteuid` only reads the id of this process.
-    st.st_uid = unsafe { libc::geteuid() };
-    st.st_mode = libc::S_IFDIR | 0o755;
-    let path = std::path::Path::new("/mnt/usb/.Trash-1000");
-    assert!(crate::trash::verify_private(&st, path, false).is_ok(), "before the change the mode is not checked");
-    let err = crate::trash::verify_private(&st, path, true).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-    assert!(err.to_string().contains("keeps mode 755"), "{err}");
-    st.st_mode = libc::S_IFDIR | 0o700;
-    assert!(crate::trash::verify_private(&st, path, true).is_ok());
-    st.st_uid += 1;
-    assert!(crate::trash::verify_private(&st, path, false).is_err(), "another user's folder");
+    let me = unsafe { libc::geteuid() };
+    let verify = |uid, mode, repaired| {
+        let path = std::path::Path::new("/mnt/usb/.Trash-1000");
+        crate::trash::verify_private(uid, libc::S_IFDIR | mode, path, repaired)
+    };
+    assert!(verify(me, 0o755, false).is_ok(), "before the change the mode is not checked");
+    for mode in [0o755, 0o2700, 0o1700, 0o600] {
+        let err = verify(me, mode, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains(&format!("keeps mode {mode:o}")), "{err}");
+    }
+    assert!(verify(me, 0o700, true).is_ok());
+    assert!(verify(me + 1, 0o700, false).is_err(), "another user's folder");
 }
 
 #[test]
@@ -1306,6 +1326,391 @@ fn pending_preview_keeps_prior_content_cancels_stale_and_debounces_osc0_title() 
         assert!(app.view.is_none());
         assert_eq!(app.doc.as_ref().unwrap().path, root.join("a.rs"));
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pathbar_strip_prefix_ci_and_resolve_ci_path() {
+    assert_eq!(pathbar::strip_prefix_ci("AI_meetups", ""), Some("AI_meetups"));
+    assert_eq!(pathbar::strip_prefix_ci("AI_meetups", "ai_m"), Some("eetups"));
+    assert_eq!(pathbar::strip_prefix_ci("AI_meetups", "ai_meetups"), Some(""));
+    assert_eq!(pathbar::strip_prefix_ci("AI_meetups", "ai_meetups_x"), None);
+    assert_eq!(pathbar::strip_prefix_ci("Über", "üb"), Some("er"));
+    assert_eq!(pathbar::strip_prefix_ci("ÜBER", "über"), Some(""));
+    assert_eq!(pathbar::strip_prefix_ci("İnfo", "İ"), Some("nfo"));
+    assert_eq!(pathbar::strip_prefix_ci("İnfo", "i\u{0307}"), Some("nfo"));
+    assert_eq!(pathbar::strip_prefix_ci("i\u{0307}nfo", "İ"), Some("nfo"));
+    assert_eq!(pathbar::strip_prefix_ci("İnfo", "i"), None, "never panics or splits multi-char fold");
+    assert_eq!(pathbar::strip_prefix_ci("ẞeta", "ß"), Some("eta"));
+    assert_eq!(pathbar::strip_prefix_ci("ßeta", "ẞ"), Some("eta"));
+    assert_eq!(pathbar::strip_prefix_ci("Σigma", "ςi"), Some("gma"));
+    assert_eq!(pathbar::strip_prefix_ci("ςigma", "Σi"), Some("gma"));
+    assert_eq!(pathbar::strip_prefix_ci("\u{212a}elvin", "ke"), Some("lvin"));
+    assert_eq!(pathbar::strip_prefix_ci("kelvin", "\u{212a}e"), Some("lvin"));
+    assert_eq!(pathbar::strip_prefix_ci("k", "\u{212a}"), Some(""));
+
+    let root = fs::canonicalize(fixture("ci-resolve")).unwrap();
+    fs::create_dir_all(root.join("AI_meetups/SubDir")).unwrap();
+    fs::write(root.join("AI_meetups/SubDir/README.md"), "hello\n").unwrap();
+    fs::create_dir_all(root.join("Alpha")).unwrap();
+    fs::create_dir_all(root.join("alpha")).unwrap();
+    fs::write(root.join("alpha/Inner.txt"), "lower\n").unwrap();
+    fs::create_dir_all(root.join("Über")).unwrap();
+    fs::create_dir_all(root.join("\u{212a}elvin")).unwrap();
+
+    assert_eq!(pathbar::resolve_ci_path(Path::new("ai_meetups")), None, "relative path rejected");
+    assert_eq!(pathbar::resolve_ci_path(&root.join("AI_meetups")), None, "exact on-disk path returns None");
+    assert_eq!(
+        pathbar::resolve_ci_path(&root.join("ai_meetups/subdir/readme.md")),
+        Some(root.join("AI_meetups/SubDir/README.md")),
+        "multi-segment unique case-insensitive path resolves"
+    );
+    assert_eq!(
+        pathbar::resolve_ci_path(&root.join("alpha/inner.txt")),
+        Some(root.join("alpha/Inner.txt")),
+        "exact parent wins over case sibling"
+    );
+    assert_eq!(pathbar::resolve_ci_path(&root.join("ALPHA")), None, "ambiguous siblings never guessed");
+    assert_eq!(pathbar::resolve_ci_path(&root.join("ALPHA/inner.txt")), None, "ambiguous parent never guessed");
+    assert_eq!(pathbar::resolve_ci_path(&root.join("ai_meetups/missing")), None, "missing leaf returns None");
+    assert_eq!(pathbar::resolve_ci_path(&root.join("über")), Some(root.join("Über")));
+    assert_eq!(pathbar::resolve_ci_path(&root.join("KElvin")), Some(root.join("\u{212a}elvin")));
+
+    // `effective_base` preserves `~/` when under HOME, preserves relative form under root, and falls back to absolute.
+    let home = Path::new("/home/alice");
+    assert_eq!(
+        pathbar::effective_base("~/ai_meetups/", &root, Some(Path::new("/home/alice/AI_meetups")), Some(home)),
+        "~/AI_meetups/"
+    );
+    assert_eq!(
+        pathbar::effective_base("ai_meetups/", &root, Some(&root.join("AI_meetups")), Some(home)),
+        "AI_meetups/"
+    );
+    assert_eq!(
+        pathbar::effective_base("/other/ai_meetups/", &root, Some(Path::new("/other/AI_meetups")), Some(home)),
+        "/other/AI_meetups/"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pathbar_case_insensitive_hint_accept_tab_and_cycling() {
+    let root = fs::canonicalize(fixture("ci-pathbar-complete")).unwrap();
+    fs::create_dir_all(root.join("AI_meetups")).unwrap();
+    let mut app = App::new(root.clone());
+
+    // `ai_m`: dim hint "eetups", Right accepts true on-disk casing "AI_meetups/".
+    bar_type(&mut app, "ai_m");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "eetups");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(bar_text(&app), "AI_meetups/");
+    assert!(app.bar.as_ref().unwrap().hint.is_empty());
+
+    // `ai_m` + Tab -> "AI_meetups/".
+    bar_type(&mut app, "ai_m");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "AI_meetups/");
+
+    // Exact-length wrong-case `ai_meetups` has no dim tail; Tab adopts on-disk casing + "/".
+    bar_type(&mut app, "ai_meetups");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "AI_meetups/");
+    press(&mut app, KeyCode::Esc);
+
+    // Multi-match: `AI_meetups` + `AI_models`.
+    fs::create_dir_all(root.join("AI_models")).unwrap();
+    bar_type(&mut app, "ai");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "_meetups");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "AI_m");
+    for want in ["AI_meetups", "AI_models", "AI_meetups"] {
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(bar_text(&app), want);
+    }
+    press(&mut app, KeyCode::Esc);
+
+    // Multi-match with mixed-case siblings: `AI_meetups` + `ai_models`.
+    // Exact-case `ai` / `AI` win unambiguously; wrong-case `Ai` / `Ai_m` fall back to CI common prefix and cycling.
+    fs::remove_dir_all(root.join("AI_models")).unwrap();
+    fs::create_dir_all(root.join("ai_models")).unwrap();
+    bar_type(&mut app, "ai");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "_models");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "ai_models/");
+    bar_type(&mut app, "AI");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "_meetups");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "AI_meetups/");
+    bar_type(&mut app, "Ai");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "AI_m");
+    bar_type(&mut app, "Ai_m");
+    for want in ["AI_meetups", "ai_models", "AI_meetups"] {
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(bar_text(&app), want);
+    }
+
+    // Multi-match diverging right after `_`: `AI_meetups` + `ai_notes`.
+    fs::remove_dir_all(root.join("ai_models")).unwrap();
+    fs::create_dir_all(root.join("ai_notes")).unwrap();
+    bar_type(&mut app, "ai");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "ai_notes/");
+    bar_type(&mut app, "Ai");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "AI_");
+    bar_type(&mut app, "Ai_");
+    for want in ["AI_meetups", "ai_notes", "AI_meetups"] {
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(bar_text(&app), want);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pathbar_exact_case_prefix_priority_over_ci_fallback() {
+    let root = fs::canonicalize(fixture("ci-pathbar-exact-priority")).unwrap();
+    for dir in ["Work", "windows-rescue", "Projects", "project_workspaces", "Alpha", "alpha", "AI_meetups"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let mut app = App::new(root.clone());
+
+    // `[Work, windows-rescue]`: exact-case `W` -> `Work/`, `w` -> `windows-rescue/`, wrong-case `wo` -> `Work/`.
+    bar_type(&mut app, "W");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "ork");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(bar_text(&app), "Work/");
+    bar_type(&mut app, "W");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "Work/");
+    bar_type(&mut app, "w");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "indows-rescue");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "windows-rescue/");
+    bar_type(&mut app, "wo");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "rk");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(bar_text(&app), "Work/");
+
+    // `[Projects, project_workspaces]`: exact-case `Pro` -> `Projects/`, `pro` -> `project_workspaces/`.
+    bar_type(&mut app, "Pro");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "jects");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(bar_text(&app), "Projects/");
+    bar_type(&mut app, "Pro");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "Projects/");
+    bar_type(&mut app, "pro");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "ject_workspaces");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "project_workspaces/");
+    bar_type(&mut app, "project_W");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "orkspaces");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(bar_text(&app), "project_workspaces/");
+
+    // `[Alpha, alpha]`: exact-case `alpha` -> `alpha/`, `Alpha` -> `Alpha/`, `al` -> `alpha/`, `Al` -> `Alpha/`.
+    bar_type(&mut app, "alpha");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "alpha/");
+    bar_type(&mut app, "Alpha");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "Alpha/");
+    bar_type(&mut app, "al");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "pha");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(bar_text(&app), "alpha/");
+    bar_type(&mut app, "Al");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "pha");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "Alpha/");
+    bar_type(&mut app, "ALPHA");
+    for want in ["Alpha", "alpha", "Alpha"] {
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(bar_text(&app), want);
+    }
+
+    // Wrong-case fallback still works seamlessly when zero exact-case matches exist (`ai_m` / `ai_meetups`).
+    bar_type(&mut app, "ai_m");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "eetups");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(bar_text(&app), "AI_meetups/");
+    bar_type(&mut app, "ai_meetups");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "AI_meetups/");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pathbar_case_insensitive_multisegment_and_unicode() {
+    let root = fs::canonicalize(fixture("ci-pathbar-multi")).unwrap();
+    fs::create_dir_all(root.join("AI_meetups/SubDir")).unwrap();
+    fs::create_dir_all(root.join("Über")).unwrap();
+    fs::create_dir_all(root.join("İnfo")).unwrap();
+    let mut app = App::new(root.clone());
+
+    // Multi-segment wrong-case parent (relative): Right and Tab both repair parent casing.
+    bar_type(&mut app, "ai_meetups/su");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "bDir");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(bar_text(&app), "AI_meetups/SubDir/");
+
+    bar_type(&mut app, "ai_meetups/su");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "AI_meetups/SubDir/");
+
+    // Multi-segment wrong-case parent (absolute).
+    let abs_wrong = format!("{}/ai_meetups/su", pathbar::shown(&root));
+    let abs_want = format!("{}/AI_meetups/SubDir/", pathbar::shown(&root));
+    bar_type(&mut app, &abs_wrong);
+    assert_eq!(app.bar.as_ref().unwrap().hint, "bDir");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(bar_text(&app), abs_want);
+
+    bar_type(&mut app, &abs_wrong);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), abs_want);
+
+    // Unicode case-folding: `üb` / `über` -> `Über/`, `i\u{0307}n` -> `İnfo/`.
+    bar_type(&mut app, "üb");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "er");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(bar_text(&app), "Über/");
+
+    bar_type(&mut app, "über");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(bar_text(&app), "Über/");
+
+    bar_type(&mut app, "i\u{0307}n");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "fo");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(bar_text(&app), "İnfo/");
+
+    // Plain `i` must not panic or match `İnfo`.
+    bar_type(&mut app, "i");
+    assert_eq!(app.bar.as_ref().unwrap().hint, "");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pathbar_case_insensitive_enter_and_ambiguous_siblings() {
+    let root = fs::canonicalize(fixture("ci-pathbar-enter")).unwrap();
+    fs::create_dir_all(root.join("AI_meetups")).unwrap();
+    fs::write(root.join("AI_meetups/README.md"), "line one\nline two\nline three\n").unwrap();
+    fs::create_dir_all(root.join("Alpha/OnlyUpper")).unwrap();
+    fs::create_dir_all(root.join("alpha/OnlyLower")).unwrap();
+    fs::create_dir_all(root.join("Über")).unwrap();
+    let mut app = App::new(root.clone());
+
+    // Wrong-case unique folder opens the real on-disk folder.
+    bar_type(&mut app, "ai_meetups");
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.going.is_none() && a.bar.is_none()));
+    assert_eq!(app.tree.root, root.join("AI_meetups"));
+
+    // Navigate back to `root`, then open wrong-case nested file.
+    bar_type(&mut app, &pathbar::shown(&root));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.going.is_none() && a.tree.root == root));
+
+    bar_type(&mut app, "ai_meetups/readme.md");
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.going.is_none() && a.doc.is_some() && a.opening.is_none() && a.bar.is_none()));
+    assert_eq!(app.tree.root, root.join("AI_meetups"));
+    assert_eq!(app.doc.as_ref().unwrap().path, root.join("AI_meetups/README.md"));
+    assert_eq!((app.focus, cur(&app)), (Focus::Edit, Pos::new(0, 0)));
+
+    // Wrong-case nested file with `:line` falls through to `split_place` and opens at line 2.
+    bar_type(&mut app, &format!("{}/ai_meetups/readme.md:2", pathbar::shown(&root)));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.going.is_none() && a.opening.is_none() && a.bar.is_none()));
+    assert_eq!(app.doc.as_ref().unwrap().path, root.join("AI_meetups/README.md"));
+    assert_eq!((app.focus, cur(&app)), (Focus::Edit, Pos::new(1, 0)));
+
+    // Unicode folder via wrong case on Enter.
+    bar_type(&mut app, &format!("{}/über", pathbar::shown(&root)));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.going.is_none() && a.bar.is_none()));
+    assert_eq!(app.tree.root, root.join("Über"));
+
+    // Back to `root`: ambiguous case-only siblings (`Alpha` + `alpha`) MUST NOT be guessed on Enter.
+    bar_type(&mut app, &pathbar::shown(&root));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.going.is_none() && a.tree.root == root));
+
+    bar_type(&mut app, "ALPHA");
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.going.is_none()));
+    assert!(app.bar.is_some(), "ambiguous path must keep path bar open");
+    assert_eq!(app.tree.root, root, "ambiguous Enter must not switch root");
+    assert!(
+        app.msg.as_ref().is_some_and(|(m, t)| m.contains("cannot open the path") && *t == Tone::Bad),
+        "expected cannot open the path error, got {:?}",
+        app.msg
+    );
+
+    // Tab still cycles both ambiguous siblings cleanly.
+    bar_type(&mut app, "ALPHA");
+    for want in ["Alpha", "alpha", "Alpha"] {
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(bar_text(&app), want);
+    }
+
+    // Exact match still wins even when a case-only sibling exists.
+    bar_type(&mut app, "alpha");
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.going.is_none() && a.bar.is_none()));
+    assert_eq!(app.tree.root, root.join("alpha"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tree_filter_case_insensitive_flat_relative_wildcard_and_unicode() {
+    let root = fs::canonicalize(fixture("ci-tree-filter")).unwrap();
+    fs::create_dir_all(root.join("AI_meetups/SubDir")).unwrap();
+    fs::write(root.join("AI_meetups/SubDir/Notes.md"), "hi").unwrap();
+    fs::create_dir_all(root.join("Über")).unwrap();
+    fs::write(root.join("Über/Σigma.txt"), "hi").unwrap();
+
+    let mut tree = Tree::new(root.clone());
+    tree.select_root();
+
+    // Flat name filter: lowercase matches mixed-case folder.
+    tree.set_filter("ai_meetups".into());
+    wait_filter(&mut tree);
+    assert!(tree.rows.iter().any(|r| r.name == "AI_meetups"), "{:?}", names(&tree));
+
+    // Relative `/` path filter: lowercase matches nested mixed-case path.
+    tree.set_filter("ai_meetups/subdir/notes".into());
+    wait_filter(&mut tree);
+    assert_eq!(names(&tree), ["AI_meetups", "SubDir", "Notes.md"]);
+
+    // Wildcard `*` filter (both flat and relative `/`).
+    tree.set_filter("ai_*ps".into());
+    wait_filter(&mut tree);
+    assert_eq!(names(&tree), ["AI_meetups"]);
+
+    tree.set_filter("ai_*/sub*/*.md".into());
+    wait_filter(&mut tree);
+    assert_eq!(names(&tree), ["AI_meetups", "SubDir", "Notes.md"]);
+
+    // Unicode case-folding (umlaut and Greek final sigma).
+    tree.set_filter("über".into());
+    wait_filter(&mut tree);
+    assert!(tree.rows.iter().any(|r| r.name == "Über"), "{:?}", names(&tree));
+
+    tree.set_filter("ςigma".into());
+    wait_filter(&mut tree);
+    assert_eq!(names(&tree), ["Über", "Σigma.txt"]);
 
     let _ = fs::remove_dir_all(&root);
 }

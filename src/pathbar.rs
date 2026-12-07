@@ -31,10 +31,147 @@ pub fn expand(text: &str, root: &Path) -> PathBuf {
     }
 }
 
-/// The sorted names of the folders in `dir`. It runs on a reader thread. Only a link costs a stat.
-fn folders(dir: &Path) -> Vec<String> {
+#[inline]
+fn fold_char(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().map(|l| if l == 'ς' { 'σ' } else { l })
+}
+
+#[inline]
+fn next_folded(chars: &mut std::str::Chars<'_>, cur: &mut Option<std::char::ToLowercase>) -> Option<char> {
+    loop {
+        if let Some(it) = cur.as_mut()
+            && let Some(c) = it.next()
+        {
+            return Some(if c == 'ς' { 'σ' } else { c });
+        }
+        *cur = Some(chars.next()?.to_lowercase());
+    }
+}
+
+/// Case-insensitive prefix strip using the same Unicode folding as `tree::fold`.
+/// Returns the remaining suffix slice of `name` on match (never slices mid-character), streaming `partial` lazily
+/// with zero allocations so mismatched long inputs reject in O(1).
+pub(crate) fn strip_prefix_ci<'a>(name: &'a str, partial: &str) -> Option<&'a str> {
+    if partial.is_empty() {
+        return Some(name);
+    }
+    if partial.len() <= name.len() && name.is_ascii() && partial.is_ascii() {
+        return name[..partial.len()].eq_ignore_ascii_case(partial).then(|| &name[partial.len()..]);
+    }
+    let mut p_chars = partial.chars();
+    let mut p_cur = None;
+    let mut peek_p = next_folded(&mut p_chars, &mut p_cur);
+    for (at, c) in name.char_indices() {
+        for fc in fold_char(c) {
+            if peek_p != Some(fc) {
+                return None;
+            }
+            peek_p = next_folded(&mut p_chars, &mut p_cur);
+        }
+        if peek_p.is_none() {
+            return Some(&name[at + c.len_utf8()..]);
+        }
+    }
+    None
+}
+
+/// Resolves an absolute path that does not exist verbatim on disk by walking from `/` and resolving
+/// missing components case-insensitively (using `tree::fold`). Exact on-disk components always win;
+/// any component with 0 or >= 2 case-insensitive matches fails closed and returns `None`.
+pub(crate) fn resolve_ci_path(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut cur = PathBuf::new();
+    let mut changed = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(name) => {
+                let next = cur.join(name);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(_) => cur = next,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let want = name.to_str()?;
+                        let want_ascii = want.is_ascii();
+                        let want_folded = crate::tree::fold(want);
+                        let want_key = want_folded.as_deref().unwrap_or(want);
+                        let mut matched: Option<std::ffi::OsString> = None;
+                        for entry in std::fs::read_dir(&cur).ok()? {
+                            let Ok(entry) = entry else { continue };
+                            let ename = entry.file_name();
+                            let Some(s) = ename.to_str() else { continue };
+                            let hit = if want_ascii && s.is_ascii() {
+                                s.eq_ignore_ascii_case(want)
+                            } else {
+                                let fs = crate::tree::fold(s);
+                                fs.as_deref().unwrap_or(s) == want_key
+                            };
+                            if hit {
+                                if matched.is_some() {
+                                    return None;
+                                }
+                                matched = Some(ename);
+                            }
+                        }
+                        cur.push(matched?);
+                        changed = true;
+                    }
+                    Err(_) => return None,
+                }
+            }
+            other => cur.push(other),
+        }
+    }
+    (changed && cur != path).then_some(cur)
+}
+
+pub(crate) fn effective_base(base: &str, root: &Path, resolved: Option<&Path>, home: Option<&Path>) -> String {
+    let Some(resolved) = resolved else {
+        return base.to_string();
+    };
+    let trimmed = base.trim_start().trim_start_matches('"');
+    if let Some(rest) = trimmed.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/'))
+        && let Some(home) = home
+        && let Ok(rel) = resolved.strip_prefix(home)
+    {
+        return if rel.as_os_str().is_empty() {
+            "~/".to_string()
+        } else {
+            format!("~/{}/", shown(rel).trim_end_matches('/'))
+        };
+    }
+    if !trimmed.starts_with('/')
+        && let Ok(rel) = resolved.strip_prefix(root)
+    {
+        return if rel.as_os_str().is_empty() {
+            String::new()
+        } else {
+            format!("{}/", shown(rel).trim_end_matches('/'))
+        };
+    }
+    let s = shown(resolved);
+    if s.ends_with('/') { s } else { format!("{s}/") }
+}
+
+type DirEntries = (Option<PathBuf>, Vec<String>);
+
+/// The resolved folder (when `dir` matched case-insensitively) and the sorted names of the folders in it.
+/// It runs on a reader thread. Only a link costs a stat.
+fn folders(dir: &Path) -> DirEntries {
+    let (resolved, entries) = match std::fs::read_dir(dir) {
+        Ok(entries) => (None, Some(entries)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match resolve_ci_path(dir).and_then(|r| std::fs::read_dir(&r).ok().map(|e| (r, e))) {
+                Some((r, entries)) => (Some(r), Some(entries)),
+                None => (None, None),
+            }
+        }
+        Err(_) => (None, None),
+    };
     let mut names = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
+    if let Some(entries) = entries {
         for e in entries.flatten() {
             let is_dir =
                 |t: std::fs::FileType| t.is_dir() || (t.is_symlink() && crate::tree::link_dir(&e.path(), &mut true));
@@ -43,21 +180,41 @@ fn folders(dir: &Path) -> Vec<String> {
             }
         }
     }
-    crate::tree::sorted_names(names.into_iter())
+    (resolved, crate::tree::sorted_names(names.into_iter()))
 }
 
-/// The longest start that all `names` share.
+/// The longest case-insensitive start that all `names` share, preserving the casing of `names[0]`.
 fn common(names: &[String]) -> String {
     let mut prefix = names[0].as_str();
     for name in &names[1..] {
-        let mut end = 0;
-        for ((at, a), b) in prefix.char_indices().zip(name.chars()) {
-            if a != b {
-                break;
+        if prefix.is_ascii() && name.is_ascii() {
+            let end = prefix.bytes().zip(name.bytes()).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();
+            prefix = &prefix[..end];
+        } else {
+            let mut end = 0;
+            let mut b_chars = name.chars();
+            let mut b_cur: Option<std::iter::Peekable<std::char::ToLowercase>> = None;
+            'outer: for (at, a) in prefix.char_indices() {
+                for fa in fold_char(a) {
+                    let fb = loop {
+                        if let Some(it) = b_cur.as_mut()
+                            && let Some(c) = it.next()
+                        {
+                            break if c == 'ς' { 'σ' } else { c };
+                        }
+                        let Some(next_b) = b_chars.next() else { break 'outer };
+                        b_cur = Some(next_b.to_lowercase().peekable());
+                    };
+                    if fa != fb {
+                        break 'outer;
+                    }
+                }
+                if b_cur.as_mut().is_none_or(|it| it.peek().is_none()) {
+                    end = at + a.len_utf8();
+                }
             }
-            end = at + a.len_utf8();
+            prefix = &prefix[..end];
         }
-        prefix = &prefix[..end];
         if prefix.is_empty() {
             break;
         }
@@ -65,7 +222,7 @@ fn common(names: &[String]) -> String {
     prefix.to_string()
 }
 
-type Dirs = (PathBuf, Option<Vec<String>>, OneRx<Vec<String>>);
+type Dirs = (PathBuf, Option<DirEntries>, OneRx<DirEntries>);
 
 #[inline]
 fn is_plain(b: u8) -> bool {
@@ -144,6 +301,8 @@ pub struct Bar {
     pub scroll: usize,
     /// The rest of the first match, shown dim after the cursor.
     pub hint: String,
+    /// Full on-disk completion target (`{effective_base}{first}/`) applied by `accept_hint`.
+    hint_target: Option<String>,
     /// Cached char length, ASCII/plain flags, and three true-LRU `(char, byte)` bookmarks for O(1) navigation.
     cache: Cell<TextCache>,
     /// Three true-LRU warm `GraphemeCursor` slots keeping `cur`, `scroll`, and `anchor` hot simultaneously.
@@ -167,6 +326,7 @@ impl Bar {
             scroll: 0,
             text,
             hint: String::new(),
+            hint_target: None,
             cache: Cell::new(c),
             gcurs: Cell::new([None, None, None]),
             anchor_snap: Cell::new(None),
@@ -464,7 +624,9 @@ impl Bar {
     pub fn set_selection(&mut self, a: usize, b: usize) {
         let (a, b) = (self.snap_anchor(a), self.snap(b));
         (self.cur, self.anchor) = (b, (a != b).then_some(a));
-        _ = self.anchor.map(|_| self.hint.clear());
+        if self.anchor.is_some() {
+            self.clear_hint();
+        }
     }
 
     fn del(&mut self, a: usize, b: usize) -> bool {
@@ -658,6 +820,11 @@ impl Bar {
         }
     }
 
+    fn clear_hint(&mut self) {
+        self.hint.clear();
+        self.hint_target = None;
+    }
+
     pub fn move_to(&mut self, cur: usize, select: bool) {
         let from = self.snap(self.cur);
         let anchor = select.then(|| self.anchor.map_or_else(|| self.snap_anchor(from), |a| self.snap_anchor(a)));
@@ -665,7 +832,7 @@ impl Bar {
         if self.anchor == Some(self.cur) {
             self.clear_selection();
         } else if self.anchor.is_some() {
-            self.hint.clear();
+            self.clear_hint();
         }
     }
 
@@ -673,13 +840,14 @@ impl Bar {
         self.cur >= self.len_chars()
     }
 
-    /// Accepts the dim completion hint at the end of the path bar, appending a separator like single-match Tab.
+    /// Accepts the dim completion hint at the end of the path bar, using the true on-disk casing and appending `/`.
     pub fn accept_hint(&mut self) -> bool {
         if self.hint.is_empty() || !self.at_end() || self.selection().is_some() {
             return false;
         }
-        self.set(format!("{}{}/", self.text, self.hint));
-        self.hint.clear();
+        let target = self.hint_target.take().unwrap_or_else(|| format!("{}{}/", self.text, self.hint));
+        self.set(target);
+        self.clear_hint();
         self.cycle = None;
         true
     }
@@ -691,6 +859,7 @@ impl Bar {
             self.anchor_snap.set(None);
             self.edits = self.edits.wrapping_add(1);
             self.text = text;
+            self.clear_hint();
         }
         self.cur = self.len_chars();
         self.anchor = None;
@@ -955,9 +1124,11 @@ impl Bar {
         }
     }
 
-    /// The text before the last name, and the first `most` folders whose names start with that last name. The folder is
-    /// read on a thread, one read at a time: while it runs there is no match, and `poll` shows the hint when it ends.
-    fn matches(&mut self, root: &Path, most: usize) -> (String, Vec<String>) {
+    /// The corrected base before the last name, the byte offset of the last name in `self.text`, and the first
+    /// `most` matching folders: exact-case prefix matches take priority, falling back to case-insensitive matches
+    /// only when there are zero exact-case matches. The folder is read on a thread, one read at a time: while it
+    /// runs there is no match, and `poll` shows the hint when it ends.
+    fn matches(&mut self, root: &Path, most: usize) -> (String, usize, Vec<String>) {
         let cut = self.text.rfind('/').map_or(0, |i| i + 1);
         let (base, partial) = self.text.split_at(cut);
         let dir = if base.is_empty() { root.to_path_buf() } else { expand(base, root) };
@@ -967,8 +1138,12 @@ impl Bar {
             crate::slow::spawn(&dir, move || tx.send(folders(&path)));
             self.dirs = Some((dir, rx.recv_timeout(crate::slow::WAIT).ok(), rx));
         }
+        let (resolved, all) = match self.dirs.as_ref().and_then(|d| d.1.as_ref()) {
+            Some((resolved, names)) => (resolved.as_deref(), names.as_slice()),
+            None => (None, &[][..]),
+        };
         let mut found = Vec::new();
-        for name in self.dirs.as_ref().and_then(|d| d.1.as_deref()).unwrap_or_default() {
+        for name in all {
             if found.len() == most {
                 break;
             }
@@ -976,7 +1151,20 @@ impl Bar {
                 found.push(name.clone());
             }
         }
-        (base.to_string(), found)
+        if found.is_empty() {
+            for name in all {
+                if found.len() == most {
+                    break;
+                }
+                if strip_prefix_ci(name, partial).is_some() {
+                    found.push(name.clone());
+                }
+            }
+        }
+        let home = (resolved.is_some() && base.trim_start().trim_start_matches('"').starts_with('~'))
+            .then(|| std::env::var_os("HOME").map(PathBuf::from))
+            .flatten();
+        (effective_base(base, root, resolved, home.as_deref()), cut, found)
     }
 
     /// Takes the folder read when it ends, and shows the hint. Returns true when it ended.
@@ -986,7 +1174,7 @@ impl Bar {
         let got = match rx.try_recv() {
             Ok(got) => got,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Vec::new(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => (None, Vec::new()),
         };
         *names = Some(got);
         self.changed(root, true);
@@ -1000,14 +1188,14 @@ impl Bar {
 
     /// A folder read that has not ended. The test holds the sender.
     #[cfg(all(test, feature = "git"))]
-    pub fn start_held(&mut self, dir: PathBuf) -> crate::slow::OneTx<Vec<String>> {
+    pub fn start_held(&mut self, dir: PathBuf) -> crate::slow::OneTx<(Option<PathBuf>, Vec<String>)> {
         let (tx, rx) = crate::slow::once();
         self.dirs = Some((dir, None, rx));
         tx
     }
 
-    /// Tab: completes the longest common start of the matching folders. When that adds nothing, each Tab shows
-    /// the next match.
+    /// Tab: completes the longest case-insensitive common start of the matching folders. When that adds nothing,
+    /// each Tab shows the next match.
     pub fn tab(&mut self, root: &Path) {
         self.clear_selection();
         if let Some((base, names, i)) = &mut self.cycle {
@@ -1017,20 +1205,20 @@ impl Bar {
         }
         // Tab reads the folder again, so a folder made after the last read is a match.
         self.dirs = self.dirs.take().filter(|d| d.1.is_none());
-        let (base, names) = self.matches(root, usize::MAX);
+        let (effective_base, cut, names) = self.matches(root, usize::MAX);
         if names.is_empty() {
             return;
         }
-        let partial = &self.text[base.len()..];
+        let partial = &self.text[cut..];
         if names.len() == 1 {
-            self.set(format!("{base}{}/", names[0]));
+            self.set(format!("{effective_base}{}/", names[0]));
         } else {
             let shared = common(&names);
-            if shared.chars().count() > partial.chars().count() {
-                self.set(format!("{base}{shared}"));
+            if strip_prefix_ci(&shared, partial).is_some_and(|rest| !rest.is_empty()) {
+                self.set(format!("{effective_base}{shared}"));
             } else {
-                self.set(format!("{base}{}", names[0]));
-                self.cycle = Some((base, names, 0));
+                self.set(format!("{effective_base}{}", names[0]));
+                self.cycle = Some((effective_base, names, 0));
             }
         }
     }
@@ -1040,12 +1228,17 @@ impl Bar {
         if !tab {
             self.cycle = None;
         }
-        self.hint.clear();
+        self.clear_hint();
         if self.at_end() && self.selection().is_none() && !self.text.is_empty() {
-            let (base, names) = self.matches(root, 1);
-            let typed = self.text[base.len()..].chars().count();
-            if let Some(first) = names.first().filter(|_| typed > 0) {
-                self.hint = first.chars().skip(typed).collect();
+            let (effective_base, cut, names) = self.matches(root, 1);
+            let partial = &self.text[cut..];
+            if !partial.is_empty()
+                && let Some(first) = names.first()
+                && let Some(rest) = strip_prefix_ci(first, partial)
+                && !rest.is_empty()
+            {
+                self.hint = rest.to_string();
+                self.hint_target = Some(format!("{effective_base}{first}/"));
             }
         }
     }

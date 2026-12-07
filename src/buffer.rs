@@ -244,7 +244,7 @@ pub fn place(text: &str) -> Option<Pos> {
 /// The lines of `text`, their endings, and whether each line is pure ASCII. `last_ends` tells that a newline follows
 /// the last line. A `\r` with no `\n` after it stays in its line, so the text comes back byte for byte.
 fn parse(text: &str, last_ends: bool) -> (Vec<String>, Vec<bool>, Vec<bool>) {
-    let n = text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let n = crate::simd::newlines(text.as_bytes()) + 1;
     let (mut lines, mut crlf, mut ascii) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
     for (i, p) in text.split('\n').enumerate() {
         let cut = p.strip_suffix('\r').filter(|_| i + 1 < n || last_ends);
@@ -261,7 +261,7 @@ fn parse(text: &str, last_ends: bool) -> (Vec<String>, Vec<bool>, Vec<bool>) {
 
 /// The lines that `Buffer::new(text)` makes, counted with no allocation.
 pub fn lines_of(text: &str) -> usize {
-    text.strip_suffix('\n').unwrap_or(text).bytes().filter(|&b| b == b'\n').count() + 1
+    crate::simd::newlines(text.strip_suffix('\n').unwrap_or(text).as_bytes()) + 1
 }
 
 /// The line breaks of `text` after the paste makes each `\r\n` and each lone `\r` a `\n`.

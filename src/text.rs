@@ -1,8 +1,8 @@
 //! Display columns and word wrap. File text is shown clean: tabs expand to four columns, and control and bidi
 //! characters show as U+FFFD, so that file text cannot send escape sequences to the terminal.
+use crate::width_table;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Terminal display width of a non-control grapheme cluster. Each halfwidth voiced or semi-voiced katakana mark
 /// (U+FF9E, U+FF9F) in the cluster adds one column.
@@ -13,7 +13,7 @@ pub fn cell_width(s: &str) -> u16 {
     } else {
         let extra =
             u16::try_from(s.chars().filter(|&c| matches!(c, '\u{ff9e}' | '\u{ff9f}')).count()).unwrap_or(u16::MAX);
-        u16::try_from(s.width()).unwrap_or(u16::MAX).saturating_add(extra)
+        u16::try_from(width_table::str_width(s)).unwrap_or(u16::MAX).saturating_add(extra)
     }
 }
 
@@ -87,9 +87,9 @@ pub fn cell(c: char, x: usize) -> (char, usize) {
         ' '..='~' => (c, 1),
         '\t' => (' ', 4 - x % 4),
         _ if bad_char(c) => ('\u{fffd}', 1),
-        // Terminals draw halfwidth voiced sound marks one cell wider than unicode-width measures them.
+        // Terminals draw halfwidth voiced sound marks one cell wider than UAX #11 measures them.
         '\u{ff9e}' | '\u{ff9f}' => (c, usize::from(cell_width(c.encode_utf8(&mut [0; 4])))),
-        _ => (c, c.width().unwrap_or(0)),
+        _ => (c, width_table::char_width(c)),
     }
 }
 
@@ -349,12 +349,11 @@ pub fn replace(s: &mut String, range: std::ops::Range<usize>, with: &str) {
 /// Expands tabs and replaces control and bidi characters, for one row of text such as a name. A `\r` is a control
 /// character like any other, so a Linux name that ends with one shows it.
 pub fn clean(line: &str) -> String {
-    if line.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-        return line.to_string();
-    }
+    // Each printable ASCII character shows as it is, in one column.
+    let mut x = crate::simd::printable(line.as_bytes());
     let mut out = String::with_capacity(line.len());
-    let mut x = 0;
-    for c in line.chars() {
+    out.push_str(&line[..x]);
+    for c in line[x..].chars() {
         let (shown, w) = cell(c, x);
         out.extend(std::iter::repeat_n(shown, if c == '\t' { w } else { 1 }));
         x += w;
@@ -365,7 +364,7 @@ pub fn clean(line: &str) -> String {
 /// The byte where the end of `s` that is at most `room` columns wide starts, as a cut of one character at a time from
 /// the front. A long field costs about one read, not one read for each character that goes.
 pub fn tail(s: &str, room: usize) -> usize {
-    let fits = |i: usize, room: usize| s[i..].width() <= room;
+    let fits = |i: usize, room: usize| width_table::str_width(&s[i..]) <= room;
     if fits(0, room) {
         return 0;
     }

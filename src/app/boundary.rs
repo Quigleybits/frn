@@ -61,6 +61,21 @@ pub(crate) fn same_mount(a: &fs::File, b: &fs::File) -> io::Result<bool> {
     }
 }
 
+/// The path of the file or folder `f` now, checked: the path leads to `f` on the same mount, with no symlink in it. A
+/// removed item, or one that another mount covers, gives an error.
+pub(crate) fn live_path(f: &fs::File) -> io::Result<PathBuf> {
+    let path = fs::read_link(fd_path(f))?;
+    if path.is_absolute() {
+        let flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+        let at = openat2_raw(libc::AT_FDCWD, &crate::fsio::cstring(&path)?, flags, libc::RESOLVE_NO_SYMLINKS)?;
+        let (a, b) = (ident(&at)?, ident(f)?);
+        if (a.0, a.1) == (b.0, b.1) && same_mount(&at, f)? {
+            return Ok(path);
+        }
+    }
+    Err(crate::fsio::other("it moved or was removed"))
+}
+
 /// Result of pinning a boundary directory off the UI thread.
 pub(crate) enum ResolveDir {
     Ok(RootPin),

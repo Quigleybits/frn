@@ -35,26 +35,20 @@
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::git::{Bound, Held};
+use crate::writelock::{FS_REFER, FS_REMOVE_AND_MAKE, FS_TRUNCATE, FS_WRITE_FILE, abi, allow, ruleset};
 
 /// The git that frn runs: the git of the system package. A git in another PATH folder can belong to the user or sit in
 /// a folder that frn shows, so frn does not search the PATH.
 pub const GIT: &str = "/usr/bin/git";
 
-const CREATE_RULESET_VERSION: u32 = 1;
-const RULE_PATH_BENEATH: libc::c_int = 1;
 const FS_EXECUTE: u64 = 1 << 0;
-const FS_WRITE_FILE: u64 = 1 << 1;
-/// REMOVE_DIR (bit 4) to MAKE_SYM (bit 12): every remove and make.
-const FS_REMOVE_AND_MAKE: u64 = 0x1ff << 4;
-const FS_REFER: u64 = 1 << 13;
-const FS_TRUNCATE: u64 = 1 << 14;
 /// Device ioctls (ABI 5).
 const FS_IOCTL_DEV: u64 = 1 << 15;
 /// Connections to pathname unix sockets (ABI 9).
@@ -99,19 +93,6 @@ const MACHINE: u16 = if cfg!(target_arch = "x86_64") {
 } else {
     0
 };
-
-#[repr(C)]
-struct RulesetAttr {
-    handled_access_fs: u64,
-    handled_access_net: u64,
-    scoped: u64,
-}
-
-#[repr(C, packed)]
-struct PathBeneath {
-    allowed_access: u64,
-    parent_fd: i32,
-}
 
 /// The Landlock rules for one program, and the id maps of its user namespace. The parent makes them, so that `enter`
 /// makes only syscalls in the child and allocates nothing.
@@ -478,6 +459,8 @@ fn collect(mut left: Left, waits: &Waits) -> Option<Left> {
 
 /// Starts a child that only ends, and gives its id.
 pub fn fork_end() -> io::Result<libc::pid_t> {
+    #[cfg(test)]
+    let _spawn = crate::spawn::SPAWN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: fork takes no argument. The child makes only the call _exit, which is safe after fork also in a process
     // with threads.
     match unsafe { libc::fork() } {
@@ -614,19 +597,6 @@ fn last_error() -> io::Error {
     io::Error::last_os_error()
 }
 
-/// The Landlock ABI of the kernel, or a negative number without Landlock.
-fn abi() -> i64 {
-    // SAFETY: with a null attribute, size 0 and the VERSION flag, the call only returns the ABI version.
-    unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            std::ptr::null::<RulesetAttr>(),
-            0usize,
-            CREATE_RULESET_VERSION,
-        )
-    }
-}
-
 impl Sandbox {
     /// The rules that let `program` and its loader start, and nothing else. A missing `program` gives NotFound.
     pub fn for_program(program: &Path) -> io::Result<Self> {
@@ -637,10 +607,7 @@ impl Sandbox {
         }
         let (program, exe) = trusted(program)?;
         system(&program, "the program")?;
-        let abi = abi();
-        if abi < 1 {
-            return Err(crate::fsio::other_s(format!("the kernel has no Landlock sandbox ({})", last_error())));
-        }
+        let abi = abi().map_err(|e| crate::fsio::other_s(format!("the kernel has no Landlock sandbox ({e})")))?;
         if abi < MIN_ABI {
             let why = format!("the kernel has Landlock ABI {abi}, and frn needs ABI {MIN_ABI} (Linux 6.2) or later");
             return Err(crate::fsio::other_s(why));
@@ -657,21 +624,7 @@ impl Sandbox {
             4.. => NET_TCP,
             _ => 0,
         };
-        let attr = RulesetAttr {
-            handled_access_fs: fs,
-            handled_access_net: net,
-            scoped: if abi >= 6 { SCOPE_ALL } else { 0 },
-        };
-        // SAFETY: `attr` is a live ruleset attribute of the given size; a kernel with a larger attribute takes the
-        // smaller size, and its other fields are zero.
-        let fd = unsafe {
-            libc::syscall(libc::SYS_landlock_create_ruleset, &raw const attr, size_of::<RulesetAttr>(), 0u32)
-        };
-        if fd < 0 {
-            return Err(last_error());
-        }
-        // SAFETY: the kernel gave a new descriptor (close-on-exec), which nothing else owns.
-        let rules = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let rules = ruleset(fs, net, if abi >= 6 { SCOPE_ALL } else { 0 })?;
         allow(&rules, &exe, FS_EXECUTE)?;
         let elf = elf(&exe, &program)?;
         let mut code = vec![Code::of(&program, exe)?];
@@ -700,7 +653,7 @@ impl Sandbox {
     /// and every other mount read-only. Landlock ABI 9 also stops pathname unix sockets.
     #[cfg(feature = "git-write")]
     pub fn writer(dir: &Path) -> io::Result<Self> {
-        if abi() < 9 {
+        if abi()? < 9 {
             return Err(crate::fsio::other("a commit needs Landlock ABI 9 (pathname unix sockets) or later"));
         }
         let mut sandbox = Sandbox::for_program(Path::new(GIT))?;
@@ -747,15 +700,7 @@ impl Sandbox {
         if self.git.is_some() && unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0, 0, 0, 0) } != 0 {
             return Err(last_error());
         }
-        // SAFETY: PR_SET_NO_NEW_PRIVS takes integer arguments only.
-        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-            return Err(last_error());
-        }
-        // SAFETY: `rules` is a live ruleset descriptor; flags 0.
-        if unsafe { libc::syscall(libc::SYS_landlock_restrict_self, self.rules.as_raw_fd(), 0u32) } != 0 {
-            return Err(last_error());
-        }
-        Ok(())
+        crate::writelock::restrict(&self.rules)
     }
 
     /// In the namespace of `namespace`, hides terminals (`/dev/pts` tmpfs + console tty bind-mount), makes every
@@ -1162,18 +1107,6 @@ fn write_proc(path: &std::ffi::CStr, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn allow(rules: &OwnedFd, file: &File, access: u64) -> io::Result<()> {
-    let attr = PathBeneath { allowed_access: access, parent_fd: file.as_raw_fd() };
-    // SAFETY: `attr` is a live path-beneath attribute whose descriptor stays open for the call; flags 0.
-    let rc = unsafe {
-        libc::syscall(libc::SYS_landlock_add_rule, rules.as_raw_fd(), RULE_PATH_BENEATH, &raw const attr, 0u32)
-    };
-    if rc != 0 {
-        return Err(last_error());
-    }
-    Ok(())
-}
-
 /// Why frn makes no sandbox in a user namespace that is not the first one.
 const NOT_FIRST: &str = "frn runs in a user namespace that does not show the real owner of a file";
 
@@ -1362,7 +1295,7 @@ pub fn required(program: &str) -> Option<Arc<Sandbox>> {
         Err(e) if not_root(unsafe { libc::geteuid() }).is_err() => format!("frn refuses root: {e}"),
         Err(e) if e.to_string() == NOT_FIRST => e.to_string(),
         Err(e) => {
-            let abi = abi();
+            let abi = abi().unwrap_or(0);
             assert!(!(Path::new(program).exists() && abi >= MIN_ABI), "the sandbox must work here: {e}");
             format!("{e}, Landlock ABI {abi}")
         }
@@ -1380,13 +1313,14 @@ fn namespaces(sandbox: &Sandbox) -> io::Result<()> {
     let mut probe = std::process::Command::new("/usr/bin/true");
     // SAFETY: `namespace` makes only syscalls and allocates nothing.
     unsafe { probe.pre_exec(move || namespace(&maps)) };
-    let status = probe.status()?;
+    let status = crate::tests::cmd_status(&mut probe)?;
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("the probe ended with {status}"))) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
@@ -1507,15 +1441,17 @@ mod tests {
             .filter_map(|n| std::fs::canonicalize(loader.with_file_name(n)).ok())
             .find(|p| !has(&sandbox, p))
             .expect("a library that git does not need");
-        let list = sandboxed(&loader, &sandbox).args(["--list", GIT]).output().unwrap();
+        let list = crate::tests::cmd_output(sandboxed(&loader, &sandbox).args(["--list", GIT])).unwrap();
         assert!(list.status.success() && String::from_utf8_lossy(&list.stdout).contains("libc.so.6"), "{list:?}");
         // /usr/bin/true is in the folder of git, where the folder binds of r5 kept exec.
-        let free = Command::new(&loader).arg("/usr/bin/true").output().unwrap();
+        let free = crate::tests::cmd_output(Command::new(&loader).arg("/usr/bin/true")).unwrap();
         assert!(free.status.success(), "control: {free:?}");
-        let caged = sandboxed(&loader, &sandbox).arg("/usr/bin/true").output().unwrap();
+        let caged = crate::tests::cmd_output(sandboxed(&loader, &sandbox).arg("/usr/bin/true")).unwrap();
         let err = String::from_utf8_lossy(&caged.stderr);
         assert!(!caged.status.success() && err.contains("failed to map segment"), "{caged:?}");
-        let preload = |cmd: &mut Command| cmd.arg("--preload").arg(&other).args([GIT, "--version"]).output().unwrap();
+        let preload = |cmd: &mut Command| {
+            crate::tests::cmd_output(cmd.arg("--preload").arg(&other).args([GIT, "--version"])).unwrap()
+        };
         let free = preload(&mut Command::new(&loader));
         assert!(free.status.success() && free.stderr.is_empty(), "control: {free:?}");
         let caged = preload(&mut sandboxed(&loader, &sandbox));
@@ -1524,7 +1460,7 @@ mod tests {
         // The mounts in a sandbox: exec only on one mount for each file of code, at its own path, and noexec on every
         // other mount. `cat` is the program here, as git prints no file as it is.
         let Some(cat) = required("/usr/bin/cat") else { return };
-        let out = sandboxed(cat.program(), &cat).arg("/proc/self/mountinfo").output().unwrap();
+        let out = crate::tests::cmd_output(sandboxed(cat.program(), &cat).arg("/proc/self/mountinfo")).unwrap();
         assert!(out.status.success(), "{out:?}");
         let info = String::from_utf8(out.stdout).unwrap();
         let mut exec: Vec<&str> = info
@@ -1542,14 +1478,16 @@ mod tests {
     #[test]
     fn the_git_sandbox_runs_git_but_no_other_program_and_writes_nothing() {
         let Some(sandbox) = required(GIT) else { return };
-        let out = sandboxed(sandbox.program(), &sandbox).arg("--version").output().expect("git runs");
+        let out = crate::tests::cmd_output(sandboxed(sandbox.program(), &sandbox).arg("--version")).expect("git runs");
         assert!(out.status.success() && out.stdout.starts_with(b"git version"), "{out:?}");
 
-        let shell = sandboxed(Path::new("/bin/sh"), &sandbox).args(["-c", "true"]).status();
+        let shell = crate::tests::cmd_status(sandboxed(Path::new("/bin/sh"), &sandbox).args(["-c", "true"]));
         assert_eq!(shell.map_err(|e| e.kind()).err(), Some(io::ErrorKind::PermissionDenied), "sh must not start");
 
         let dir = temp("init");
-        let init = sandboxed(sandbox.program(), &sandbox).args(["init", "-q"]).current_dir(&dir).output().unwrap();
+        let init =
+            crate::tests::cmd_output(sandboxed(sandbox.program(), &sandbox).args(["init", "-q"]).current_dir(&dir))
+                .unwrap();
         assert!(!init.status.success(), "git cannot write a repo in the sandbox");
         assert!(!dir.join(".git").join("HEAD").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1561,9 +1499,10 @@ mod tests {
         // make. The control: with no sandbox, the same alias runs `true`, and git ends with 0.
         let Some(sandbox) = required(GIT) else { return };
         let alias = ["-c", "alias.x=!true", "x"];
-        let free = Command::new(sandbox.program()).args(alias).current_dir("/").output().unwrap();
+        let free = crate::tests::cmd_output(Command::new(sandbox.program()).args(alias).current_dir("/")).unwrap();
         assert!(free.status.success(), "{free:?}");
-        let caged = sandboxed(sandbox.program(), &sandbox).args(alias).current_dir("/").output().unwrap();
+        let caged =
+            crate::tests::cmd_output(sandboxed(sandbox.program(), &sandbox).args(alias).current_dir("/")).unwrap();
         let err = String::from_utf8_lossy(&caged.stderr);
         assert!(!caged.status.success() && err.contains("cannot exec 'true': Permission denied"), "{caged:?}");
     }
@@ -1578,9 +1517,9 @@ mod tests {
         let dir = temp("loader");
         let copy = dir.join("true");
         std::fs::copy("/usr/bin/true", &copy).unwrap();
-        let free = Command::new(&loader).arg(&copy).output().unwrap();
+        let free = crate::tests::cmd_output(Command::new(&loader).arg(&copy)).unwrap();
         assert!(free.status.success(), "control: the loader runs the copy: {free:?}");
-        let caged = sandboxed(&loader, &sandbox).arg(&copy).output().unwrap();
+        let caged = crate::tests::cmd_output(sandboxed(&loader, &sandbox).arg(&copy)).unwrap();
         let err = String::from_utf8_lossy(&caged.stderr);
         assert!(!caged.status.success() && err.contains("failed to map segment"), "{caged:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1600,7 +1539,9 @@ mod tests {
         // the mounts are `nosuid`, so a file capability cannot keep a capability of the new
         // namespace through exec. Every mount but those of the code files is `noexec` too.
         let Some(sandbox) = required("/usr/bin/cat") else { return };
-        let out = sandboxed(sandbox.program(), &sandbox).args(["/proc/self/status", "/proc/self/mountinfo"]).output();
+        let out = crate::tests::cmd_output(
+            sandboxed(sandbox.program(), &sandbox).args(["/proc/self/status", "/proc/self/mountinfo"]),
+        );
         let out = out.unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(out.status.success(), "{text}");
@@ -1635,7 +1576,7 @@ mod tests {
         assert!(fd >= 70);
         // Each listing must work and show stdin, stdout and stderr, so a child that fails to list gives no pass.
         let list = |cmd: &mut Command| {
-            let out = cmd.arg("/proc/self/fd").output().unwrap();
+            let out = crate::tests::cmd_output(cmd.arg("/proc/self/fd")).unwrap();
             let list = String::from_utf8(out.stdout).unwrap();
             assert!(out.status.success() && ["0", "1", "2"].iter().all(|n| list.lines().any(|l| l == *n)), "{list}");
             list
@@ -1682,7 +1623,7 @@ mod tests {
             if own_group {
                 cmd.process_group(0);
             }
-            let out = cmd.arg("/proc/self/net/dev").output().unwrap();
+            let out = crate::tests::cmd_output(cmd.arg("/proc/self/net/dev")).unwrap();
             assert!(out.status.success(), "own_group={own_group}: {out:?}");
             let text = String::from_utf8(out.stdout).unwrap();
             assert_eq!(net_ifaces(&text), ["lo"], "own_group={own_group}: {text}");
@@ -1694,7 +1635,7 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .process_group(0);
-        let mut child = cmd.spawn().expect("spawn sandboxed git");
+        let mut child = crate::tests::spawn_cmd(&mut cmd).expect("spawn sandboxed git");
         let net_dev = std::fs::read_to_string(format!("/proc/{}/net/dev", child.id())).expect("read child net/dev");
         drop(child.stdin.take());
         let out = child.wait_with_output().expect("reap sandboxed git");
@@ -1725,8 +1666,7 @@ mod tests {
         let ticket_helper = crate::kill::Ticket::take();
         assert!(ticket_helper.kept());
         // SAFETY: test forks a single-purpose child that establishes a controlling PTY and spawns sandboxed children.
-        let helper_pid = unsafe { libc::fork() };
-        assert!(helper_pid >= 0, "fork: {}", last_error());
+        let helper_pid = unsafe { crate::tests::fork() }.unwrap();
         if helper_pid == 0 {
             let code = (|| -> i32 {
                 // SAFETY: new child creates its own session and acquires the slave PTY as controlling terminal.
@@ -1752,12 +1692,11 @@ mod tests {
                     if own_group {
                         cmd.process_group(0);
                     }
-                    let Ok(out) = cmd
-                        .env("LC_ALL", "C")
-                        .args(["-C", "/", "config", "--file", "/dev/tty", "--list"])
-                        .stdin(std::process::Stdio::null())
-                        .output()
-                    else {
+                    let Ok(out) = crate::tests::cmd_output(
+                        cmd.env("LC_ALL", "C")
+                            .args(["-C", "/", "config", "--file", "/dev/tty", "--list"])
+                            .stdin(std::process::Stdio::null()),
+                    ) else {
                         return if own_group { 6 } else { 7 };
                     };
                     let err = String::from_utf8_lossy(&out.stderr);
@@ -1767,7 +1706,7 @@ mod tests {
                 }
                 let mut cmd = sandboxed(cat.program(), &cat);
                 cmd.process_group(0);
-                let Ok(stat_out) = cmd.arg("/proc/self/stat").output() else { return 10 };
+                let Ok(stat_out) = crate::tests::cmd_output(cmd.arg("/proc/self/stat")) else { return 10 };
                 if !stat_out.status.success() {
                     return 11;
                 }
@@ -1874,13 +1813,11 @@ mod tests {
         // 1. Verify IPC namespace is isolated from the host.
         let host_ipc = std::fs::read_link("/proc/self/ns/ipc").unwrap();
         let mut cmd = sandboxed(cat.program(), &cat);
-        let child = cmd
-            .arg("/proc/self/mountinfo")
+        cmd.arg("/proc/self/mountinfo")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(std::process::Stdio::piped());
+        let child = crate::tests::spawn_cmd(&mut cmd).unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{out:?}");
         let info = String::from_utf8(out.stdout).unwrap();
@@ -1895,13 +1832,11 @@ mod tests {
         }
         let Some(git) = required(GIT) else { return };
         let mut gcmd = sandboxed(git.program(), &git);
-        let mut gchild = gcmd
-            .args(["hash-object", "--stdin"])
+        gcmd.args(["hash-object", "--stdin"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(std::process::Stdio::piped());
+        let mut gchild = crate::tests::spawn_cmd(&mut gcmd).unwrap();
         let child_ipc = std::fs::read_link(format!("/proc/{}/ns/ipc", gchild.id())).unwrap();
         drop(gchild.stdin.take());
         let gout = gchild.wait_with_output().unwrap();
@@ -1912,7 +1847,9 @@ mod tests {
         let dir = temp("n8-ro");
         let target = dir.join("probe.txt");
         std::fs::write(&target, "hi\n").unwrap();
-        let out = sandboxed(chmod.program(), &chmod).env("LC_ALL", "C").args(["0600"]).arg(&target).output().unwrap();
+        let out =
+            crate::tests::cmd_output(sandboxed(chmod.program(), &chmod).env("LC_ALL", "C").args(["0600"]).arg(&target))
+                .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success() && err.contains("Read-only file system"),

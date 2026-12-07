@@ -234,7 +234,7 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
     let private = |p: &PathBuf| owned(p) && p.metadata().is_ok_and(|m| m.mode() & 0o077 == 0);
     let base = var("XDG_RUNTIME_DIR").filter(private).ok_or("frn needs a private XDG_RUNTIME_DIR to push")?;
     let dir = base.join(format!("frn-push-{}-{}", crate::fsio::pid(), crate::buffer::fresh_id()));
-    let make = |p: &str| crate::fsio::mkdir_700(&dir.join(p), false);
+    let make = |p: &str| crate::fsio::mkdir_700(&dir.join(p));
     make("").map_err(|e| e.to_string())?;
     let _gone = Gone(dir.clone());
     let helper = helpers.first().map_or(String::new(), |h| format!("[credential]\n\thelper = {}\n", text(h)));

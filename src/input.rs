@@ -1285,11 +1285,14 @@ mod unix_io {
     /// stderr helper of `tell_to`, the only worker that writes to a terminal, blocks SIGTTOU for its write anyway, and
     /// each child gets the first mask back (`child_mask`).
     pub fn spawn(f: impl FnOnce() + Send + 'static) -> io::Result<std::thread::JoinHandle<()>> {
-        spawn_boxed(Box::new(f))
+        // SAFETY: `f` borrows nothing.
+        unsafe { start(Box::new(f)) }
     }
 
+    /// # Safety
+    /// What `f` borrows must live to the end of the thread, so a caller whose `f` borrows joins the thread.
     #[inline(never)]
-    fn spawn_boxed(f: Box<dyn FnOnce() + Send>) -> io::Result<std::thread::JoinHandle<()>> {
+    pub unsafe fn start(f: Box<dyn FnOnce() + Send + '_>) -> io::Result<std::thread::JoinHandle<()>> {
         let set = set_of(&JOB);
         let mut old = std::mem::MaybeUninit::<libc::sigset_t>::zeroed();
         // SAFETY: `set` is a live sigset, and `old` is writable storage for one.
@@ -1297,7 +1300,8 @@ mod unix_io {
         if rc != 0 {
             return Err(crate::fsio::os_err(rc));
         }
-        let out = std::thread::Builder::new().spawn(f);
+        // SAFETY: the caller keeps what `f` borrows alive.
+        let out = unsafe { std::thread::Builder::new().spawn_unchecked(f) };
         // SAFETY: the call above filled `old`.
         unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), std::ptr::null_mut()) };
         out
@@ -2514,8 +2518,8 @@ pub use unix_io::{
 };
 pub use unix_io::{
     TtyOp, UnixInput, block_signals, catch_signals, drop_stop, end_session, ended_by, esc_left, foreground_step,
-    interrupting, job_pending, lose, other_owner, queued, read_signals, spawn, stop_here, stop_pending, take_cont,
-    take_lost, with_endings_open,
+    interrupting, job_pending, lose, other_owner, queued, read_signals, spawn, start, stop_here, stop_pending,
+    take_cont, take_lost, with_endings_open,
 };
 pub use unix_io::{eio_refused, tty_works};
 

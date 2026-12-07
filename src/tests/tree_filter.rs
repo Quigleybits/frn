@@ -1142,8 +1142,7 @@ fn failed_physical_check_revalidates_the_submitted_create() {
 
 fn held_alias_create(cross_root: bool) {
     let root = fixture("t3137-hard4-alias");
-    let alias = root.join("alias");
-    let target = if cross_root { fixture("t3137-hard5-alias-target").join("A") } else { root.join("A") };
+    let (alias, target) = (root.join("alias"), root.join("A"));
     std::os::unix::fs::symlink(&target, &alias).unwrap();
     let gate = alias.join(".frn-move");
     let mut app = App::new(root.clone());

@@ -69,6 +69,19 @@ impl App {
         }
     }
 
+    /// `path`, from where the root folder is now: the pin follows a root that another program renamed, and the path that
+    /// frn listed does not. `None` when the root was removed or has no path. It only reads the link of the pin in `/proc`,
+    /// so a share that does not answer cannot hold it.
+    pub(super) fn path_now(&self, path: &Path) -> Option<PathBuf> {
+        let (Some(pin), Ok(rel)) = (&self.root_pin, path.strip_prefix(&self.tree.root)) else {
+            return (!self.root_rejected).then(|| path.to_path_buf());
+        };
+        let now = fs::read_link(fd_path(&pin.fd)).ok().filter(|p| p.is_absolute())?;
+        // The kernel puts this after the path of a removed folder. A folder can also have such a name.
+        let gone = now != pin.real && now.as_os_str().as_encoded_bytes().ends_with(b" (deleted)");
+        (!gone).then(|| if rel.as_os_str().is_empty() { now } else { now.join(rel) })
+    }
+
     /// Pins `self.tree.root` off-thread with bounded wait.
     pub(super) fn resolve_root(&mut self, wait: Duration) {
         self.root_gen = self.root_gen.wrapping_add(1);

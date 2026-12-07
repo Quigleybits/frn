@@ -1,6 +1,6 @@
 [package]
 name = "frn"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Fast, security-first Linux terminal file browser, editor, and sandboxed git UI"
 license = "MIT"
@@ -30,7 +30,6 @@ extras = []
 
 [dependencies]
 libc = "0.2"
-unicode-width = { version = "0.2", default-features = false }
 unicode-segmentation = "1"
 
 [profile.release]

@@ -1,15 +1,17 @@
 # frn
 
-`frn` is a Linux terminal file browser, previewer, editor, and sandboxed git UI in `< 1 MB`, built with stable Rust and 3 crates (`libc`, `unicode-width`, `unicode-segmentation`). It is built for untrusted directories and repositories: git runs in a namespace + Landlock sandbox, and file writes stay contained inside the opened folder.
+*`frn` stands for **file right now** — and is also short for **fern**, nature's branching analogue to a file tree.*
+
+`frn` is a sub-megabyte Linux terminal file manager, TUI file browser, previewer, editor, and sandboxed git UI (`992 KB` stripped, `< 1 MB`), built with stable Rust and 2 crates (`libc`, `unicode-segmentation`). It is designed for untrusted directories and repositories: git runs inside Linux namespaces + Landlock, and file writes stay contained inside the opened folder.
 
 <p align="center">
-  <img src="docs/assets/screenshot.png" alt="frn 0.1.0 browsing src/ and previewing Cargo.toml" width="640">
+  <img src="docs/assets/screenshot.png" alt="frn browsing src/ and previewing Cargo.toml" width="640">
 </p>
 
 ## Why frn
 
 - **Security-first for untrusted workspaces:** built to defend against hostile repos, crafted filenames, symlink races, and terminal/paste escape injection ([Security](#security)).
-- **Sub-MB footprint & measured speed:** `982 KB` stripped binary (`989 KB` GNU `ld`), no config file needed, zero LLVM tuning flags. `1.7 ms` first frame on an 18-file folder, `0.15 ms` first-frame filter / `2–3 ms` full pass at `100,000` rows, `22.7 MB` RSS at `100,000` rows, `0` idle wakeups/sec, plus debounced git and content-only `inotify` for background/agent save storms.
+- **Sub-MB footprint & measured speed:** `992 KB` stripped binary (`997 KB` GNU `ld`), no config file needed, zero LLVM tuning flags. `1.7 ms` first frame on an 18-file folder, `0.15 ms` first-frame filter / `2–3 ms` full pass at `100,000` rows, `22.7 MB` RSS at `100,000` rows, `0` idle wakeups/sec, plus debounced git and content-only `inotify` for background/agent save storms.
 - **One binary, one keymap:** browse, filter, preview, edit, diff, log, stage hunks, commit, and push in one tool (replacing most daily `yazi` + `micro` + `lazygit` switching), tracking live Omarchy ANSI-16 themes.
 
 ### Built for Omarchy Quattro & agentic workflows
@@ -18,12 +20,23 @@
 - **Built for coding-agent churn:** stays responsive through rapid background file edits without burning CPU when idle.
 - **Built for untrusted checkouts:** inspect, diff, and edit unfamiliar repos directly from the terminal with sandboxed git and contained writes.
 
+### `frn` vs `frn0`
+
+Need an even smaller static binary for popups, SSH boxes, containers, or rescue shells? Meet **[`frn0`](https://github.com/Quigleybits/frn0)**, the ultra-minimal `no_std` companion:
+
+| | `frn` (this repo) | [`frn0`](https://github.com/Quigleybits/frn0) |
+|---|---|---|
+| Binary size | `992 KB` (`< 1 MB`, pure stable Rust) | `< 100 KB` (static PIE, `no_std` Rust) |
+| Dependencies | `2` crates (`libc`, `unicode-segmentation`) | `0` crates, `0` `libc` |
+| Cold start | `~1.7 ms` | `~0.3 ms` |
+| Best for | Full workstation TUI — syntax coloring, sandboxed git UI, full editor (undo/find/wrap), `inotify` watch | Instant minimalist browser & quick editor for popups, SSH, containers, and rescue shells |
+
 ## Install
 
 **Pre-built Linux binary (GitHub Releases):**
 
 ```sh
-ver=0.1.0
+ver=0.1.1
 base="https://github.com/Quigleybits/frn/releases/download/v$ver"
 tgz="frn-v$ver-x86_64-linux-gnu.tar.gz"
 curl -fsSLO "$base/$tgz"
@@ -33,8 +46,6 @@ grep -F "  $tgz" SHA256SUMS | sha256sum -c - &&
   install -Dm755 "${tgz%.tar.gz}/frn" ~/.local/bin/frn
 ```
 
-A minimal zero-subprocess `frn-lite` build (`< 500 KB`, no git or desktop helpers) ships with each GitHub Release — set `tgz="frn-lite-v$ver-x86_64-linux-gnu.tar.gz"` above.
-
 **Cargo (`crates.io`):**
 
 ```sh
@@ -42,12 +53,12 @@ FRN_SLIM=1 RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" \
   cargo install frn --locked
 ```
 
-Plain `cargo install frn --locked` also works and produces a `1.18 MB` binary.
+Plain `cargo install frn --locked` also works and produces a `1.16 MB` binary.
 
 **Arch Linux / Omarchy (`PKGBUILD`):**
 
 ```sh
-git clone --branch v0.1.0 --depth 1 https://github.com/Quigleybits/frn.git
+git clone --branch v0.1.1 --depth 1 https://github.com/Quigleybits/frn.git
 cd frn/contrib/arch && makepkg -si
 ```
 
@@ -83,7 +94,7 @@ Press `F1` (or `Alt-H`) anywhere for the key overlay, and `Ctrl-Q` to quit.
 | Feature | frn | yazi / lf | micro / nvim | lazygit / gitui |
 |---|---|---|---|---|
 | Installed size (Arch) | **1.0 MB** | 36 / 5.9 MB | 14 / 32 MB | 21 / 8.5 MB |
-| 3rd-party deps | **3 crates** | 100s / <15 | dozens / C+Lua | dozens / 100s |
+| 3rd-party deps | **2 crates** | 100s / <15 | dozens / C+Lua | dozens / 100s |
 | Recursive filter | ![✓][y] 0.15 ms (1st frame) | ![✓][y] | ![~][p] | ![~][p] |
 | Sandboxed git | ![✓][y] | — | — | ![✕][n] |
 | Trash, never delete | ![✓][y] | ![~][p] | — | — |
@@ -123,7 +134,7 @@ Requires stable Rust (edition 2024; tested on 1.100.1) on Linux `x86_64`. For an
 # Standard release build
 cargo build --release --locked
 
-# Slim stable build (~982 KB rust-lld, ~989 KB GNU ld, no builder paths)
+# Slim stable build (~992 KB rust-lld, ~997 KB GNU ld, no builder paths)
 FRN_SLIM=1 RUSTFLAGS="\
   --remap-path-prefix=$PWD=/src \
   --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo \
@@ -193,4 +204,6 @@ target/release/frn [PATH | FILE[:LINE[:COL]]]
 
 ## License & security reporting
 
-Released under the [MIT License](LICENSE). `frn 0.1.0` is the first public release and has not yet undergone an independent third-party security audit. Report bugs on [GitHub Issues](https://github.com/Quigleybits/frn/issues) or submit security findings privately via [GitHub security advisories](https://github.com/Quigleybits/frn/security/advisories/new).
+Released under the [MIT License](LICENSE). `frn` has not yet undergone an independent third-party security audit. Report bugs on [GitHub Issues](https://github.com/Quigleybits/frn/issues) or submit security findings privately via [GitHub security advisories](https://github.com/Quigleybits/frn/security/advisories/new).
+
+Machine-readable tool summary for AI agents: [llms.txt](llms.txt).

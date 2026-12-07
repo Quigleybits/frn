@@ -3,7 +3,7 @@ use super::*;
 /// What a save saw of a leaf in its folder: the stamp before the read, the hash of the whole text, the id, the
 /// link count, and whether the leaf is a regular file. `stable` is false when the read was partial or the stamp moved
 /// during it, and the hash is then `None`. A missing leaf has no stamp and no id.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Look {
     stamp: Option<Stamp>,
     hash: Option<u64>,
@@ -112,20 +112,6 @@ impl std::fmt::Display for LinkNeedsConfirm {
 
 impl std::error::Error for LinkNeedsConfirm {}
 
-/// One fsync of the folder of a save, through a second handle, because an fsync of an `O_PATH` handle gives EBADF
-///. A test can mark the folder so that the sync gets such a handle and fails (C9 T19).
-pub(super) fn sync_folder(place: &fs::File, dir: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let handle = open_at(place.as_raw_fd(), Path::new("."), libc::O_RDONLY | libc::O_DIRECTORY)?;
-    #[cfg(test)]
-    let handle = match crate::tests::sync_off(dir) {
-        true => open_at(place.as_raw_fd(), Path::new("."), libc::O_PATH | libc::O_DIRECTORY)?,
-        false => handle,
-    };
-    let _ = dir;
-    handle.sync_all()
-}
-
 // True when a test makes the save of a file see a file system with no exchange (C9 T9).
 #[cfg(test)]
 use crate::tests::swap_off;
@@ -133,20 +119,6 @@ use crate::tests::swap_off;
 #[cfg(not(test))]
 fn swap_off(_: &Path) -> bool {
     false
-}
-
-/// In the folder `dir`, by its handle and with no link follow: `how` 0 deletes the file `name`, 1 makes it, and 2 opens
-/// it for a write in place.
-pub(super) fn in_folder(dir: &fs::File, name: &std::ffi::OsStr, how: usize) -> io::Result<fs::File> {
-    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-    if how == 0 {
-        let name = std::ffi::CString::new(name.as_bytes()).map_err(io::Error::other)?;
-        // SAFETY: `name` is a C string, and `dir` is an open descriptor.
-        unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
-    }
-    let flags =
-        libc::O_WRONLY | libc::O_NOFOLLOW | [0, libc::O_CREAT | libc::O_EXCL, libc::O_NONBLOCK | libc::O_NOCTTY][how];
-    if how == 0 { Err(io::ErrorKind::NotFound.into()) } else { open_at(dir.as_raw_fd(), Path::new(name), flags) }
 }
 
 /// Splits a `listxattr` buffer of `n` written bytes after placing a trailing NUL sentinel at `buf[n]` so every
@@ -208,24 +180,97 @@ fn keep_xattrs(from: &Path, to: &fs::File) -> bool {
     }
 }
 
-/// Creates a unique temporary save file in `place` with bounded retry on `EEXIST`.
-pub(crate) fn create_save_temp(place: &fs::File, pid: u32, nanos: u32) -> io::Result<(String, fs::File)> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    for attempt in 0u32..64 {
-        let tag = if attempt == 0 {
-            nanos
-        } else {
-            let step = SEQ.fetch_add(1, Ordering::Relaxed) as u32;
-            nanos.wrapping_add(attempt).wrapping_add(step.wrapping_mul(2654435761))
-        };
-        let name = format!(".frn-{pid}-{tag}~");
-        match in_folder(place, name.as_ref(), 1) {
-            Ok(file) => return Ok((name, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+/// The private folder of one save, next to the file. Only the user can open it, so no other user reaches the new text
+/// before the swap or the old file after it. Both have the name `STAGED` in it. Its handle stays open to the end of the
+/// save, so its inode number cannot come back on another folder.
+pub(crate) struct Stage {
+    dir: fs::File,
+    pub name: PathBuf,
+    id: Id,
+    /// True when no other user can change the names in the folder above, so this is the folder that frn made.
+    owned: bool,
+}
+
+const STAGED: &str = "s";
+
+impl Stage {
+    /// Makes it in the folder `place`, with bounded retry on `EEXIST`. A short name, so a long file name still saves.
+    pub fn new(place: &fs::File, pid: u32, nanos: u32) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let owned = crate::trash::guards(&facts(place)?);
+        for attempt in 0u32..64 {
+            let tag = if attempt == 0 {
+                nanos
+            } else {
+                let step = SEQ.fetch_add(1, Ordering::Relaxed) as u32;
+                nanos.wrapping_add(attempt).wrapping_add(step.wrapping_mul(2654435761))
+            };
+            let name = PathBuf::from(format!(".frn-{pid}-{tag}~"));
+            match mkdir_at(place.as_raw_fd(), &name, 0o700) {
+                Ok(()) => return Self::open(place, name, owned),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
         }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create a unique temporary save folder"))
     }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create a unique temporary save file"))
+
+    /// Pins the folder that frn just made, which must be private (mode 700). The umask or an ACL can change its mode, so
+    /// frn sets it, and refuses a file system that keeps another mode, as FAT does. The group bit of the folder above
+    /// stays, so a file in it gets the group of that folder. When another user can change the names in `place`, the folder
+    /// at the name can be another one of the user, so frn then neither changes its mode nor removes it.
+    fn open(place: &fs::File, name: PathBuf, owned: bool) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        #[cfg(test)]
+        crate::tests::at("stage", &fs::read_link(fd_path(place))?.join(&name));
+        let dir = open_at(place.as_raw_fd(), &name, libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+        let meta = facts(&dir)?;
+        // A folder with no folder in it has a count of 2, or 1 on btrfs.
+        // SAFETY: geteuid only reads the id of this process.
+        if meta.uid != unsafe { libc::geteuid() } || meta.links > 2 {
+            return Err(crate::fsio::other("another program replaced the temporary folder of the save"));
+        }
+        let (stage, mut mode) = (Self { dir, name, id: meta.id, owned }, meta.mode);
+        if mode & 0o777 != 0o700 && owned {
+            let _ = chmod_fd(&stage.dir, 0o700);
+            mode = facts(&stage.dir)?.mode;
+        }
+        if mode & 0o777 != 0o700 {
+            let _ = stage.remove(place);
+            return Err(crate::fsio::other("frn cannot make a private folder here for the save"));
+        }
+        Ok(stage)
+    }
+
+    /// True while the folder has its name in `place`.
+    fn named(&self, place: &fs::File) -> bool {
+        use std::os::fd::AsRawFd;
+        id_at(place.as_raw_fd(), &self.name) == Some(self.id)
+    }
+
+    /// True while `STAGED` is the file `file`, at a path that leads from `place` through this folder.
+    fn holds(&self, place: &fs::File, file: Option<Id>) -> bool {
+        use std::os::fd::AsRawFd;
+        file.is_some() && id_at(self.dir.as_raw_fd(), Path::new(STAGED)) == file && self.named(place)
+    }
+
+    /// Removes the empty folder, and never another one that has its name now. Where another user can change the names, the
+    /// name can lead to another folder just after the check, so the folder stays.
+    fn remove(&self, place: &fs::File) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if !self.owned || !self.named(place) {
+            return Err(crate::fsio::other("another program moved it"));
+        }
+        unlink_at(place.as_raw_fd(), &self.name, libc::AT_REMOVEDIR)
+    }
+
+    /// `renameat2` of the staged file to `to` in the folder `place`.
+    fn swap(&self, place: &fs::File, to: &Path, flag: libc::c_uint) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let (from, to) = (crate::fsio::cstring(Path::new(STAGED))?, crate::fsio::cstring(to)?);
+        rename_at(self.dir.as_raw_fd(), &from, place.as_raw_fd(), &to, flag)
+    }
 }
 
 /// Saves `text` and returns what frn then knows of the file on disk, with a note when the save kept another version
@@ -235,11 +280,15 @@ pub(crate) fn create_save_temp(place: &fs::File, pid: u32, nanos: u32) -> io::Re
 /// The save expects the `disk` of the open or of the last save. With `force` (S on the overwrite prompt), it expects
 /// what the prompt saw: the same file and the same folder, so a change after the prompt asks again.
 ///
-/// The text goes to a new temporary file in the same folder first, so a crash cannot leave half a file. One
-/// `renameat2(RENAME_EXCHANGE)` then swaps it with the old file, or `RENAME_NOREPLACE` puts it at a missing name. A
-/// file system with neither gives an error and keeps the file and the edits. After the swap, the old entry
-/// is at the temporary name: frn removes it only when it is the file of the last check, else it keeps it as
-/// `<name>.frn-conflict-<n>` and the note says so. A file with a second name (hard link), or a file whose
+/// The save runs on a thread of its own, which can write only in the folder of the boundary, or only in the folder of the
+/// file when the user confirmed a target outside (`writelock`).
+///
+/// The text goes to a new file with no name first, or to one in the `Stage` on a file system without such files, so a
+/// crash cannot leave half a file. It gets its name in the `Stage`. One `renameat2(RENAME_EXCHANGE)` then swaps it with
+/// the old file, or `RENAME_NOREPLACE` puts it at a missing name. A file system with neither gives an error and keeps
+/// the file and the edits. After the swap, the old entry is in the `Stage`: frn removes it only when it is the file of
+/// the last check, else it keeps it as `<name>.frn-conflict-<n>` and the note says so. When something stays in the
+/// `Stage`, the save counts only if it is still there after the sync. A file with a second name (hard link), or a file whose
 /// owner, group, or extended attributes frn cannot give the new file, gets the text written in place instead, as vim
 /// does, and the temporary file stays until that write is done.
 ///
@@ -271,12 +320,16 @@ pub(super) fn write_file_in_guarded(
     link_guard: Option<&LinkGuard>,
 ) -> (io::Result<Wrote>, bool) {
     let mut replaced_boundary = false;
-    let out = write_file_in_inner(path, text, disk, force, gate, link_guard, &mut replaced_boundary);
+    let out = writelock::alone(|own| {
+        write_file_in_inner(&own, path, text, disk, force, gate, link_guard, &mut replaced_boundary)
+    });
     (out, replaced_boundary)
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn write_file_in_inner(
+    own: &Own,
     path: &Path,
     text: &str,
     disk: Disk,
@@ -289,7 +342,7 @@ fn write_file_in_inner(
     let target = real(path)?;
     let dir = target.parent().unwrap_or(Path::new("."));
     let leaf = Path::new(target.file_name().unwrap_or_default());
-    let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let shown = crate::fsio::leaf_text(path);
     // the folder handle comes first, so each conflict can say what frn sees through it.
     let place = here(dir, true)?;
     let fd = place.as_raw_fd();
@@ -322,42 +375,32 @@ fn write_file_in_inner(
         return conflict(None);
     }
     // Write-time kernel containment check via `beneath()`: run ONCE here before creating the temp file,
-    // and AGAIN immediately before each `renameat2` and before any in-place write.
-    let check_boundary = |replaced: &mut bool| -> io::Result<()> {
-        let Some((boundary_pin, approved, _)) = link_guard else { return Ok(()) };
+    // and AGAIN immediately before each `renameat2` and before any in-place write. It gives the folder that the save can
+    // write in: the boundary, or only the folder of a target outside that the user confirmed.
+    let check_boundary = |replaced: &mut bool| -> io::Result<&fs::File> {
+        let Some((boundary_pin, approved, _)) = link_guard else { return Ok(&place) };
         let dir_real =
             fs::read_link(fd_path(&place)).map_err(|_| crate::fsio::other("cannot verify save target path"))?;
         let actual_target = dir_real.join(leaf);
         let exact_approved = approved.as_deref() == Some(actual_target.as_path());
-        let Some(pin) = boundary_pin.as_ref() else {
-            return if exact_approved {
-                Ok(())
-            } else {
-                Err(io::Error::other(LinkNeedsConfirm { target: actual_target, force: force.cloned() }))
-            };
-        };
-        match beneath(pin, &place) {
-            Beneath::Inside(_) => Ok(()),
-            Beneath::Unchecked(e) => Err(io::Error::new(e.kind(), format!("cannot verify folder boundary: {e}"))),
-            Beneath::Outside(out_dir) => {
-                if exact_approved {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(LinkNeedsConfirm { target: out_dir.join(leaf), force: force.cloned() }))
-                }
-            }
-            Beneath::Replaced => {
+        let target = match boundary_pin.as_ref().map(|pin| (pin, beneath(pin, &place))) {
+            Some((pin, Beneath::Inside(_))) => return Ok(&pin.fd),
+            Some((_, Beneath::Unchecked(e))) => return Err(why("cannot verify folder boundary", e)),
+            Some((_, Beneath::Outside(out_dir))) => out_dir.join(leaf),
+            Some((_, Beneath::Replaced)) => {
                 *replaced = true;
-                if exact_approved {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(LinkNeedsConfirm { target: actual_target, force: force.cloned() }))
-                }
+                actual_target
             }
+            None => actual_target,
+        };
+        if exact_approved {
+            return Ok(&place);
         }
+        Err(io::Error::other(LinkNeedsConfirm { target, force: force.cloned() }))
     };
-    check_boundary(replaced_boundary)?;
-    // A short name, so a long file name still saves, with bounded retry on EEXIST.
+    own.confine(&[check_boundary(replaced_boundary)?], false)?;
+    #[cfg(test)]
+    crate::tests::at("save", &target);
     let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
     #[cfg(test)]
     crate::tests::wait_if_held(&target.with_file_name(".frn-temp"));
@@ -372,21 +415,33 @@ fn write_file_in_inner(
     if old.is_some_and(|(m, _)| m.permissions().readonly()) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the file is read-only"));
     }
-    // The create fails on any file or link already at `tmp`, so a planted link cannot redirect the write.
-    let (name, mut file) = create_save_temp(&place, crate::fsio::pid(), nanos)?;
-    let tmp = Path::new(&name);
-    let (mut keep, mut moved) = (false, false);
+    let stage = Stage::new(&place, crate::fsio::pid(), nanos)?;
+    let (staged, tmp) = (stage.dir.as_raw_fd(), Path::new(STAGED));
+    // `published` is the file that this save put at `s`. Another file there is not for frn to remove.
+    let (mut keep, mut moved, mut published) = (false, false, None);
     let result = (|| {
+        // The file with no name starts in the folder of the file, so it gets the group and the ACL of that folder.
+        let draft = crate::fsio::nameless(fd)?;
+        let unnamed = draft.is_some();
+        let mut file = match draft {
+            Some(file) => file,
+            None => open_at(staged, tmp, libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CREAT | libc::O_EXCL)?,
+        };
+        // The writer stays open to the last check, so its inode number cannot come back on another file.
+        let mine = facts(&file)?.id;
+        published = (!unnamed).then_some(mine);
         file.write_all(text.as_bytes())?;
-        // The mode, owner and group go through the handle, so a link put at `tmp` cannot take them. A file that frn
-        // cannot give the same owner or extended attributes is written in place. Mask set-ID bits.
+        // The mode, owner and group go through the handle. A file that frn cannot give the same owner or extended
+        // attributes is written in place. Mask set-ID bits.
         let foreign = old.is_some_and(|(m, src)| {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(m.mode() & 0o777);
             std::os::unix::fs::fchown(&file, Some(m.uid()), Some(m.gid())).is_err()
-                || file.set_permissions(perms).is_err()
+                || chmod_fd(&file, m.mode() & 0o777).is_err()
                 || !keep_xattrs(&fd_path(src), &file)
         });
+        if unnamed {
+            crate::fsio::link_fd(&file, staged, tmp)?;
+            published = Some(mine);
+        }
         file.sync_all()?;
         // the last check before the commit, through the folder handle. The leaf must be the one that gave the
         // mode.
@@ -413,8 +468,7 @@ fn write_file_in_inner(
                     Ok(Ok(((stamp_of(&m), Some(hash), Some(mine), dir_id), note, key, target.clone())))
                 }
                 _ => {
-                    let held = open_at(fd, leaf, libc::O_PATH | libc::O_NOFOLLOW).and_then(|f| ident(&f));
-                    let text = match held.is_ok_and(|i| (i.0, i.1) == mine) {
+                    let text = match id_at(fd, leaf) == Some(mine) {
                         true => {
                             let folder = fs::read_link(fd_path(&place)).unwrap_or_else(|_| dir.to_path_buf());
                             let at = folder.join(leaf);
@@ -442,6 +496,22 @@ fn write_file_in_inner(
         // A file with more than one name keeps all of them only when it is written in place, through a handle that is
         // the file of the check.
         if now.file && (foreign || now.links > 1) {
+            // A crash can cut the write, so the copy of the text must be on the disk with its name and the name of the
+            // stage. Else frn writes nothing.
+            sync_dir(&stage.dir)
+                .and_then(|()| sync_dir(&place))
+                .map_err(|e| why("frn did not write the file, because it cannot sync the copy of the text", e))?;
+            // After a cut, the user must find the copy at its path, so no other user can have the right to move it.
+            if !stage.owned {
+                return Err(crate::fsio::other(
+                    "frn did not write the file in place, because other users can change the names in its folder",
+                ));
+            }
+            if !stage.holds(&place, published) {
+                return Err(crate::fsio::other(
+                    "frn did not write the file, because another program moved the copy of the text",
+                ));
+            }
             // the leaf of the check, opened again with no link follow, and then a write open of that inode only.
             let checked =
                 |m: &fs::Metadata| m.is_file() && Some((m.dev(), m.ino())) == now.id && stamp_of(m) == now.stamp;
@@ -473,44 +543,51 @@ fn write_file_in_inner(
             // temporary file is then not the only copy of the text, or the leaf in the pinned folder is still that file.
             // Else the temporary file stays, and the error names it.
             let done = confirm(now.id.unwrap_or_default(), tree::key_of(&out), None);
-            let named = open_at(fd, leaf, libc::O_PATH | libc::O_NOFOLLOW).and_then(|f| ident(&f));
-            keep = done.is_err() && !named.is_ok_and(|i| Some((i.0, i.1)) == now.id);
+            keep = done.is_err() && id_at(fd, leaf) != now.id;
             return done;
         }
-        // The writer stays open to the check, so its inode number cannot come back on another file.
-        let (mine, key) = (ident(&file).map(|i| (i.0, i.1))?, tree::key_of(&file));
-        let mut note = None;
+        let key = tree::key_of(&file);
+        // `left` is what stays in the stage.
+        let (mut note, mut left) = (None, None);
+        let whole = MAX_BYTES.max(now.stamp.map_or(0, |s| s.1));
+        let held = target.with_file_name(&stage.name);
         if now.id.is_some() {
-            // one exchange, so the old entry stays at the temporary name until the check after it.
+            // one exchange, so the old entry stays in the stage until the check after it.
             let swap_disabled = swap_off(&target);
             #[cfg(test)]
             crate::tests::wait_if_held(&target.with_file_name(".frn-commit"));
             check_boundary(replaced_boundary)?;
             let swapped = match swap_disabled {
                 true => Err(io::Error::from_raw_os_error(libc::EINVAL)),
-                false => rename2(fd, tmp, leaf, libc::RENAME_EXCHANGE),
+                false => stage.swap(&place, leaf, libc::RENAME_EXCHANGE),
             };
             match swapped {
                 Ok(()) => moved = true,
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return conflict(None),
-                Err(e) => {
-                    let what = "this file system cannot swap two files in one step, so frn did not change the file";
-                    return Err(no_flag(e, what));
-                }
+                Err(e) => match look(&place, leaf, limit) {
+                    // The file is gone, or a link or another item that frn cannot move took its name.
+                    Ok(seen) if seen.id != now.id => return conflict(Some(seen)),
+                    _ => {
+                        let what = "this file system cannot swap two files in one step, so frn did not change the file";
+                        return Err(no_flag(e, what));
+                    }
+                },
             }
             #[cfg(test)]
             crate::tests::wait_if_held(&target.with_file_name(".frn-after"));
             // the old entry is removed only when it is the file of the last check, read whole. A chmod after
             // that check is a change too, as the exchange put the new file there with the mode from before.
-            let after = look(&place, tmp, MAX_BYTES.max(now.stamp.map_or(0, |s| s.1)));
+            // A look that failed is not stable and has no id, so it fits no other.
+            let after = look(&stage.dir, tmp, whole).unwrap_or_default();
             let time_size = |s: Option<Stamp>| s.map(|s| (s.0, s.1));
-            let same = |a: &Look| a.id == now.id && time_size(a.stamp) == time_size(now.stamp) && a.mode == now.mode;
-            let clean = after.as_ref().is_ok_and(|a| same(a) && a.hash.is_some() && a.hash == now.hash);
-            let changed = after.as_ref().is_ok_and(|a| !same(a) || (a.hash.is_some() && now.hash.is_some()));
+            let same = after.id == now.id && time_size(after.stamp) == time_size(now.stamp) && after.mode == now.mode;
+            let clean = same && after.hash.is_some() && after.hash == now.hash;
+            let changed =
+                if same { after.hash.is_some() && now.hash.is_some() } else { after.stable || after.id.is_some() };
             note = if clean {
-                // E11: the new text is in place, and the old file stays at the temporary name.
-                unlink_at(fd, tmp).err().map(|e| {
-                    let old = target.with_file_name(tmp);
+                // E11: the new text is in place, and the old file stays in the stage.
+                unlink_at(staged, tmp, 0).err().map(|e| {
+                    left = Some(after);
+                    let old = held.join(tmp);
                     (format!("{shown} saved, but frn did not remove the old file {}: {e}", old.display()), false)
                 })
             } else {
@@ -524,18 +601,19 @@ fn write_file_in_inner(
                     let mut cand = leaf.as_os_str().to_os_string();
                     cand.push(format!(".frn-conflict-{n}"));
                     let cand = PathBuf::from(cand);
-                    if rename2(fd, tmp, &cand, libc::RENAME_NOREPLACE).is_ok() {
+                    if stage.swap(&place, &cand, libc::RENAME_NOREPLACE).is_ok() {
                         copy = Some(cand);
                         break;
                     }
                 }
                 // Another program can remove the old entry after the exchange, so a note names only an entry that is
                 // there.
-                let gone = open_at(fd, tmp, libc::O_PATH | libc::O_NOFOLLOW)
+                let gone = open_at(staged, tmp, libc::O_PATH | libc::O_NOFOLLOW)
                     .is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT));
-                let there = copy.is_some() || !gone;
+                let stays = copy.is_none() && !gone;
+                left = stays.then_some(after);
                 let why = if changed { "another program changed it during the save" } else { "frn did not verify it" };
-                Some(match copy.or_else(|| there.then(|| tmp.to_path_buf())) {
+                Some(match copy.or_else(|| stays.then(|| stage.name.join(tmp))) {
                     Some(copy) => {
                         (format!("{} keeps the old file, because {why}. {shown} saved", copy.display()), true)
                     }
@@ -548,35 +626,64 @@ fn write_file_in_inner(
             #[cfg(test)]
             crate::tests::wait_if_held(&target.with_file_name(".frn-commit"));
             check_boundary(replaced_boundary)?;
-            match rename2(fd, tmp, leaf, libc::RENAME_NOREPLACE) {
+            match stage.swap(&place, leaf, libc::RENAME_NOREPLACE) {
                 Ok(()) => moved = true,
                 Err(e) if e.raw_os_error() == Some(libc::EEXIST) => return conflict(None),
                 Err(e) => return Err(no_flag(e, "this file system cannot rename without overwrite")),
             }
         }
+        let mut also = |what: String| {
+            note = Some(match note.take() {
+                Some((text, kept)) => (format!("{text}. The {what}"), kept),
+                None => (format!("{shown} saved, but the {what}"), false),
+            })
+        };
+        // Where another user can change the names, the empty folder always stays. That is no reason for a note, which would
+        // stop the quit, the open or the save that comes after this one.
+        if left.is_none()
+            && stage.owned
+            && let Err(e) = stage.remove(&place)
+        {
+            also(format!("temporary folder {} stays: {e}", held.display()));
+            left = Some(Look { stable: true, ..Look::default() });
+        }
         // one fsync of the folder makes the new name, the removal and the copy name durable.
-        if let Err(e) = sync_folder(&place, dir) {
-            note = Some(match note {
-                Some((text, kept)) => (format!("{text}. The folder sync failed: {e}"), kept),
-                None => (format!("{shown} saved, but the folder sync failed: {e}"), false),
-            });
+        let kept = if left.is_some() { sync_dir(&stage.dir) } else { Ok(()) };
+        if let Err(e) = kept.and_then(|()| sync_dir(&place)) {
+            also(format!("folder sync failed: {e}"));
+        }
+        #[cfg(test)]
+        crate::tests::wait_if_held(&target.with_file_name(".frn-left"));
+        // The note names the stage, so the stage must still be there, with what the swap left in it.
+        if let Some(left) = left
+            && !(stage.named(&place) && look(&stage.dir, tmp, whole).is_ok_and(|now| now == left))
+        {
+            // A copy of the old file that left the stage keeps its name in the message.
+            let copy = note.filter(|_| left.id.is_none()).map_or(String::new(), |(text, _)| format!(". {text}"));
+            return Err(io::Error::other(Unverified(format!(
+                "{shown} has the new text, but frn cannot confirm its temporary folder {}, which can hold the old file{copy}",
+                held.display()
+            ))));
         }
         confirm(mine, key, note)
     })();
     // Before the commit, frn removes its temporary file on every exit, except after an in-place write that started:
     // that file can hold the only copy of the text, so the error names it. After the commit, S6 decides.
     if !moved && (result.is_ok() || !keep) {
-        let _ = in_folder(&place, name.as_ref(), 0);
+        if published.is_some() && id_at(staged, tmp) == published {
+            let _ = unlink_at(staged, tmp, 0);
+        }
+        let _ = stage.remove(&place);
     } else if !moved {
         // The folder of the handle, as in S8, because the folder can move during the write.
-        let kept = fs::read_link(fd_path(&place)).unwrap_or_else(|_| dir.to_path_buf()).join(&name);
-        return result.map_err(|e| {
-            let at = kept.display();
-            io::Error::new(
-                e.kind(),
-                format!("{e}. The file can be partly written, and the editor text is in the temporary file {at}"),
-            )
-        });
+        let folder = fs::read_link(fd_path(&place)).unwrap_or_else(|_| dir.to_path_buf());
+        let kept = folder.join(&stage.name).join(tmp);
+        let copy = match stage.holds(&place, published) {
+            true => format!("the editor text is in the temporary file {}", kept.display()),
+            false => "frn cannot confirm its temporary file".into(),
+        };
+        return result
+            .map_err(|e| io::Error::new(e.kind(), format!("{e}. The file can be partly written, and {copy}")));
     }
     result
 }

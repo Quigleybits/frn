@@ -1471,7 +1471,9 @@ mod size_tests {
                         libc::ioctl(fd, libc::TIOCCBRK)
                     };
                     let err = io::Error::last_os_error().raw_os_error();
-                    let child = std::process::Command::new("grep").args(["^SigIgn:", "/proc/self/status"]).output();
+                    let child = crate::tests::cmd_output(
+                        std::process::Command::new("grep").args(["^SigIgn:", "/proc/self/status"]),
+                    );
                     (rc, err, child)
                 });
                 let Ok((rc, err, child)) = step else { return 4 };

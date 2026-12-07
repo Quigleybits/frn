@@ -12,7 +12,7 @@ fn timing_of_r10_the_first_preview_of_a_slow_start() {
     crate::slow::wake_fd().expect("wake eventfd");
     let start = fixture("r10-start").join("A");
     let file = start.join("inner.md");
-    let git = std::process::Command::new("git").args(["init", "-q"]).current_dir(start.parent().unwrap()).status();
+    let git = cmd_status(std::process::Command::new("git").args(["init", "-q"]).current_dir(start.parent().unwrap()));
     assert!(git.is_ok_and(|s| s.success()), "git init");
     let loaded = |a: &App| a.view.as_ref().is_some_and(|v| v.content != Content::Note("loading".into()));
     let (mut frames, mut shown, mut colors, mut keyed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
