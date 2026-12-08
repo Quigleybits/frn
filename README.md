@@ -55,14 +55,7 @@ FRN_SLIM=1 RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" \
 
 Plain `cargo install frn --locked` also works and produces a `1.16 MB` binary.
 
-**Arch Linux / Omarchy (`PKGBUILD`):**
-
-```sh
-git clone --branch v0.1.1 --depth 1 https://github.com/Quigleybits/frn.git
-cd frn/contrib/arch && makepkg -si
-```
-
-AUR packages (`frn` and `frn-bin`) will be published once Arch re-opens AUR account registration.
+If you previously installed `frn` as a local Arch package (`pacman -Qm frn`), remove it with `sudo pacman -R frn` and install the pre-built GitHub Release binary above instead.
 
 ### Requirements
 
@@ -87,7 +80,7 @@ Press `F1` (or `Alt-H`) anywhere for the key overlay, and `Ctrl-Q` to quit.
 - **Editor, syntax & reload:** UTF-8 files up to `16 MB` / `1,048,576` lines, exact line-ending/final-newline preservation, auto-indent, word/grapheme wrap, built-in syntax coloring (Rust, Python, Markdown, JSON, TOML, shell; plain text above `64 KB/line`), lasting red `not saved` indicator, `D` disk reload or `<name>.frn-conflict-<n>` on save conflict, and `inotify` live reload including unfocused `F8` follow.
 - **Git UI:** off-thread marks (`M`/`S`/`U`/`!`/`↑`) rolled up onto closed folders, `Alt-G` changed-only view, `Alt-D` inline diff + hunk/file staging, `Alt-L` commit log (`1,000` commits), `Alt-C` commit one file, one folder, or the whole root, `F6` hunk jumps, and opt-in allowlisted `Alt-P` push via `~/.config/frn/push.gitconfig`.
 - **Terminal & mouse:** native `libc` raw mode, DEC 2026 sync output, OSC 0 window titles, OSC 7 cwd, Wayland `wl-copy`/`wl-paste` + OSC 52 fallback; click/double-click tree, drag/double-click auto-copy in editor, wheel scroll, draggable divider, and clickable path row.
-- **Omarchy & platform:** live ANSI-16 theme tracking plus `--theme mocha`, `NO_COLOR`/`--theme mono`, `EDITOR=frn` (`file:line[:col]`), `--write-cwd` helper, [contrib/frn.desktop](contrib/frn.desktop), and Arch `PKGBUILD` on Linux `x86_64`.
+- **Omarchy & platform:** live ANSI-16 theme tracking plus `--theme mocha`, `NO_COLOR`/`--theme mono`, `EDITOR=frn` (`file:line[:col]`), `--write-cwd` helper, and [contrib/frn.desktop](contrib/frn.desktop) on Linux `x86_64`.
 
 ## How frn compares
 
@@ -126,7 +119,7 @@ Every threat boundary is documented in [docs/security.md](docs/security.md):
 
 ## Build from source
 
-Requires stable Rust (edition 2024; tested on 1.100.1) on Linux `x86_64`. For an Arch package from a local checkout, run `makepkg -si` inside [contrib/arch](contrib/arch/PKGBUILD).
+Requires stable Rust (edition 2024; tested on 1.100.1) on Linux `x86_64`.
 
 ### Slim Cargo build
 
@@ -152,7 +145,7 @@ target/release/frn [PATH | FILE[:LINE[:COL]]]
 
 ### Shell, push & Omarchy notes
 
-- **Shell `cd`-on-exit (`bash` and `zsh`):** source [contrib/frn-cd.sh](contrib/frn-cd.sh) (`/usr/share/frn/frn-cd.sh` from the package) to run `f [PATH]` and `cd` to the last tree root on clean `Ctrl-Q` exit.
+- **Shell `cd`-on-exit (`bash` and `zsh`):** source [contrib/frn-cd.sh](contrib/frn-cd.sh) (included in the release tarball) to run `f [PATH]` and `cd` to the last tree root on clean `Ctrl-Q` exit.
 - **Allowlisted `Alt-P` push:** opt in per remote URL in `~/.config/frn/push.gitconfig` (accepts `https://` URLs with no username or `ssh://` URLs; `git@host:owner/repo.git` SCP syntax is rejected):
 
 ```ini
@@ -160,7 +153,7 @@ target/release/frn [PATH | FILE[:LINE[:COL]]]
   directPushUrl = ssh://git@github.com/owner/repo.git
 ```
 
-- **Omarchy integration:** when installed with [contrib/frn.desktop](contrib/frn.desktop) (automatic via the Arch `PKGBUILD`), the Omarchy launcher (`SUPER+SPACE`) starts `frn` via `omarchy-launch-tui` (`org.omarchy.frn`). `EDITOR=frn` works in shells and git. Do not choose `frn` under `Setup > Defaults > Editor`: `omarchy-launch-editor` only opens its built-in list of terminal editors in a terminal.
+- **Omarchy integration:** when installed with [contrib/frn.desktop](contrib/frn.desktop) (included in the release tarball), the Omarchy launcher (`SUPER+SPACE`) starts `frn` via `omarchy-launch-tui` (`org.omarchy.frn`). `EDITOR=frn` works in shells and git. Do not choose `frn` under `Setup > Defaults > Editor`: `omarchy-launch-editor` only opens its built-in list of terminal editors in a terminal.
 
 ## Keys
 

@@ -22,7 +22,6 @@
 ## Install
 - GitHub Release tarball (verified with SHA256SUMS): https://github.com/Quigleybits/frn/releases
 - Cargo: `cargo install frn --locked` (or slim: `FRN_SLIM=1 RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" cargo install frn --locked`)
-- Arch Linux / Omarchy: `git clone --depth 1 https://github.com/Quigleybits/frn.git && cd frn/contrib/arch && makepkg -si`
 
 ## CLI usage
 - `frn` — browse current directory
