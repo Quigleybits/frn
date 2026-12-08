@@ -255,10 +255,6 @@ fn is_virtual_fs(file: &std::fs::File) -> std::io::Result<bool> {
     is_virtual_fs_fd(file.as_raw_fd())
 }
 
-fn read_raw(path: &Path, meta: std::io::Result<std::fs::Metadata>, limit: u64, allow_large_image: bool) -> ReadRaw {
-    read_raw_at(path, path, meta, limit, allow_large_image)
-}
-
 fn read_raw_at(
     logical_path: &Path,
     open_path: &Path,
@@ -281,7 +277,7 @@ fn read_raw_at(
         return ReadRaw::Note(format!("file too large to open, {}{ext_hint}", human(size)));
     }
     let mut options = std::fs::OpenOptions::new();
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK | libc::O_NOCTTY);
     let file = match options.read(true).open(open_path) {
         Ok(file) => file,
         Err(e) => return ReadRaw::Note(format!("cannot read the file: {e}")),
@@ -349,8 +345,20 @@ pub fn read(path: &Path, limit: u64) -> Result<(String, bool), String> {
 }
 
 /// `read` with the metadata of `path` that the caller has already read, so the read needs no call of its own for it.
+#[inline]
 pub fn read_known(path: &Path, meta: std::io::Result<std::fs::Metadata>, limit: u64) -> Result<(String, bool), String> {
-    match read_raw(path, meta, limit, false) {
+    read_known_at(path, path, meta, limit)
+}
+
+/// Like `read_known`, opening `open_path` (e.g. `/proc/self/fd/<fd>`) while verifying `(dev, ino)` against `meta`.
+#[inline(never)]
+pub fn read_known_at(
+    logical_path: &Path,
+    open_path: &Path,
+    meta: std::io::Result<std::fs::Metadata>,
+    limit: u64,
+) -> Result<(String, bool), String> {
+    match read_raw_at(logical_path, open_path, meta, limit, false) {
         ReadRaw::Text { text, partial, .. } => Ok((text, partial)),
         ReadRaw::Image(info) => Err(info.summary()),
         ReadRaw::Note(note) | ReadRaw::UncachedNote(note) | ReadRaw::Media(_, note) => Err(note),
@@ -380,7 +388,7 @@ fn to_content(raw: ReadRaw, limit: u64) -> Content {
 /// The live preview of a file, reusing metadata the caller already fetched.
 #[cfg(test)]
 pub fn load_known(path: &Path, meta: std::io::Result<std::fs::Metadata>, limit: u64) -> Content {
-    to_content(read_raw(path, meta, limit, true), limit)
+    to_content(read_raw_at(path, path, meta, limit, true), limit)
 }
 
 /// Opens `path` once via `O_PATH | O_CLOEXEC`, validates containment against `root` via kernel `beneath()` (catching

@@ -42,6 +42,7 @@ pub struct Link {
 
 impl Link {
     /// Puts up `step` for the main loop and wakes it.
+    #[inline(never)]
     pub fn show(&self, step: Step) {
         *self.step.lock().unwrap_or_else(PoisonError::into_inner) = Some(step);
         crate::slow::wake();
@@ -52,6 +53,7 @@ impl Link {
     }
 
     /// Waits for the approval of step `n`. A stop cancels, also one that came after the approval.
+    #[inline(never)]
     fn wait(&self, n: u8) -> Result<(), String> {
         while self.go.load(Relaxed) < n && !self.stop.load(Relaxed) {
             std::thread::park();
@@ -138,10 +140,12 @@ impl Run<'_> {
     }
 
     /// A git in the read sandbox that ends within 10 seconds.
+    #[inline(never)]
     fn run(&self, at: &Path, fixed: &str, args: &[&str]) -> Result<Output, String> {
         self.git(&self.reader, at, fixed, args, 10, false)?.ok_or_else(|| "git took over 10 seconds".into())
     }
 
+    #[inline(never)]
     fn read(&self, at: &Path, fixed: &str, args: &[&str]) -> Result<Vec<u8>, String> {
         self.run(at, fixed, args).and_then(ok)
     }
@@ -151,7 +155,12 @@ type Ran = Result<Option<Output>, String>;
 /// The push run of the bound repo `s`. It shows each step on `link` and waits there for each approval.
 pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
     let ((top, git_dir, _), reader) = (&s.id, crate::sandbox::git().map_err(Option::unwrap_or_default)?);
-    let vars: Vec<_> = VARS.iter().filter_map(|&n| Some((n, kept(std::env::var_os(n))?))).collect();
+    let mut vars = Vec::new();
+    for n in VARS {
+        if let Some(v) = kept(std::env::var_os(n)) {
+            vars.push((n, v));
+        }
+    }
     let ssh = PathBuf::from("/usr/bin/ssh");
     #[cfg(test)]
     let (vars, ssh) = TEST.take().unwrap_or((vars, ssh));
@@ -170,9 +179,17 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
     let [fmt @ (b"sha1" | b"sha256"), b"files", b"false", hooks, a, head, b""] = lines[..] else {
         return Err("frn pushes only a branch with a commit, from a full clone with the files backend".into());
     };
-    let mut packs = std::fs::read_dir(objects.join("pack")).into_iter().flatten().flatten();
-    let promisor = cfg.iter().any(|e| e.0 == b"extensions.partialclone" || e.0.ends_with(b".promisor"))
-        || packs.any(|p| p.path().extension() == Some(OsStr::new("promisor")));
+    let mut promisor = cfg.iter().any(|e| e.0 == b"extensions.partialclone" || e.0.ends_with(b".promisor"));
+    if !promisor && let Ok(rd) = std::fs::read_dir(objects.join("pack")) {
+        for entry in rd {
+            if let Ok(p) = entry
+                && p.path().extension() == Some(OsStr::new("promisor"))
+            {
+                promisor = true;
+                break;
+            }
+        }
+    }
     let lone = own_objects(git_dir, &objects) && !path.iter().any(|c| b"\r\n".contains(c));
     let ids0 = ids();
     let full = *git_dir == top.join(".git") && !ids0.contains(&None) && !promisor && lone;
@@ -211,8 +228,10 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
     let (get, put) = ("remote get-url --all", "remote get-url --all --push");
     let urls = |at: &Path, r: &str, how: &str| g.read(at, how, &[r]);
     let s = text(&urls(top, &r, put)?).strip_suffix('\n').unwrap_or_default().to_string();
-    let on = s.strip_prefix("https://").is_some_and(|h| !h.contains('@')) || s.starts_with("ssh://");
-    let url = (on || cfg!(test) && s.starts_with("file://")) && !s.contains("::") && only(s.as_bytes(), b"._~/:@%+-");
+    let on = s.strip_prefix("https://").is_some_and(|h| !h.as_bytes().contains(&b'@')) || s.starts_with("ssh://");
+    let url = (on || cfg!(test) && s.starts_with("file://"))
+        && !crate::text::has(&s, "::")
+        && only(s.as_bytes(), b"._~/:@%+-");
     need_s(url, || format!("frn pushes only to one https:// URL with no user name, or one ssh:// URL, for {r}"))?;
     let file = var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config"))).unwrap_or_default();
     let file = file.join("frn/push.gitconfig");
@@ -250,7 +269,7 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
     let frozen = urls(&dir, "frn", get)? == shown.as_bytes() && urls(&dir, "frn", put)? == shown.as_bytes();
     need(frozen, "the transfer repo has other URLs than the shown one")?;
     let net = Arc::new(Sandbox::net().map_err(|e| e.to_string())?);
-    let auth = |o: &Output| REFUSED.iter().any(|p| text(&o.stderr).contains(p));
+    let auth = |o: &Output| REFUSED.iter().any(|p| crate::text::has(&text(&o.stderr), p));
     link.show(Step::Show(vec![format!("Connect to {r}? Enter / Esc"), s.clone(), d.clone()], 2));
     link.wait(2)?;
     link.show(Step::Show(vec![format!("Checking {r}")], 1));
@@ -304,13 +323,18 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
         Err(e) => return Err(format!("{unsure} ({e})")),
     };
     let (tab, out) = (format!("\t{spec}\t"), text(&o.stdout));
-    let rows: Vec<&str> = out.lines().filter(|l| l.get(1..).is_some_and(|l| l.starts_with(&tab))).collect();
+    let mut rows = Vec::new();
+    for l in out.lines() {
+        if l.get(1..).is_some_and(|l| l.starts_with(&tab)) {
+            rows.push(l);
+        }
+    }
     let mut note = match (o.status.code(), &rows[..]) {
         (Some(0), [row]) if row.starts_with(' ') => format!("Pushed {a}"),
         (Some(0), [row]) if row.starts_with('=') => format!("{r} {d} is already at {a}"),
         (_, [row]) if row.ends_with("\t[rejected] (stale info)") => return Err(format!("{r} moved. Alt-P again")),
         // A lost server report is no refusal: the remote can have the commits.
-        (_, [row]) if row.contains("\t[remote failure]") => return Err(unsure),
+        (_, [row]) if crate::text::has(row, "\t[remote failure]") => return Err(unsure),
         (_, [row]) if row.starts_with('!') => return Err(format!("{r} refused the push: {}", &row[1 + tab.len()..])),
         _ if auth(&o) => return Err(AUTH.into()),
         _ => return Err(unsure),
@@ -358,18 +382,33 @@ fn need_s(ok: bool, why: impl FnOnce() -> String) -> Result<(), String> {
 }
 
 /// The `key\nvalue` records of `git config --list -z`.
+#[inline(never)]
 fn pairs(list: &[u8]) -> Vec<(&[u8], &[u8])> {
-    let records = list.split(|&c| c == 0).map(|e| e.split_at(e.iter().position(|&c| c == b'\n').unwrap_or(e.len())));
-    records.filter(|e| !e.0.is_empty()).map(|(k, v)| (k, v.get(1..).unwrap_or(v))).collect()
+    let mut out = Vec::new();
+    for e in list.split(|&c| c == 0) {
+        let nl = e.iter().position(|&c| c == b'\n').unwrap_or(e.len());
+        if nl > 0 {
+            out.push((&e[..nl], e.get(nl + 1..).unwrap_or(&[])));
+        }
+    }
+    out
 }
 
 /// The values of the key `k` in `pairs`.
+#[inline(never)]
 fn values<'a>(pairs: &[(&'a [u8], &'a [u8])], k: &[u8]) -> Vec<&'a [u8]> {
-    pairs.iter().filter(|e| e.0 == k).map(|e| e.1).collect()
+    let mut out = Vec::new();
+    for &(ek, ev) in pairs {
+        if ek == k {
+            out.push(ev);
+        }
+    }
+    out
 }
 
 /// True when `.git/commondir` and `.git/objects/info/alternates` are absent (fail-closed) and no immediate entry of
 /// `.git/objects/`, `.git/objects/info/`, or `.git/objects/pack/` is a symlink.
+#[inline(never)]
 fn own_objects(git_dir: &Path, objects: &Path) -> bool {
     let missing = |p: PathBuf| {
         matches!(
@@ -400,6 +439,7 @@ fn own_objects(git_dir: &Path, objects: &Path) -> bool {
 }
 
 /// True when `p` is canonical and root or the user owns each of its parts, which no group or other user can write.
+#[inline(never)]
 fn owned(p: &Path) -> bool {
     // SAFETY: getuid only reads the id of this process.
     let uid = unsafe { libc::getuid() };

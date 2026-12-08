@@ -157,8 +157,8 @@ pub fn wake_fd() -> Option<i32> {
 }
 
 /// For the tests: in the child of a fork, a wake `eventfd` of its own in place of its copy of the parent's. So the
-/// background results of the parent do not wake the child, and the child takes no wake of the parent (A434 c12 review
-/// 2). The tests make the parent's before each fork, so the number that this closes is the child's copy of it.
+/// background results of the parent do not wake the child, and the child takes no wake of the parent. The tests make
+/// the parent's before each fork, so the number that this closes is the child's copy of it.
 #[cfg(test)]
 pub fn fresh_wake() {
     // SAFETY: `eventfd` takes no pointers.

@@ -369,7 +369,15 @@ impl App {
         }
         let stops: Vec<usize> = match self.git.gut(self.gutter_tag().as_ref()) {
             Some(Gut::Marks(hunks)) => hunks.stops.clone(),
-            Some(Gut::Rows(rows, ..)) => (0..rows.len()).filter(|&i| rows[i].0 == '@').collect(),
+            Some(Gut::Rows(rows, ..)) => {
+                let mut out = Vec::new();
+                for (i, r) in rows.iter().enumerate() {
+                    if r.0 == '@' {
+                        out.push(i);
+                    }
+                }
+                out
+            }
             _ => {
                 if first_arm && self.git.source.is_some() && self.gutter_tag().is_some() {
                     self.pending_jump = Some(forward);
@@ -447,15 +455,15 @@ impl App {
                 [Some("the diff has no current rows"), Some("select a file in the tree to stage it")][usize::from(tree)]
             }
             _ if raw.is_none() => Some("open a git repo to stage"),
-            Some((_, m, _, _)) if key.is_lowercase() && (m, key) != (0, 's') && (m, key) != (1, 'u') => {
+            Some((_, m, _, _)) if key.is_ascii_lowercase() && (m, key) != (0, 's') && (m, key) != (1, 'u') => {
                 Some("s stages in [unstaged] and u unstages in [staged]")
             }
-            Some((_, _, 0, _)) if key.is_lowercase() => Some("select a hunk"),
+            Some((_, _, 0, _)) if key.is_ascii_lowercase() => Some("select a hunk"),
             _ if !self.git.gutter_free() => Some("git is busy: press it again"),
             _ => self.commit_waits(),
         };
         let (Some((path, mode, hunk, seen)), Some(raw), None) = (at, raw, why) else {
-            return self.msg = why.map(|why| (why.replace("commit", "stage"), Tone::Bad));
+            return self.msg = why.map(|why| (crate::text::replace_str(why, "commit", "stage"), Tone::Bad));
         };
         let (path, source) = (path.clone(), self.git.source.clone().unwrap_or_default());
         let act = crate::commit::Write::Stage((raw, key, mode, hunk, seen));

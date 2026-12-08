@@ -664,7 +664,8 @@ fn read_dir_from_fd(
     let mut capped = false;
     let mut rows: Vec<Row> = Vec::new();
     let dir_meta = Arc::new(DirMeta { path: path.to_path_buf(), key });
-    for e in entries.flatten() {
+    for e in entries {
+        let Ok(e) = e else { continue };
         if rows.len() >= cap {
             if e.file_name() != ".git" {
                 capped = true;
@@ -1455,7 +1456,7 @@ impl<'a> Filter<'a> {
                 parts.push(part);
             }
         }
-        let relative = text.contains('/');
+        let relative = text.as_bytes().contains(&b'/');
         let mut mask = 0u128;
         let mut single_ascii = false;
         if !relative {
@@ -2867,7 +2868,12 @@ impl Tree {
             retain_paths(&mut self.dirty, &mut keep);
             retain_paths(&mut self.stale, &mut keep);
             retain_paths(&mut self.quiet.0, &mut keep);
-            let dead_lists: Vec<PathBuf> = self.lists.keys().filter(|p| !keep(p)).cloned().collect();
+            let mut dead_lists = Vec::new();
+            for p in self.lists.keys() {
+                if !keep(p) {
+                    dead_lists.push(p.clone());
+                }
+            }
             retain_reading(&mut self.reading, &mut keep);
             dead_lists
         };
@@ -3332,7 +3338,8 @@ impl Tree {
         let normal = self.lists.get_mut(parent);
         let (scanned, previous) =
             self.search.as_mut().map_or((None, None), |s| (s.lists.get_mut(parent), s.previous.get_mut(parent)));
-        for list in [normal, scanned, previous].into_iter().flatten() {
+        for list in [normal, scanned, previous] {
+            let Some(list) = list else { continue };
             saved_key(edit_rows(&mut list.rows), path, was, now);
             if let Some(warm) = &mut list.warm {
                 saved_key(edit_rows(&mut warm.children), path, was, now);
@@ -3497,7 +3504,12 @@ impl Tree {
         let keep_live = |p: &Path, root: &Path, open: &HashSet<PathBuf>| {
             p == root || (open.contains(p) && (visited.contains(p) || under_missing(p)))
         };
-        let dead: Vec<PathBuf> = self.lists.keys().filter(|p| !keep_live(p, &self.root, &self.open)).cloned().collect();
+        let mut dead = Vec::new();
+        for p in self.lists.keys() {
+            if !keep_live(p, &self.root, &self.open) {
+                dead.push(p.clone());
+            }
+        }
         for p in &dead {
             dropped_any |= self.remove_listing(p);
         }
@@ -3577,12 +3589,22 @@ impl Tree {
         if !stamps.iter().any(|(p, _)| covered(p)) {
             return stamps.clone();
         }
-        stamps.iter().filter(|(p, _)| !covered(p)).cloned().collect::<Vec<_>>().into()
+        let mut kept = Vec::new();
+        for item in stamps.iter() {
+            if !covered(&item.0) {
+                kept.push(item.clone());
+            }
+        }
+        kept.into()
     }
 
     #[inline(never)]
     fn stamp_watch(&self) -> Vec<(PathBuf, Seen)> {
-        self.lists.iter().map(|(p, l)| (p.clone(), self.check_stamps(p, &l.stamps))).collect()
+        let mut out = Vec::with_capacity(self.lists.len());
+        for (p, l) in &self.lists {
+            out.push((p.clone(), self.check_stamps(p, &l.stamps)));
+        }
+        out
     }
 
     #[inline(never)]
@@ -3620,8 +3642,12 @@ impl Tree {
             asked |= self.check(d, s).is_some();
         }
         // A dirty folder with no listing, such as a first read that got no thread, is not in `lists`.
-        let first: Vec<PathBuf> =
-            self.dirty.iter().filter(|d| !self.lists.contains_key(d.as_path())).cloned().collect();
+        let mut first = Vec::new();
+        for d in &self.dirty {
+            if !self.lists.contains_key(d.as_path()) {
+                first.push(d.clone());
+            }
+        }
         for d in first {
             if self.read(&d, None, None, true) {
                 self.dirty.remove(d.as_path());

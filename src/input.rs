@@ -672,7 +672,7 @@ fn parse_csi(buf: &[u8]) -> ParseAction {
                 let Some((mods, kind)) = parse_strict_mod_kind(second) else {
                     return ParseAction::Drop;
                 };
-                if mods == KeyModifiers::NONE && !second.contains(':') {
+                if mods == KeyModifiers::NONE && !second.as_bytes().contains(&b':') {
                     return ParseAction::Drop;
                 }
                 return ParseAction::Emit(InputEvent::Key(KeyEvent::new_with_kind(KeyCode::F(3), mods, kind)));
@@ -2291,7 +2291,13 @@ mod unix_io {
             let taint = self
                 .paste_tainted
                 .then(|| self.paste_quiet_until.map_or(Duration::ZERO, |d| d.saturating_duration_since(now)));
-            let effective = [timeout, esc, taint].into_iter().flatten().min();
+            let mut effective = timeout;
+            if let Some(d) = esc {
+                effective = Some(effective.map_or(d, |e| e.min(d)));
+            }
+            if let Some(d) = taint {
+                effective = Some(effective.map_or(d, |e| e.min(d)));
+            }
             let ms: i32 = effective.map_or(-1, dur_ms_ceil);
             let (signals, stops) = fds().unwrap_or((-1, -1));
             let tty_events = if owed { libc::POLLIN | libc::POLLOUT } else { libc::POLLIN };

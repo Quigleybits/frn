@@ -1119,7 +1119,7 @@ const NOT_FIRST: &str = "frn runs in a user namespace that does not show the rea
 pub fn first_namespace(uid_map: &str) -> bool {
     let mut lines = uid_map.lines();
     match (lines.next(), lines.next()) {
-        (Some(line), None) => line.split_whitespace().eq(["0", "0", "4294967295"]),
+        (Some(line), None) => line.split_ascii_whitespace().eq(["0", "0", "4294967295"]),
         _ => false,
     }
 }

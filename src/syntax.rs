@@ -647,62 +647,63 @@ mod imp {
     }
 
     fn ticks_bytes(b: &[u8]) -> usize {
-        b.iter().take_while(|&&ch| ch == b'`').count()
+        let mut n = 0;
+        while n < b.len() && b[n] == b'`' {
+            n += 1;
+        }
+        n
     }
 
-    fn counted_bytes(b: &[u8], t: &mut [Token]) {
-        let runs = || {
-            let mut i = 0;
-            std::iter::from_fn(move || {
-                i += b[i..].iter().position(|&ch| ch == b'`')?;
-                let n = ticks_bytes(&b[i..]);
-                i += n;
-                Some((i - n, n))
-            })
+    fn ticks(c: &[char]) -> usize {
+        let mut n = 0;
+        while n < c.len() && c[n] == '`' {
+            n += 1;
+        }
+        n
+    }
+
+    #[inline(never)]
+    fn counted_dyn(len: usize, is_tick: &dyn Fn(usize) -> bool, t: &mut [Token]) {
+        let next_run = |mut i: usize| -> Option<(usize, usize)> {
+            while i < len && !is_tick(i) {
+                i += 1;
+            }
+            if i >= len {
+                return None;
+            }
+            let start = i;
+            while i < len && is_tick(i) {
+                i += 1;
+            }
+            Some((start, i - start))
         };
         let (mut short, mut long) = ([0; 64], Vec::new());
-        runs().for_each(|(_, n)| *left(&mut short, &mut long, n) += 1);
-        let mut open = None;
-        for (i, n) in runs() {
+        let mut i = 0;
+        while let Some((start, n)) = next_run(i) {
+            *left(&mut short, &mut long, n) += 1;
+            i = start + n;
+        }
+        let (mut open, mut i) = (None, 0);
+        while let Some((start, n)) = next_run(i) {
             let more = left(&mut short, &mut long, n);
             *more -= 1;
             match open {
-                Some((from, m)) if m == n => (t[from..i + n].fill(Token::Code), open = None).1,
-                None if *more > 0 => open = Some((i, n)),
+                Some((from, m)) if m == n => (t[from..start + n].fill(Token::Code), open = None).1,
+                None if *more > 0 => open = Some((start, n)),
                 _ => {}
             }
+            i = start + n;
         }
     }
 
-    /// The number of backticks at the start of `c`.
-    fn ticks(c: &[char]) -> usize {
-        c.iter().take_while(|&&ch| ch == '`').count()
+    fn counted_bytes(b: &[u8], t: &mut [Token]) {
+        counted_dyn(b.len(), &|i| b[i] == b'`', t);
     }
 
     /// The code spans of `c`, from a count of the runs of each length that are still to come. The count keeps no list of
     /// the runs, so a line of many runs takes no more memory.
     fn counted(c: &[char], t: &mut [Token]) {
-        let runs = || {
-            let mut i = 0;
-            std::iter::from_fn(move || {
-                i += c[i..].iter().position(|&ch| ch == '`')?;
-                let n = ticks(&c[i..]);
-                i += n;
-                Some((i - n, n))
-            })
-        };
-        let (mut short, mut long) = ([0; 64], Vec::new());
-        runs().for_each(|(_, n)| *left(&mut short, &mut long, n) += 1);
-        let mut open = None;
-        for (i, n) in runs() {
-            let more = left(&mut short, &mut long, n);
-            *more -= 1;
-            match open {
-                Some((from, m)) if m == n => (t[from..i + n].fill(Token::Code), open = None).1,
-                None if *more > 0 => open = Some((i, n)),
-                _ => {}
-            }
-        }
+        counted_dyn(c.len(), &|i| c[i] == '`', t);
     }
 
     /// The count of the runs of `n` backticks: in a fixed array for short runs, in a tiny linear `Vec` for >= 64.

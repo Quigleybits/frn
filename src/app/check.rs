@@ -60,7 +60,11 @@ impl App {
 
     /// Directories to watch with Linux `inotify`, prioritizing active document, preview, and root ahead of subdirectories.
     pub fn watch_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs: Vec<_> = self.watch_parents().into_iter().flatten().map(Path::to_path_buf).collect();
+        let mut dirs = Vec::new();
+        for p in self.watch_parents() {
+            let Some(p) = p else { continue };
+            dirs.push(p.to_path_buf());
+        }
         dirs.push(self.tree.root.clone());
         dirs.extend(self.tree.watch_dirs());
         dirs
@@ -233,7 +237,7 @@ impl App {
                             !rejected,
                         ));
                     }
-                    let (at, text) = read_at(&path, MAX_BYTES, None, bpin.as_ref());
+                    let (at, text) = read_at(&path, MAX_BYTES, None, bpin.as_ref(), None);
                     now = at.0;
                     if at.5.is_some() {
                         probed_target = at.5.clone();

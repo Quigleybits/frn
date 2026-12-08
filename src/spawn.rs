@@ -400,13 +400,19 @@ impl Command {
         for arg in &self.args {
             argv_storage.push(cstring_os(arg)?);
         }
-        let mut argv_ptrs: Vec<*const libc::c_char> = argv_storage.iter().map(|s| s.as_ptr()).collect();
-        argv_ptrs.push(std::ptr::null());
+        let to_ptrs = |v: &[CString]| {
+            let mut out = Vec::with_capacity(v.len() + 1);
+            for s in v {
+                out.push(s.as_ptr());
+            }
+            out.push(std::ptr::null());
+            out
+        };
+        let argv_ptrs = to_ptrs(&argv_storage);
 
         // Pre-build `envp` before `fork()`, plus capture the effective `PATH` for parent-side resolution.
         let (envp_storage, effective_path) = self.build_envp()?;
-        let mut envp_ptrs: Vec<*const libc::c_char> = envp_storage.iter().map(|s| s.as_ptr()).collect();
-        envp_ptrs.push(std::ptr::null());
+        let envp_ptrs = to_ptrs(&envp_storage);
 
         // Resolve bare program names against effective `PATH` in the parent BEFORE `fork()`, so the child performs
         // one direct `execve()` with exact errno reporting.

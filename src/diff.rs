@@ -95,8 +95,13 @@ fn align(old: &[u8], new: &[u8], cancel: &dyn Fn() -> bool, mut edits: Option<&m
         let next = ids.len() as u32;
         *ids.entry(record).or_insert(next)
     };
-    let a: Vec<u32> = ma.iter().map(|&r| id(r)).collect();
-    let b: Vec<u32> = mb.iter().map(|&r| id(r)).collect();
+    let (mut a, mut b) = (Vec::with_capacity(ma.len()), Vec::with_capacity(mb.len()));
+    for &r in ma {
+        a.push(id(r));
+    }
+    for &r in mb {
+        b.push(id(r));
+    }
     let na = a.iter().copied().max().map_or(0, |m| m + 1);
     let all = || (vec![true; a.len()], vec![true; b.len()]);
     let (del, ins) = if b.iter().any(|&x| x < na) { myers(&a, &b, cancel)?.unwrap_or_else(all) } else { all() };

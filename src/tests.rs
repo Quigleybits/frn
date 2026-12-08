@@ -36,6 +36,8 @@ mod git_view;
 mod git_write;
 mod limits_identity;
 mod parity;
+mod project_search;
+pub(crate) use project_search::record_search_open;
 mod save;
 mod security;
 mod signals;

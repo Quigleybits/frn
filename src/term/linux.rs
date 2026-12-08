@@ -567,7 +567,14 @@ fn write_all(fd: RawFd, mut rest: &[u8], end: Option<Instant>, stop: &dyn Fn() -
 const MAX_DIM: u16 = 4096;
 /// The longest wait of a frame for the terminal: `STEP`, and at most the time to its deadline and to a due Escape.
 fn frame_wait(left: Option<Duration>, esc: Option<Duration>) -> Duration {
-    [left, esc].into_iter().flatten().fold(STEP, Duration::min)
+    let mut d = STEP;
+    if let Some(x) = left {
+        d = d.min(x);
+    }
+    if let Some(x) = esc {
+        d = d.min(x);
+    }
+    d
 }
 
 /// Largest `columns * rows` from any source, so a bad size cannot make the renderer allocate gigabytes.

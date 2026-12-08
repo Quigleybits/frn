@@ -30,7 +30,7 @@ impl App {
                     return;
                 }
                 return if c.step <= 2 && text.chars().any(|ch| !ch.is_control()) {
-                    c.field.insert(&text.replace("\r\n", " ").replace(['\r', '\n'], " "))
+                    c.field.insert(&norm_eol(text, ' '))
                 };
             }
             return;
@@ -59,6 +59,19 @@ impl App {
                 self.search();
             };
         }
+        if let Some(ps) = &mut self.psearch {
+            let before = ps.bar.edits();
+            let prev_hash = crate::fsio::digest(ps.bar.text().as_bytes());
+            ps.bar.insert(text);
+            if ps.bar.edits() != before {
+                ps.clamp_query();
+                self.field_rect = None;
+                if crate::fsio::digest(ps.bar.text().as_bytes()) != prev_hash {
+                    self.psearch_restart();
+                }
+            }
+            return;
+        }
         if self.focus == Focus::Edit && self.doc_shown() && self.prompt.is_none() {
             // The paste puts `breaks + 1` lines in place of the lines of the selection, so the check counts the
             // document that the paste would make, before any copy of the text.
@@ -71,7 +84,7 @@ impl App {
                 return self.bad_s(note);
             }
             if let Some(doc) = &mut self.doc {
-                doc.buf.insert(&text.replace("\r\n", "\n").replace('\r', "\n"), Kind::Other);
+                doc.buf.insert(&norm_eol(text, '\n'), Kind::Other);
                 doc.follow = false;
             }
             self.reveal();
@@ -110,7 +123,7 @@ impl App {
         let push = false;
         if ctrl && key.code == KeyCode::Char('q') && (self.prompt.is_none() || push) {
             self.going.iter_mut().for_each(|g| g.2 = false);
-            (self.help, self.bar, self.naming, self.seek) = (None, None, None, None);
+            (self.help, self.bar, self.naming, self.seek, self.psearch) = (None, None, None, None, None);
             #[cfg(feature = "git")]
             {
                 self.diff = None;
@@ -156,7 +169,8 @@ impl App {
         let diff_open = self.diff.is_some();
         #[cfg(not(feature = "git"))]
         let diff_open = false;
-        let field = self.bar.is_some() || self.naming.is_some() || self.seek.is_some() || commit_open;
+        let field =
+            self.bar.is_some() || self.naming.is_some() || self.seek.is_some() || self.psearch.is_some() || commit_open;
         if ctrl && key.code == KeyCode::Char('v') && (field || (self.focus == Focus::Edit && !diff_open)) {
             return self.paste_clip();
         }
@@ -175,6 +189,9 @@ impl App {
         }
         if self.seek.is_some() {
             return self.seek_key(key.code, ctrl, alt_only, shift);
+        }
+        if self.psearch.is_some() {
+            return self.psearch_key(key.code, ctrl, alt_only, shift);
         }
         #[cfg(feature = "git-write")]
         if self.commit.is_some() {
@@ -235,6 +252,8 @@ impl App {
             _ if alt_c => self.open_commit(Some(false)),
             #[cfg(feature = "git")]
             KeyCode::Char('g') if key.modifiers == KeyModifiers::ALT => _ = press.then(|| self.toggle_pick()),
+            KeyCode::Char('f') if ctrl && shift => self.open_psearch(),
+            KeyCode::Char('/') if alt_only => self.open_psearch(),
             KeyCode::Char(c @ ('f' | 'g')) if ctrl => self.start_seek(c == 'f'),
             KeyCode::Char('l') if ctrl => {
                 (self.bar, self.chord, self.replay, self.field_rect) = (Some(self.root_bar()), true, None, None)
@@ -910,6 +929,67 @@ impl App {
             self.field_rect = None;
             self.search();
         }
+        if cut && kind == FieldKind::Search {
+            self.field_rect = None;
+            if let Some(ps) = &mut self.psearch {
+                ps.clamp_query();
+            }
+            self.psearch_restart();
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn open_psearch(&mut self) {
+        self.field_rect = None;
+        self.psearch = Some(crate::search::ProjectSearch::new(self.search_pool.handle()));
+    }
+
+    #[inline(never)]
+    pub(super) fn psearch_restart(&mut self) {
+        let Some(ps) = &mut self.psearch else { return };
+        let pin = self.root_pin.as_ref().map(|p| Arc::clone(&p.fd));
+        ps.start(pin, self.root_gen, self.root_ver, self.root_rejected);
+    }
+
+    #[inline(never)]
+    pub(super) fn psearch_key(&mut self, code: KeyCode, ctrl: bool, alt: bool, shift: bool) {
+        let page = self.page().saturating_sub(2).max(1) as isize;
+        let Some(ps) = &mut self.psearch else { return };
+        match code {
+            KeyCode::Esc => {
+                self.psearch = None;
+                self.field_rect = None;
+            }
+            KeyCode::Enter => {
+                let Some(hit) = ps.hits.get(ps.sel) else { return };
+                let (rel, line, col, ps_gen, ps_ver) = (hit.rel.clone(), hit.line, hit.col, ps.root_gen, ps.root_ver);
+                let pos = Pos::new(line.saturating_sub(1) as usize, col as usize);
+                self.psearch = None;
+                self.field_rect = None;
+                self.ask_open_search(rel, pos, ps_gen, ps_ver);
+            }
+            KeyCode::Up => ps.move_by(-1),
+            KeyCode::Down => ps.move_by(1),
+            KeyCode::PageUp => ps.move_by(-page),
+            KeyCode::PageDown => ps.move_by(page),
+            KeyCode::Home if !ctrl && !alt && !shift && !ps.hits.is_empty() => ps.move_edge(false),
+            KeyCode::End if !ctrl && !alt && !shift && !ps.hits.is_empty() => ps.move_edge(true),
+            KeyCode::Char('f') if ctrl && shift => ps.bar.select_all(),
+            KeyCode::Char('/') if alt => ps.bar.select_all(),
+            KeyCode::Char('c') if ctrl => self.bar_copy(FieldKind::Search, false),
+            KeyCode::Char('x') if ctrl => self.bar_copy(FieldKind::Search, true),
+            _ => {
+                let before = ps.bar.edits();
+                let prev_hash = crate::fsio::digest(ps.bar.text().as_bytes());
+                if ps.bar.edit_key(code, ctrl, alt, shift) && ps.bar.edits() != before {
+                    ps.clamp_query();
+                    self.field_rect = None;
+                    if crate::fsio::digest(ps.bar.text().as_bytes()) != prev_hash {
+                        self.psearch_restart();
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn bar_mut(&mut self, kind: FieldKind) -> Option<&mut Bar> {
@@ -917,10 +997,31 @@ impl App {
             FieldKind::Path => self.bar.as_mut(),
             FieldKind::Rename | FieldKind::New => self.naming.as_mut().map(|(_, b)| b),
             FieldKind::Seek => self.seek.as_mut().map(|(_, b)| b),
+            FieldKind::Search => self.psearch.as_mut().map(|s| &mut s.bar),
             #[cfg(feature = "git-write")]
             FieldKind::Commit => self.commit.as_mut().filter(|c| c.step <= 2).map(|c| &mut c.field),
             #[cfg(not(feature = "git-write"))]
             FieldKind::Commit => None,
         }
     }
+}
+
+#[inline(never)]
+fn norm_eol(text: &str, to: char) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(b.len());
+    let (mut start, mut i) = (0, 0);
+    while i < b.len() {
+        if b[i] == b'\r' || b[i] == b'\n' {
+            out.push_str(&text[start..i]);
+            out.push(to);
+            if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
+                i += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push_str(&text[start..]);
+    out
 }

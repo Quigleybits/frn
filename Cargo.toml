@@ -1,6 +1,6 @@
 [package]
 name = "frn"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Fast, security-first Linux terminal file browser, editor, and sandboxed git UI"
 license = "MIT"

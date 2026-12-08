@@ -649,7 +649,7 @@ impl Git {
             HOOK.with(|h| *h.borrow_mut() = hook);
             let got = crate::commit::job(&source, &bind, &scope, write, end, &stop);
             // The shared commit preflight refusals name the stage write that they stop.
-            let got = got.map_err(|e| if stage { e.replace("commit", "stage") } else { e });
+            let got = got.map_err(|e| if stage { crate::text::replace_str(&e, "commit", "stage") } else { e });
             drop(out);
             send.send(got);
         });
@@ -858,26 +858,35 @@ pub fn folders(root: &Path, marks: &Marks) -> Marks {
 /// name with `=`, or control character. Reads the `config --name-only -z` form: every name ends with a NUL, so output
 /// without a final NUL (cut short) also fails closed.
 pub fn safe_args(filters: &str) -> Option<Vec<String>> {
-    let mut args = vec!["core.fsmonitor=false".to_string(), "protocol.allow=never".to_string()];
+    let mut args = vec![
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
+        "-c".to_string(),
+        "protocol.allow=never".to_string(),
+    ];
     let mut seen: Vec<&[u8]> = Vec::new();
-    let names = if filters.is_empty() { None } else { Some(filters.strip_suffix('\0')?) };
-    for key in names.into_iter().flat_map(|n| n.split('\0')) {
-        if key.is_empty() || key.contains(char::is_control) {
-            return None;
-        }
-        let (name, var) = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.'))?;
-        let var_ok = matches!(var.bytes().next(), Some(b) if b.is_ascii_alphabetic())
-            && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-        if name.is_empty() || name.contains('=') || !var_ok {
-            return None;
-        }
-        let nb = name.as_bytes();
-        if !seen.contains(&nb) {
-            seen.push(nb);
-            args.extend(["clean=", "smudge=", "process=", "required=false"].map(|v| format!("filter.{name}.{v}")));
+    if !filters.is_empty() {
+        for key in filters.strip_suffix('\0')?.split('\0') {
+            if key.is_empty() || key.contains(char::is_control) {
+                return None;
+            }
+            let (name, var) = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.'))?;
+            let var_ok = matches!(var.bytes().next(), Some(b) if b.is_ascii_alphabetic())
+                && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            if name.is_empty() || name.as_bytes().contains(&b'=') || !var_ok {
+                return None;
+            }
+            let nb = name.as_bytes();
+            if !seen.contains(&nb) {
+                seen.push(nb);
+                for v in ["clean=", "smudge=", "process=", "required=false"] {
+                    args.push("-c".to_string());
+                    args.push(format!("filter.{name}.{v}"));
+                }
+            }
         }
     }
-    Some(args.into_iter().flat_map(|a| ["-c".to_string(), a]).collect())
+    Some(args)
 }
 
 /// The variables that git keeps, so that it reads the config of the user, each only when it is an absolute path: git
@@ -1153,7 +1162,13 @@ fn marks(
         let out = run(pre, args, args[0] == "rev-parse")?;
         answer(out, args[0], quiet).map_err(|e| failed.set(Some(e))).ok()
     };
-    let to_os = |args: Vec<String>| args.into_iter().map(OsString::from).collect::<Vec<_>>();
+    let to_os = |args: Vec<String>| {
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            out.push(OsString::from(a));
+        }
+        out
+    };
     let Some(safe) = safe_args("").map(to_os) else { return Base::default() };
     // The status paths start at the top folder of the repo. git gives the folders from the top folder down to `root`,
     // so the top folder has the form of `root` and the marks have the paths of the tree rows. frn reads no path for
@@ -1414,19 +1429,24 @@ pub fn peek_rows(got: Result<Option<Output>, String>, list: bool) -> Option<Gut>
         Err(why) => return Some(Gut::Note(format!("no {what}: {why}"))),
     };
     if !list {
-        let sign = |l: &str| l.chars().next().filter(|c| "@+-".contains(*c)).unwrap_or(' ');
+        let sign = |l: &str| l.chars().next().filter(|c| matches!(c, '@' | '+' | '-')).unwrap_or(' ');
         // A row keeps its CR, so a CRLF change shows it as the Alt-D view does.
         let text = String::from_utf8_lossy(&out);
-        let rows = text.split_terminator('\n').map(|l| (sign(l), None, None, l.into())).collect();
+        let mut rows = Vec::new();
+        for l in text.split_terminator('\n') {
+            rows.push((sign(l), None, None, l.into()));
+        }
         return Some(Gut::Rows(rows, 0, Default::default()));
     }
     let (mut rows, mut oids) = (Vec::new(), Vec::new());
     let malformed = || Gut::Note("no log: git gave a list that frn does not take".into());
-    let mut items = out.strip_suffix(b"\0").into_iter().flat_map(|o| o.split(|&b| b == 0));
-    while let Some(id) = items.next() {
-        let Some((oid, subject)) = hex(id).zip(items.next()) else { return Some(malformed()) };
-        rows.push((' ', None, None, format!("{} {}", &oid[..7], String::from_utf8_lossy(subject))));
-        oids.push(oid);
+    if let Some(o) = out.strip_suffix(b"\0") {
+        let mut items = o.split(|&b| b == 0);
+        while let Some(id) = items.next() {
+            let Some((oid, subject)) = hex(id).zip(items.next()) else { return Some(malformed()) };
+            rows.push((' ', None, None, format!("{} {}", &oid[..7], String::from_utf8_lossy(subject))));
+            oids.push(oid);
+        }
     }
     let more = rows.len() > LOG_MAX;
     _ = (rows.truncate(LOG_MAX), oids.truncate(LOG_MAX));
@@ -1498,15 +1518,23 @@ pub fn no_repo(code: i32, errors: &[u8]) -> bool {
     if code != 128 || errors.len() >= ERRORS_CAP {
         return false;
     }
-    let mut fatal = errors.split(|&b| b == b'\n').filter(|line| line.starts_with(b"fatal:"));
-    match (fatal.next(), fatal.next()) {
-        (Some(line), None) => {
+    let mut one: Option<&[u8]> = None;
+    for line in errors.split(|&b| b == b'\n') {
+        if line.starts_with(b"fatal:") {
+            if one.is_some() {
+                return false;
+            }
+            one = Some(line);
+        }
+    }
+    match one {
+        Some(line) => {
             line == b"fatal: not a git repository (or any of the parent directories): .git"
                 || (line.starts_with(b"fatal: not a git repository (or any parent up to mount point ")
                     && line.ends_with(b")"))
                 || refused(line).is_some()
         }
-        _ => false,
+        None => false,
     }
 }
 

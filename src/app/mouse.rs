@@ -64,6 +64,31 @@ impl App {
                 _ => {}
             }
         }
+        if self.psearch.is_some() {
+            match m.kind {
+                MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if m.column > tree_w => {
+                    if let Some(ps) = &mut self.psearch {
+                        ps.move_by(if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 });
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(rect) = self.field_rect_for(FieldKind::Search).filter(|r| r.contains(m.column, m.row)) {
+                        self.bar_pointer(FieldKind::Search, rect, m.column, false);
+                    } else if m.column > tree_w && m.row >= 3 && m.row < self.size.1.saturating_sub(1) {
+                        if let Some(ps) = &mut self.psearch {
+                            let idx = ps.top + usize::from(m.row - 3);
+                            if idx < ps.hits.len() {
+                                ps.sel = idx;
+                            }
+                        }
+                    } else {
+                        self.last_bar_click = None;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         #[cfg(feature = "git-write")]
         if self.commit.is_some() {
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -203,6 +228,12 @@ impl App {
                 max_x: tw,
             }),
             FieldKind::Seek => crate::ui::seek_rect(self),
+            FieldKind::Search => self.psearch.is_some().then(|| FieldRect {
+                kind,
+                y: 1,
+                x: tw.saturating_add(9).min(self.size.0),
+                max_x: self.size.0,
+            }),
             FieldKind::Path => unreachable!(),
         }
     }

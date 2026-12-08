@@ -56,13 +56,15 @@ const SHORT: usize = 32;
 /// the search of the bytes is exact.
 #[inline(never)]
 pub fn find(hay: &str, needle: &str) -> Option<usize> {
-    if needle.len() > SHORT {
-        return hay.find(needle);
-    }
     let (hay, needle) = (hay.as_bytes(), needle.as_bytes());
     let (Some(&first), Some(&last)) = (needle.first(), needle.last()) else { return Some(0) };
-    let gap = needle.len() - 1;
     let end = hay.len().checked_sub(needle.len())?;
+    if needle.len() > SHORT {
+        // SAFETY: `hay` and `needle` are valid byte slices; `memmem` returns null or a pointer inside `hay`.
+        let p = unsafe { libc::memmem(hay.as_ptr().cast(), hay.len(), needle.as_ptr().cast(), needle.len()) };
+        return (!p.is_null()).then(|| p as usize - hay.as_ptr() as usize);
+    }
+    let gap = needle.len() - 1;
     let is = |i: usize| hay.get(i..i + needle.len()) == Some(needle);
     let mut at = 0;
     // A place is a candidate when the first and the last byte of `needle` are there.

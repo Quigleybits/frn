@@ -22,6 +22,7 @@ mod preview;
 mod push;
 #[cfg(feature = "git")]
 mod sandbox;
+mod search;
 mod simd;
 mod slow;
 #[cfg(any(feature = "git", feature = "desktop"))]
@@ -91,7 +92,25 @@ fn clean_os(arg: &OsStr) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if crate::text::bad_char(c) {
-            out.extend(c.escape_default());
+            match c {
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\n' => out.push_str("\\n"),
+                _ => {
+                    let (mut n, mut hex, mut k) = (u32::from(c), [0u8; 6], 6usize);
+                    loop {
+                        k -= 1;
+                        hex[k] = b"0123456789abcdef"[(n & 0xf) as usize];
+                        n >>= 4;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    out.push_str("\\u{");
+                    out.push_str(std::str::from_utf8(&hex[k..]).unwrap_or(""));
+                    out.push('}');
+                }
+            }
         } else {
             out.push(c);
         }

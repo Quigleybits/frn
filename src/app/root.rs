@@ -6,6 +6,14 @@ impl App {
         self.ver_seq
     }
 
+    /// Cancels any active project-search worker and clears stale results when the root boundary changes or is rejected.
+    pub(super) fn invalidate_psearch(&mut self) {
+        self.search_pool.cancel();
+        if let Some(ps) = &mut self.psearch {
+            ps.invalidate(self.root_rejected);
+        }
+    }
+
     /// Marks the active root boundary permanently rejected (stopping retries, invalidating queued saves for this root
     /// generation, and surfacing an optional fatal error message such as `ENOSYS` on Linux < 5.8).
     pub(super) fn reject_active_root(&mut self, msg: Option<&'static str>) {
@@ -17,6 +25,7 @@ impl App {
         self.root_rejected = true;
         self.root_job = None;
         self.root_retry = None;
+        self.invalidate_psearch();
         if let Some(m) = msg {
             self.bad(m);
         }
@@ -39,6 +48,10 @@ impl App {
                 self.root_up_from = None;
                 self.root_rejected = false;
                 self.root_retry = None;
+                if was_unresolved {
+                    self.invalidate_psearch();
+                    self.psearch_restart();
+                }
                 if recompute {
                     self.recompute_doc_containment();
                 }
@@ -90,6 +103,7 @@ impl App {
         self.root_rejected = false;
         self.root_job = None;
         self.root_retry = None;
+        self.invalidate_psearch();
         let root = self.tree.root.clone();
         let no_symlinks = self.root_no_symlinks;
         let from_child = self.root_up_from.clone();
@@ -151,6 +165,11 @@ impl App {
     #[cfg(test)]
     pub(crate) fn root_pin_for_test(&self) -> Option<RootPin> {
         self.root_pin.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reject_root_for_test(&mut self) {
+        self.reject_active_root(None);
     }
 
     pub(super) fn apply_doc_boundary(&mut self, outcome: ResolveDir) -> bool {
@@ -299,7 +318,8 @@ impl App {
         if old_root == root {
             rebind.insert(root.clone());
         }
-        for p in self.watch_parents().into_iter().flatten() {
+        for p in self.watch_parents() {
+            let Some(p) = p else { continue };
             rebind.insert(p.to_path_buf());
         }
         self.tree.cancel_scan();
@@ -337,6 +357,8 @@ impl App {
         }
         self.recompute_doc_containment();
         self.clear_git_overlays();
+        self.psearch = None;
+        self.search_pool.cancel();
         self.view_gen.fetch_add(1, Ordering::Relaxed);
         self.git = self.git.renew();
         self.git_run();

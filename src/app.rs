@@ -263,6 +263,17 @@ impl Doc {
 /// Where a file opens: the cursor, and the scroll of Ctrl-O. With no scroll, the cursor line is the top row.
 pub type Place = (Pos, Option<(usize, usize)>);
 
+/// Strict project-search open request carried across any `Prompt::Unsaved` confirmation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchOpen {
+    pub path: PathBuf,
+    pub rel: PathBuf,
+    pub(crate) pin: RootPin,
+    pub root_gen: u64,
+    pub root_ver: u64,
+    pub place: Place,
+}
+
 /// What happens after the answer to a prompt.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Then {
@@ -270,6 +281,8 @@ pub enum Then {
     /// The file to open, and the place of a path bar `path:line` or of Ctrl-O.
     /// A file to open, with the key of the file that Ctrl-N made.
     Open(PathBuf, Option<Place>, Option<Key>),
+    /// Strict contained open from project-wide search (`Ctrl-Shift-F` / `Alt-/`).
+    SearchOpen(Box<SearchOpen>),
     /// A file to open from Alt-G. The tree does not reveal it.
     Pick(PathBuf),
     Quit,
@@ -342,6 +355,7 @@ pub enum FieldKind {
     Rename,
     New,
     Seek,
+    Search,
     Commit,
 }
 
@@ -404,6 +418,10 @@ pub struct App {
     pub naming: Option<(Naming, Bar)>,
     /// The field of Ctrl-F or Ctrl-G, while it is open.
     pub seek: Option<(Seek, Bar)>,
+    /// Project-wide text search overlay (Ctrl-Shift-F or Alt-/), while it is open.
+    pub psearch: Option<crate::search::ProjectSearch>,
+    /// Per-`App` single-worker pool backing `psearch` across rapid edits and reopen cycles.
+    pub(crate) search_pool: crate::search::SearchPool,
     /// The scroll of the F1 help, while it shows.
     pub help: Option<usize>,
     /// A drag in the help: its start and its end, as (row, column) in the help rows.
@@ -557,6 +575,8 @@ impl App {
             bar: None,
             naming: None,
             seek: None,
+            psearch: None,
+            search_pool: crate::search::SearchPool::new(),
             help: None,
             help_sel: None,
             help_cache: None,
@@ -804,6 +824,7 @@ impl App {
         }
         draw |= self.view.as_mut().is_some_and(|v| v.take(Duration::ZERO));
         draw |= self.bar.as_mut().is_some_and(|b| b.poll(&self.tree.root));
+        draw |= self.psearch.as_mut().is_some_and(crate::search::ProjectSearch::poll);
         if let Some((gen_id, rx)) = self.root_job.take() {
             match rx.try_recv() {
                 Ok(outcome) if gen_id == self.root_gen => {
@@ -897,12 +918,14 @@ impl App {
     pub fn busy(&self) -> bool {
         let view = self.view.as_ref().is_some_and(|v| v.job.is_some());
         let bar = self.bar.as_ref().is_some_and(Bar::busy);
+        let psearch = self.psearch.as_ref().is_some_and(|s| s.running);
         self.pending_create_step.is_some()
             || self.tree.busy()
             || self.going.is_some()
             || self.pending_view.is_some()
             || view
             || bar
+            || psearch
             || self.doc_check.is_some()
             || self.root_job.is_some()
             || self.doc.as_ref().is_some_and(|d| d.boundary_job.is_some())
@@ -1050,6 +1073,7 @@ impl App {
         match then {
             Then::Stay => {}
             Then::Open(path, at, want) => self.open(path, at, want),
+            Then::SearchOpen(so) => self.open_search(*so),
             Then::Pick(path) => {
                 self.pick_open = self.opens + 1;
                 self.open(path, None, None);

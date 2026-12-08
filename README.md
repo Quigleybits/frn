@@ -2,7 +2,7 @@
 
 *`frn` stands for **file right now** — and is also short for **fern**, nature's branching analogue to a file tree.*
 
-`frn` is a sub-megabyte Linux terminal file manager, TUI file browser, previewer, editor, and sandboxed git UI (`992 KB` stripped, `< 1 MB`), built with stable Rust and 2 crates (`libc`, `unicode-segmentation`). It is designed for untrusted directories and repositories: git runs inside Linux namespaces + Landlock, and file writes stay contained inside the opened folder.
+`frn` is a sub-megabyte Linux terminal file manager, TUI file browser, previewer, editor, and sandboxed git UI (`995 KB` stripped, `< 1 MB`), built with stable Rust and 2 crates (`libc`, `unicode-segmentation`). It is designed for untrusted directories and repositories: git runs inside Linux namespaces + Landlock, and file writes stay contained inside the opened folder.
 
 <p align="center">
   <img src="docs/assets/screenshot.png" alt="frn browsing src/ and previewing Cargo.toml" width="640">
@@ -11,8 +11,8 @@
 ## Why frn
 
 - **Security-first for untrusted workspaces:** built to defend against hostile repos, crafted filenames, symlink races, and terminal/paste escape injection ([Security](#security)).
-- **Sub-MB footprint & measured speed:** `992 KB` stripped binary (`997 KB` GNU `ld`), no config file needed, zero LLVM tuning flags. `1.7 ms` first frame on an 18-file folder, `0.15 ms` first-frame filter / `2–3 ms` full pass at `100,000` rows, `22.7 MB` RSS at `100,000` rows, `0` idle wakeups/sec, plus debounced git and content-only `inotify` for background/agent save storms.
-- **One binary, one keymap:** browse, filter, preview, edit, diff, log, stage hunks, commit, and push in one tool (replacing most daily `yazi` + `micro` + `lazygit` switching), tracking live Omarchy ANSI-16 themes.
+- **Sub-MB footprint & measured speed:** `995 KB` stripped binary (`997 KB` GNU `ld`), no config file needed, zero LLVM tuning flags. `1.7 ms` first frame on an 18-file folder, `0.15 ms` first-frame filter / `2–3 ms` full pass at `100,000` rows, `22.7 MB` RSS at `100,000` rows, `0` idle wakeups/sec, plus debounced git and content-only `inotify` for background/agent save storms.
+- **One binary, one keymap:** browse, filter, search text across a folder, preview, edit, diff, log, stage hunks, commit, and push in one tool (replacing most daily `yazi` + `micro` + `lazygit` switching), tracking live Omarchy ANSI-16 themes.
 
 ### Built for Omarchy Quattro & agentic workflows
 
@@ -26,7 +26,7 @@ Need an even smaller static binary for popups, SSH boxes, containers, or rescue 
 
 | | `frn` (this repo) | [`frn0`](https://github.com/Quigleybits/frn0) |
 |---|---|---|
-| Binary size | `992 KB` (`< 1 MB`, pure stable Rust) | `< 100 KB` (static PIE, `no_std` Rust) |
+| Binary size | `995 KB` (`< 1 MB`, pure stable Rust) | `< 100 KB` (static PIE, `no_std` Rust) |
 | Dependencies | `2` crates (`libc`, `unicode-segmentation`) | `0` crates, `0` `libc` |
 | Cold start | `~1.7 ms` | `~0.3 ms` |
 | Best for | Full workstation TUI — syntax coloring, sandboxed git UI, full editor (undo/find/wrap), `inotify` watch | Instant minimalist browser & quick editor for popups, SSH, containers, and rescue shells |
@@ -36,7 +36,7 @@ Need an even smaller static binary for popups, SSH boxes, containers, or rescue 
 **Pre-built Linux binary (GitHub Releases):**
 
 ```sh
-ver=0.1.1
+ver=0.1.2
 base="https://github.com/Quigleybits/frn/releases/download/v$ver"
 tgz="frn-v$ver-x86_64-linux-gnu.tar.gz"
 curl -fsSLO "$base/$tgz"
@@ -53,7 +53,7 @@ FRN_SLIM=1 RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" \
   cargo install frn --locked
 ```
 
-Plain `cargo install frn --locked` also works and produces a `1.16 MB` binary.
+Plain `cargo install frn --locked` also works and produces a `1.19 MB` binary.
 
 If you previously installed `frn` as a local Arch package (`pacman -Qm frn`), remove it with `sudo pacman -R frn` and install the pre-built GitHub Release binary above instead.
 
@@ -76,6 +76,7 @@ Press `F1` (or `Alt-H`) anywhere for the key overlay, and `Ctrl-Q` to quit.
 
 ## Features
 
+- **Project-wide text search:** `Ctrl-Shift-F` or `Alt-/` (Ghostty 1.3+ Linux/GTK intercepts `Ctrl-Shift-F` by default for its own search and legacy terminals collapse it to `Ctrl-F`, so use `Alt-/` there in terminals that forward Escape-prefixed Alt or Kitty CSI u, such as Xterm with `metaSendsEscape`) streams case-insensitive ASCII matches across the opened folder off-thread with a single reusable `64 KB` buffer, strict root-relative `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`) + `O_PATH`/`S_ISREG` containment, binary/`.git`/`>16 MB` skipping, sanitized previews, instant `Esc` cancellation, and strict contained `Enter` jump to `file:line`.
 - **Live preview & raster headers:** reads at most `64 KB` as you move; displays format and size for `PNG`, `JPEG`, `GIF`, `WebP`, and `AVIF`, plus pixel dimensions for `PNG`, `JPEG`, `GIF`, and `WebP`, with zero image crates (`Enter` opens externally via `xdg-open`).
 - **Editor, syntax & reload:** UTF-8 files up to `16 MB` / `1,048,576` lines, exact line-ending/final-newline preservation, auto-indent, word/grapheme wrap, built-in syntax coloring (Rust, Python, Markdown, JSON, TOML, shell; plain text above `64 KB/line`), lasting red `not saved` indicator, `D` disk reload or `<name>.frn-conflict-<n>` on save conflict, and `inotify` live reload including unfocused `F8` follow.
 - **Git UI:** off-thread marks (`M`/`S`/`U`/`!`/`↑`) rolled up onto closed folders, `Alt-G` changed-only view, `Alt-D` inline diff + hunk/file staging, `Alt-L` commit log (`1,000` commits), `Alt-C` commit one file, one folder, or the whole root, `F6` hunk jumps, and opt-in allowlisted `Alt-P` push via `~/.config/frn/push.gitconfig`.
@@ -127,7 +128,7 @@ Requires stable Rust (edition 2024; tested on 1.100.1) on Linux `x86_64`.
 # Standard release build
 cargo build --release --locked
 
-# Slim stable build (~992 KB rust-lld, ~997 KB GNU ld, no builder paths)
+# Slim stable build (~995 KB rust-lld, ~997 KB GNU ld, no builder paths)
 FRN_SLIM=1 RUSTFLAGS="\
   --remap-path-prefix=$PWD=/src \
   --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo \
@@ -165,7 +166,8 @@ target/release/frn [PATH | FILE[:LINE[:COL]]]
 | `Ctrl-Q` / `Ctrl-S` | Quit (prompts if dirty) / Save open file |
 | `Ctrl-L` | Edit path bar |
 | `Ctrl-Left` / `Ctrl-Right` | Focus tree (repeat to reveal open file) / Focus editor |
-| `Ctrl-F` / `Ctrl-G` / `Ctrl-O` | Find / Go to `line[:col]` / Jump to previous file |
+| `Ctrl-F` / `Ctrl-G` / `Ctrl-O` | Find in file / Go to `line[:col]` / Jump to previous file |
+| `Ctrl-Shift-F` / `Alt-/` | Search text across the opened folder (case-insensitive ASCII; use `Alt-/` in Ghostty 1.3+ or legacy terminals; `Enter` opens, `Esc` closes) |
 | `Alt-O` / `F4` (`Alt-K`) | Open externally (`xdg-open`) / Copy `path[:line[-end]]` |
 | `F7` (`Alt-N`) / `F8` (`Alt-F`) | Next changed file / Toggle live follow mode |
 | `Alt-G` / `Alt-D` / `Alt-L` | Changed-only view / Diff (`Tab`, `s`/`u`, `S`/`U`) / Commit log |

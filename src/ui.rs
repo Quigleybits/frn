@@ -532,6 +532,7 @@ const HELP_CORE_TOP: &str = concat!(
     "F1 or Alt-H\tthis help, also from the path bar, a name field or Find\n",
     "Ctrl-L\tedit the path bar\n",
     "Ctrl-F\tfind in the file. A selection on one line, up to 256 characters, is the text to find\n",
+    "Ctrl-Shift-F, Alt-/\tsearch text across the folder (case-insensitive ASCII); Enter opens, Esc closes\n",
     "Ctrl-G\tgo to a line, or to line:column\n",
     "F4 or Alt-K\tcopy a reference: the path from the root, and in the edit pane the line or lines\n",
     "Ctrl-O\tback to the previous edited file, at its cursor and scroll place\n",
@@ -781,7 +782,14 @@ fn cached_help_lines(cache: &mut HelpCache, width: usize) -> &[HelpRow] {
 #[cfg(feature = "extras")]
 pub fn help_copy(cache: &mut HelpCache, width: usize, sel: [(usize, usize); 2]) -> String {
     let rows = help_cut(cached_help_lines(cache, width), sel);
-    rows.iter().map(|(.., text)| text.trim_end()).collect::<Vec<_>>().join("\n")
+    let mut out = String::new();
+    for (i, (.., text)) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(text.trim_end());
+    }
+    out
 }
 
 fn name_of(path: &std::path::Path) -> String {
@@ -819,12 +827,182 @@ fn push_own(status: &mut Status, s: String, color: Color) {
 }
 
 #[inline(never)]
+fn num_str(buf: &mut [u8; 20], mut n: usize) -> &str {
+    let mut i = 20usize;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("")
+}
+
+/// Walks grapheme clusters of `s`: when `at_least` is true, returns the first byte offset with width `>= limit`;
+/// when false, returns the last byte offset with width `<= limit`.
+#[inline(never)]
+fn walk_cells(s: &str, limit: usize, at_least: bool) -> usize {
+    let (mut off, mut used) = (0usize, 0usize);
+    for g in clusters(s) {
+        if at_least && used >= limit {
+            break;
+        }
+        let w = usize::from(cell_width(&bounded_cluster(g)));
+        if !at_least && used + w > limit {
+            break;
+        }
+        used += w;
+        off += g.len();
+    }
+    off
+}
+
+/// Windows `s` to fit within `avail` display cells while allocating cells to `[m_start..m_start + m_len]` first.
+#[inline(never)]
+fn window_snippet(s: &str, m_start: usize, m_len: usize, avail: usize) -> (bool, &str, bool) {
+    if avail == 0 || s.is_empty() {
+        return (false, "", false);
+    }
+    let m_start = m_start.min(s.len());
+    let m_end = m_start.saturating_add(m_len).min(s.len());
+    let (pre, rest) = s.split_at(m_start);
+    let (mid, suf) = rest.split_at(m_end - m_start);
+    let (pre_w, mw, suf_w) = (str_width(pre), str_width(mid), str_width(suf));
+    if pre_w + mw + suf_w <= avail {
+        return (false, s, false);
+    }
+    let extra = avail.saturating_sub(mw);
+    let left_init = (extra / 3).max(usize::from(extra > 0 && pre_w > 0)).min(pre_w);
+    let right_room = (extra - left_init).min(suf_w);
+    let left_room = (extra - right_room).min(pre_w);
+    let (lsub, llim, lead) =
+        if pre_w <= left_room { ("", 0, false) } else { (pre, pre_w + 1 - left_room, left_room > 0) };
+    let start_b = walk_cells(lsub, llim, true);
+    let (rsub, base, rlim, trail) = if mw > avail {
+        (rest, m_start, avail - 1, true)
+    } else if suf_w <= right_room {
+        ("", s.len(), 0, false)
+    } else if right_room == 0 {
+        ("", m_end, 0, false)
+    } else {
+        (suf, m_end, right_room - 1, true)
+    };
+    let end_b = base + walk_cells(rsub, rlim, false);
+    let slice = &s[start_b..end_b];
+    (lead && !slice.starts_with("…"), slice, trail && !slice.ends_with("…"))
+}
+
+#[inline(never)]
+fn fit_tail(s: &str, room: usize) -> String {
+    let w = str_width(s);
+    if w <= room {
+        return s.to_string();
+    }
+    let mut out = String::from("…");
+    out.push_str(&s[walk_cells(s, w + 1 - room, true)..]);
+    out
+}
+
+#[inline(never)]
+fn draw_psearch(
+    buf: &mut Buffer,
+    text: Rect,
+    p: Palette,
+    ps: &mut crate::search::ProjectSearch,
+    field_rect: &mut Option<FieldRect>,
+    status: &mut Status,
+) {
+    let (max_x, max_y, mut y) = (text.x + text.width, text.y + text.height, text.y);
+    if y < max_y {
+        let fx = buf.put_str(text.x, y, max_x, "search: ", fg(p.blue));
+        draw_field(buf, fx, y, max_x, &mut ps.bar);
+        *field_rect = Some(FieldRect { kind: FieldKind::Search, y, x: fx, max_x });
+        y += 1;
+    }
+    let mut nb = [0u8; 20];
+    if y < max_y {
+        let st = fg(p.dim);
+        let mut x = text.x;
+        let msg = if ps.bar.text().is_empty() {
+            Some((if ps.query_capped { "type to search" } else { "type to search · Enter opens · Esc closes" }, st))
+        } else if ps.unreadable {
+            Some(("cannot read this folder", fg(p.red)))
+        } else if ps.waiting {
+            Some(("resolving folder…", st))
+        } else {
+            None
+        };
+        if let Some((m, s)) = msg {
+            x = buf.put_str(x, y, max_x, m, s);
+        } else {
+            if ps.running {
+                x = buf.put_str(x, y, max_x, "searching… ", st);
+            }
+            let n = ps.hits.len();
+            x = buf.put_str(x, y, max_x, num_str(&mut nb, n), st);
+            if ps.capped {
+                x = buf.put_str(x, y, max_x, "+ (capped)", st);
+            }
+            x = buf.put_str(x, y, max_x, if n == 1 && !ps.capped { " match" } else { " matches" }, st);
+            if ps.skipped_large > 0 {
+                x = buf.put_str(x, y, max_x, " · ", st);
+                x = buf.put_str(x, y, max_x, num_str(&mut nb, ps.skipped_large as usize), st);
+                x = buf.put_str(x, y, max_x, " large skipped", st);
+            }
+            if ps.partial {
+                x = buf.put_str(x, y, max_x, " · partial", st);
+            }
+        }
+        if ps.query_capped {
+            buf.put_str(x, y, max_x, " · limit 1024 B", st);
+        }
+        y += 1;
+    }
+    let body = usize::from(max_y.saturating_sub(y));
+    ps.scroll_into_view(body);
+    let max_loc = usize::from(text.width) / 2;
+    let end = ps.hits.len().min(ps.top + body);
+    for (offset, hit) in ps.hits[ps.top..end].iter().enumerate() {
+        let row_y = y + offset as u16;
+        let sel_mod = if ps.top + offset == ps.sel { Modifier::REVERSED } else { Modifier::EMPTY };
+        let (loc_st, txt_st) = (fg(p.blue).add_modifier(sel_mod), fg(p.text).add_modifier(sel_mod));
+        let rel = hit.display_path.as_str();
+        let lnum = num_str(&mut nb, hit.line as usize);
+        let fitted;
+        let rel_show = if max_loc >= 8 && str_width(rel) + lnum.len() + 5 > usize::from(text.width) {
+            fitted = fit(rel, max_loc.saturating_sub(lnum.len() + 1));
+            fitted.as_str()
+        } else {
+            rel
+        };
+        let cx = buf.put_str(text.x, row_y, max_x, rel_show, loc_st);
+        let cx = buf.put_str(cx, row_y, max_x, ":", loc_st);
+        let cx = buf.put_str(cx, row_y, max_x, lnum, loc_st);
+        let mut cx = buf.put_str(cx, row_y, max_x, "  ", txt_st);
+        let avail = usize::from(max_x.saturating_sub(cx));
+        let (lead, vis, trail) =
+            window_snippet(&hit.snippet, usize::from(hit.match_start), usize::from(hit.match_len), avail);
+        if lead {
+            cx = buf.put_str(cx, row_y, max_x, "…", txt_st);
+        }
+        cx = buf.put_str(cx, row_y, max_x, vis, txt_st);
+        if trail {
+            buf.put_str(cx, row_y, max_x, "…", txt_st);
+        }
+    }
+    push_lit(status, "Up/Down move · Enter open · Esc close", p.dim);
+}
+
+#[inline(never)]
 fn draw_help(buf: &mut Buffer, text: Rect, p: Palette, app: &mut App, status: &mut Status, top: usize) {
     let lines = cached_help_lines(&mut app.help_cache, usize::from(text.width));
     let top = top.min(lines.len().saturating_sub(usize::from(text.height)));
     app.help = Some(top);
     let max_x = text.x + text.width;
-    for (offset, (left, color, right, bright)) in lines.iter().skip(top).take(usize::from(text.height)).enumerate() {
+    let end = lines.len().min(top + usize::from(text.height));
+    for (offset, (left, color, right, bright)) in lines[top..end].iter().enumerate() {
         let y = text.y + offset as u16;
         let x = buf.put_str(text.x, y, max_x, left, fg(*color));
         if !right.is_empty() {
@@ -890,7 +1068,12 @@ fn draw_commit(
         if y >= max_y {
             break;
         }
-        let color = fg([p.yellow, p.green, p.red, p.dim]["MAD?".find(m).unwrap_or(0)]);
+        let color = fg(match m {
+            'A' => p.green,
+            'D' => p.red,
+            '?' => p.dim,
+            _ => p.yellow,
+        });
         buf.put_str(text.x, y, max_x, &clean(&format!("{m} {}", f.to_string_lossy())), color);
         y += 1;
     }
@@ -943,7 +1126,13 @@ fn draw_diff(
     let dirty = app.doc.as_ref().is_some_and(|doc| doc.path == d.path && doc.buf.dirty());
     let body = usize::from(text.height).saturating_sub(1 + usize::from(dirty)).max(1);
     d.sel = d.sel.min(rows.len().saturating_sub(1));
-    let w = rows.iter().filter_map(|r| r.1.max(r.2)).max().map_or(1, |n| (n + 1).ilog10() as usize + 1);
+    let mut max_line: Option<usize> = None;
+    for r in rows {
+        if let Some(m) = r.1.max(r.2) {
+            max_line = Some(max_line.map_or(m, |cur| cur.max(m)));
+        }
+    }
+    let w = max_line.map_or(1, |n| (n + 1).ilog10() as usize + 1);
     match gut {
         Some(Gut::Log(rows, _, more)) if d.path.as_os_str().is_empty() => {
             let n = match (rows.len(), more) {
@@ -976,7 +1165,12 @@ fn draw_diff(
         if y >= max_y {
             break;
         }
-        let color = fg([p.text, p.blue, p.green, p.red]["@+-".find(*sign).map_or(0, |i| i + 1)]);
+        let color = fg(match *sign {
+            '@' => p.blue,
+            '+' => p.green,
+            '-' => p.red,
+            _ => p.text,
+        });
         let style = if i == d.sel { color.add_modifier(Modifier::REVERSED) } else { color };
         let line = if log {
             clean(s)
@@ -1167,6 +1361,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         draw_help(buf, text, p, app, &mut status, top);
         overlay_drawn = true;
     }
+    if !overlay_drawn && let Some(ps) = &mut app.psearch {
+        draw_psearch(buf, text, p, ps, &mut app.field_rect, &mut status);
+        overlay_drawn = true;
+    }
     #[cfg(feature = "git-write")]
     if !overlay_drawn && let Some(c) = &mut app.commit {
         draw_commit(buf, text, p, c, &mut app.field_rect);
@@ -1286,20 +1484,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             let other = app.doc.as_ref().is_some_and(|d| crate::slow::key(&d.path) != crate::slow::key(real));
             // A long path loses its start, so the end that names the file shows.
             let room = usize::from(area.width).saturating_sub(after.len());
-            let end = |s: String| {
-                let rev: String = clusters(&s).rev().collect();
-                clusters(&fit(&rev, room)).rev().collect()
-            };
-            let name = if other { end(clean(&crate::pathbar::shown(real))) } else { name };
+            let name = if other { fit_tail(&clean(&crate::pathbar::shown(real)), room) } else { name };
             Some(("", name, after.into(), p.yellow))
         }
         (Some(Prompt::LinkSave(_, _, target, _)), _) => {
             let before = "save through symlink to ";
             let after = "? S save, Esc cancel";
             let room = usize::from(area.width).saturating_sub(before.len() + after.len());
-            let s = clean(&crate::pathbar::shown(target));
-            let rev: String = clusters(&s).rev().collect();
-            let shown: String = clusters(&fit(&rev, room)).rev().collect();
+            let shown = fit_tail(&clean(&crate::pathbar::shown(target)), room);
             Some((before, shown, after.into(), p.yellow))
         }
         (None, Some((msg, tone))) => {
@@ -1362,13 +1554,17 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     // The names give way first, that of an unsaved file last, so the message and the mark after it show.
     let mut over = status.iter().map(|(s, _)| str_width(s)).sum::<usize>().saturating_sub(usize::from(inner.width));
     let unsaved = status.len().checked_sub(2).filter(|_| unsaved);
-    for at in [Some(0), unsaved].into_iter().flatten().filter(|_| msg_at > 0) {
-        if over > 0 {
-            let (content, _) = &mut status[at];
-            let old_w = str_width(content);
-            let cut = fit(content, old_w.saturating_sub(over));
-            over = over.saturating_sub(old_w.saturating_sub(str_width(&cut)));
-            *content = Cow::Owned(cut);
+    if msg_at > 0 {
+        for at in [Some(0), unsaved] {
+            if let Some(at) = at
+                && over > 0
+            {
+                let (content, _) = &mut status[at];
+                let old_w = str_width(content);
+                let cut = fit(content, old_w.saturating_sub(over));
+                over = over.saturating_sub(old_w.saturating_sub(str_width(&cut)));
+                *content = Cow::Owned(cut);
+            }
         }
     }
     if status.is_empty() && ask.is_none() {
@@ -1389,30 +1585,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 }
 
 /// `text` cut to `width` columns on whole grapheme clusters using renderer cell widths, with "…" when cut.
+#[inline(never)]
 fn fit(text: &str, width: usize) -> String {
-    if text.is_ascii() {
-        if text.len() <= width {
-            return text.to_string();
-        }
-        let keep = width.saturating_sub(1);
-        let mut out = String::with_capacity(keep + 3);
-        out.push_str(&text[..keep]);
-        out.push('…');
-        return out;
-    }
     if str_width(text) <= width {
         return text.to_string();
     }
-    let mut out = String::with_capacity(text.len().min(width + 4));
-    let mut w = 0usize;
-    for g in clusters(text) {
-        let gw = usize::from(cell_width(&bounded_cluster(g)));
-        if w + gw >= width {
-            out.push('…');
-            return out;
-        }
-        out.push_str(g);
-        w += gw;
-    }
+    let mut out = text[..walk_cells(text, width.saturating_sub(1), false)].to_string();
+    out.push('…');
     out
 }

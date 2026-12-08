@@ -271,9 +271,18 @@ impl Wraps {
                 let bytes = if ascii {
                     Vec::new()
                 } else {
-                    let mut next = starts.iter().peekable();
-                    let at = line.char_indices().map(|(b, _)| b).chain([line.len()]);
-                    at.enumerate().filter(|(i, _)| next.next_if_eq(&i).is_some()).map(|(_, b)| b).collect()
+                    let mut bytes = Vec::with_capacity(starts.len());
+                    let mut si = 0;
+                    for (ci, (b, _)) in line.char_indices().enumerate() {
+                        if starts.get(si) == Some(&ci) {
+                            bytes.push(b);
+                            si += 1;
+                        }
+                    }
+                    if si < starts.len() {
+                        bytes.push(line.len());
+                    }
+                    bytes
                 };
                 Arc::new(Rows { chars: xs.len() - 1, ascii, bytes, xs, starts })
             }
@@ -332,7 +341,25 @@ pub fn clusters(s: &str) -> unicode_segmentation::Graphemes<'_> {
 /// (a two-way searcher of ~1 KB at each use) stays out of frn.
 #[inline(never)]
 pub fn has(hay: &str, needle: &str) -> bool {
-    needle.is_empty() || hay.as_bytes().windows(needle.len()).any(|w| w == needle.as_bytes())
+    crate::simd::find(hay, needle).is_some()
+}
+
+/// Replaces every non-overlapping occurrence of non-empty `from` in `s` with `to`, without `core::str::pattern`.
+#[cfg(feature = "git-write")]
+#[inline(never)]
+pub fn replace_str(s: &str, from: &str, to: &str) -> String {
+    if from.is_empty() {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = crate::simd::find(rest, from) {
+        out.push_str(&rest[..i]);
+        out.push_str(to);
+        rest = &rest[i + from.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `s[range]` becomes `with`, as `String::replace_range`, which is ~1 KB of code for a splice of single bytes. An

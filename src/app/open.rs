@@ -72,21 +72,49 @@ pub(super) fn pin(path: &Path) -> io::Result<(fs::File, fs::Metadata, Key, Id, O
     Err(crate::fsio::os_err(libc::ELOOP))
 }
 
+/// Pins `rel` strictly beneath `pin.fd` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`, `O_PATH`) and
+/// requires `S_IFREG` before any readable open, mirroring `pin()`'s return tuple for `read_at`.
+#[allow(clippy::type_complexity)]
+#[inline(never)]
+fn pin_strict(
+    rel: &Path,
+    pin: &RootPin,
+) -> io::Result<(fs::File, fs::Metadata, Key, Id, Option<Key>, Option<PathBuf>, bool)> {
+    use std::os::fd::AsRawFd;
+    let c_rel = crate::fsio::cstring(rel)?;
+    let (opath, st) = crate::search::pin_contained(pin.fd.as_raw_fd(), &c_rel, false)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(crate::fsio::other("not a regular file"));
+    }
+    let meta = opath.metadata()?;
+    let key = tree::key_of(&opath).ok_or_else(|| crate::fsio::other("no key"))?;
+    let parent_rel = rel.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let (pdir, pst) = crate::search::pin_contained(pin.fd.as_raw_fd(), &crate::fsio::cstring(parent_rel)?, true)?;
+    Ok((opath, meta, key, (pst.st_dev, pst.st_ino), tree::key_of(&pdir), None, false))
+}
+
 /// The stamp, the ids, the key, canonical resolved target, link count, kernel `beneath()` result, and the text up to
 /// `limit` bytes of the file that `path` leads to, all through one `pin`.
-/// Never reads file bytes when `boundary` is absent or verification fails; error tuple carries `(message, transient)`.
+/// Never reads file bytes when `boundary` is absent or verification fails; when `strict_rel` is `Some`, refuses
+/// symlinks, mount crossings, non-regular files, and `Beneath::Outside` before reading any bytes.
 pub(super) fn read_at(
     path: &Path,
     limit: u64,
     want: Option<Key>,
     boundary: Option<&RootPin>,
+    strict_rel: Option<&Path>,
 ) -> (Opened, Result<String, (String, bool)>) {
     use std::os::unix::fs::MetadataExt;
-    let (pin, meta, key, dir_id, dir_key, mut real_target, leaf_is_link) = match pin(path) {
+    let pinned = match (strict_rel, boundary) {
+        (Some(rel), Some(b)) => pin_strict(rel, b),
+        (Some(_), None) => Err(crate::fsio::other("cannot verify folder boundary")),
+        (None, _) => pin(path),
+    };
+    let (pin, meta, key, dir_id, dir_key, mut real_target, leaf_is_link) = match pinned {
         Ok(pin) => pin,
         Err(e) => {
             return (
-                (None, (None, None), None, None, None, None, 0, false, false),
+                (None, (None, None), None, None, None, None, 0, strict_rel.is_some(), false),
                 Err((format!("cannot read the file: {e}"), false)),
             );
         }
@@ -99,6 +127,12 @@ pub(super) fn read_at(
         Some(Beneath::Inside(p)) => {
             real_target = Some(p);
             false
+        }
+        Some(Beneath::Outside(_)) if strict_rel.is_some() => {
+            return (
+                (stamp, ids, Some(key), parent_key, None, real_target, links, true, false),
+                Err(("file is outside the opened folder".into(), false)),
+            );
         }
         Some(Beneath::Outside(p)) => {
             real_target = Some(p);
@@ -130,7 +164,13 @@ pub(super) fn read_at(
             Err(("it changed after frn made it".into(), false)),
         );
     }
-    let text = match preview::read_known(&fd_path(&pin), Ok(meta), limit) {
+    if limit == 0 {
+        return (
+            (stamp, ids, Some(key), parent_key, None, real_target, links, kernel_outside, false),
+            Ok(String::new()),
+        );
+    }
+    let text = match preview::read_known_at(path, &fd_path(&pin), Ok(meta), limit) {
         Ok((text, false)) if pin.metadata().ok().as_ref().and_then(stamp_of) == stamp => Ok(text),
         Ok(_) => Err(("the file changed while frn read it".into(), false)),
         Err(note) => Err((note, false)),
@@ -141,7 +181,7 @@ pub(super) fn read_at(
 
 #[cfg(test)]
 pub(crate) fn read_at_for_test(path: &Path, boundary: Option<&RootPin>) -> (bool, bool, Result<String, String>) {
-    let (at, text) = read_at(path, MAX_BYTES, None, boundary);
+    let (at, text) = read_at(path, MAX_BYTES, None, boundary, None);
     (at.7, at.8, text.map_err(|(m, _)| m))
 }
 
@@ -194,18 +234,38 @@ impl App {
         self.preview();
     }
 
+    #[inline(never)]
+    pub(super) fn bad_edit(&mut self, path: &Path, msg: &str) {
+        self.bad_s(format!("cannot edit {}: {msg}", self.rel(path)));
+    }
+
+    #[inline(never)]
+    fn jump_open_doc(&mut self, path: &Path, at: Place) {
+        if let Some(doc) = self.doc.as_mut() {
+            doc.buf.horizontal(doc.buf.snap(at.0), false);
+            (self.focus, self.view, self.pending_view, self.preview_title_at, self.opening, self.replay) =
+                (Focus::Edit, None, None, None, None, None);
+            self.opens += 1;
+            self.tree.reveal(path);
+            self.show_place(at.1);
+        }
+    }
+
+    fn search_root_ok(&self, pin: &RootPin, root_gen: u64, root_ver: u64) -> bool {
+        !self.root_rejected
+            && self.root_gen == root_gen
+            && self.root_ver == root_ver
+            && self.root_pin.as_ref().is_some_and(|p| Arc::ptr_eq(&p.fd, &pin.fd))
+    }
+
     /// Opens `path`. A different open file with unsaved edits asks first, also while a save runs, because the save
     /// writes the text of its key and an undo after it is not on the disk.
     pub(super) fn ask_open(&mut self, path: PathBuf, at: Option<Place>, want: Option<Key>) {
         // A place in the open file moves its cursor, so its edits and undo stay.
-        if let (Some(at), Some(doc)) = (at, self.doc.as_mut().filter(|d| d.path == path)) {
-            doc.buf.horizontal(doc.buf.snap(at.0), false);
-            // An older open of another file is dropped, with its replay.
-            (self.focus, self.view, self.pending_view, self.preview_title_at, self.opening, self.replay) =
-                (Focus::Edit, None, None, None, None, None);
-            self.opens += 1;
-            self.tree.reveal(&path);
-            return self.show_place(at.1);
+        if let Some(at) = at
+            && self.doc.as_ref().is_some_and(|d| d.path == path)
+        {
+            return self.jump_open_doc(&path, at);
         }
         self.ask(Then::Open(path, at, want));
     }
@@ -219,14 +279,73 @@ impl App {
         }
     }
 
+    #[inline(never)]
+    fn same_contained_doc(&self, path: &Path, pin: &RootPin, root_ver: u64) -> Option<u64> {
+        self.doc
+            .as_ref()
+            .filter(|d| {
+                d.path == path
+                    && d.out_link.is_none()
+                    && !d.kernel_outside
+                    && !d.boundary_rejected
+                    && d.boundary_root == self.tree.root
+                    && d.boundary_ver == root_ver
+                    && d.boundary_pin.as_ref().is_some_and(|p| Arc::ptr_eq(&p.fd, &pin.fd))
+            })
+            .map(|d| d.open)
+    }
+
+    /// Strictly contained open for a project-search hit: verifies root generation and containment off-thread before
+    /// jumping into an already-open doc, and carries the strict search policy across `Prompt::Unsaved`.
+    #[inline(never)]
+    pub(super) fn ask_open_search(&mut self, rel: PathBuf, pos: Pos, root_gen: u64, root_ver: u64) {
+        let path = self.tree.root.join(&rel);
+        let Some(pin) = self
+            .root_pin
+            .as_ref()
+            .filter(|_| !self.root_rejected && self.root_gen == root_gen && self.root_ver == root_ver)
+            .cloned()
+        else {
+            return self.bad_edit(&path, "folder changed while verifying containment");
+        };
+        let so = SearchOpen { path, rel, pin, root_gen, root_ver, place: (pos, None) };
+        if let Some(doc_open) = self.same_contained_doc(&so.path, &so.pin, root_ver) {
+            return self.open_search_in(so, doc_open);
+        }
+        self.ask(Then::SearchOpen(Box::new(so)));
+    }
+
+    /// Executes a strict project-search open after any unsaved-edit prompt.
+    #[inline(never)]
+    pub(super) fn open_search(&mut self, so: SearchOpen) {
+        self.open_search_in(so, 0);
+    }
+
+    #[inline(never)]
+    fn open_search_in(&mut self, so: SearchOpen, same_doc: u64) {
+        if !self.search_root_ok(&so.pin, so.root_gen, so.root_ver)
+            || so.path.strip_prefix(&self.tree.root).ok() != Some(so.rel.as_path())
+        {
+            return self.bad_edit(&so.path, "folder changed while verifying containment");
+        }
+        self.open_in(
+            so.path,
+            Some(so.place),
+            None,
+            slow::WAIT,
+            slow::WAIT,
+            Some((so.rel, so.pin, so.root_gen, so.root_ver, same_doc)),
+        );
+    }
+
     /// The edit pane shows `loading` until the read ends. The cursor goes to `place`, if any.
     pub(super) fn open(&mut self, path: PathBuf, place: Option<Place>, want: Option<Key>) {
-        self.open_in(path, place, want, slow::WAIT, slow::WAIT);
+        self.open_in(path, place, want, slow::WAIT, slow::WAIT, None);
     }
 
     #[cfg(test)]
     pub(crate) fn open_async_for_test(&mut self, path: PathBuf, fast_cutoff: Duration) {
-        self.open_in(path, None, None, Duration::ZERO, fast_cutoff);
+        self.open_in(path, None, None, Duration::ZERO, fast_cutoff, None);
     }
 
     #[cfg(test)]
@@ -243,23 +362,31 @@ impl App {
         want: Option<Key>,
         wait: Duration,
         fast_cutoff: Duration,
+        strict: Option<(PathBuf, RootPin, u64, u64, u64)>,
     ) {
         enum OpenBoundary {
-            Pin(RootPin),
+            Pin(RootPin, Option<PathBuf>),
             Resolve { dir: PathBuf, no_symlinks: bool, from_child: Option<Arc<fs::File>> },
             Rejected,
         }
         if self.pending_view.take().is_some() {
             self.view_gen.fetch_add(1, Ordering::Relaxed);
         }
-        (self.opening, self.replay) = (Some(path.clone()), None);
         self.opens += 1;
         let (n, end) = (self.opens, Instant::now() + fast_cutoff);
-        let (bound_root, bound_ver, bound_is_root, bound) = if path.starts_with(&self.tree.root) {
+        let mut limit = MAX_BYTES;
+        let mut strict_guard = None;
+        let (bound_root, bound_ver, bound_is_root, bound) = if let Some((rel, pin, g, v, same_doc)) = strict {
+            if same_doc != 0 {
+                limit = 0;
+            }
+            strict_guard = Some((g, same_doc));
+            (self.tree.root.clone(), v, true, OpenBoundary::Pin(pin, Some(rel)))
+        } else if path.starts_with(&self.tree.root) {
             let b = if self.root_rejected {
                 OpenBoundary::Rejected
             } else if let Some(pin) = self.root_pin.clone() {
-                OpenBoundary::Pin(pin)
+                OpenBoundary::Pin(pin, None)
             } else {
                 OpenBoundary::Resolve {
                     dir: self.tree.root.clone(),
@@ -272,7 +399,7 @@ impl App {
             let b = if doc.boundary_rejected {
                 OpenBoundary::Rejected
             } else if let Some(pin) = doc.boundary_pin.clone() {
-                OpenBoundary::Pin(pin)
+                OpenBoundary::Pin(pin, None)
             } else {
                 OpenBoundary::Resolve {
                     dir: doc.boundary_root.clone(),
@@ -286,6 +413,7 @@ impl App {
             let b = OpenBoundary::Resolve { dir: dir.clone(), no_symlinks: true, from_child: None };
             (dir, 0, false, b)
         };
+        (self.opening, self.replay) = ((limit != 0).then(|| path.clone()), None);
         let rx = Self::start(
             &path.clone(),
             Box::new(move || {
@@ -295,14 +423,14 @@ impl App {
                         (None, (None, None), None, None, None, None, 0, true, true),
                         Err("folder changed while verifying containment".into()),
                     ),
-                    OpenBoundary::Pin(pin) => {
-                        let (at, res) = read_at(&path, MAX_BYTES, want, Some(&pin));
+                    OpenBoundary::Pin(pin, strict_rel) => {
+                        let (at, res) = read_at(&path, limit, want, Some(&pin), strict_rel.as_deref());
                         (at, res.map_err(|(m, _)| m))
                     }
                     OpenBoundary::Resolve { dir, no_symlinks, from_child } => {
                         match pin_dir(&dir, None, no_symlinks, from_child.as_deref()) {
                             ResolveDir::Ok(pin) => {
-                                let (at, res) = read_at(&path, MAX_BYTES, want, Some(&pin));
+                                let (at, res) = read_at(&path, MAX_BYTES, want, Some(&pin), None);
                                 resolved_pin = Some(pin);
                                 (at, res.map_err(|(m, _)| m))
                             }
@@ -336,6 +464,7 @@ impl App {
                                 bound_ver,
                                 bound_is_root,
                                 resolved_pin,
+                                strict_guard,
                             );
                         }
                     });
@@ -344,7 +473,18 @@ impl App {
                 // The result of an older open goes on another thread, so its lines are not freed on the UI thread.
                 let got = got.map(make);
                 Box::new(move |app: &mut App| match app.opens == n {
-                    true => app.opened(path, n, at, got, place, bound_root, bound_ver, bound_is_root, resolved_pin),
+                    true => app.opened(
+                        path,
+                        n,
+                        at,
+                        got,
+                        place,
+                        bound_root,
+                        bound_ver,
+                        bound_is_root,
+                        resolved_pin,
+                        strict_guard,
+                    ),
                     false => drop(crate::input::spawn(move || drop(got))),
                 })
             }),
@@ -370,6 +510,7 @@ impl App {
         bound_ver: u64,
         bound_is_root: bool,
         resolved_pin: Option<RootPin>,
+        strict_guard: Option<(u64, u64)>,
     ) {
         self.opening = None;
         if boundary_replaced {
@@ -403,9 +544,35 @@ impl App {
                     self.tree.set_root_pin(Some(Arc::clone(&pin.fd)));
                     self.root_up_from = None;
                     self.root_retry = None;
+                    self.psearch_restart();
                 }
             } else {
                 outside_pin = Some(pin);
+            }
+        }
+        if let Some((want_gen, same_doc)) = strict_guard {
+            let ok = !self.root_rejected
+                && self.root_gen == want_gen
+                && self.root_ver == bound_ver
+                && !kernel_outside
+                && self
+                    .root_pin
+                    .as_ref()
+                    .is_some_and(|p| same_doc == 0 || self.same_contained_doc(&path, p, bound_ver) == Some(same_doc));
+            if !ok {
+                let msg = match &got {
+                    Err(note) => note.as_str(),
+                    Ok(_) => "folder changed while verifying containment",
+                };
+                self.bad_edit(&path, msg);
+                self.replay = None;
+                return;
+            }
+            if same_doc != 0 {
+                if let Some(at) = place {
+                    self.jump_open_doc(&path, at);
+                }
+                return;
             }
         }
         match got {
@@ -523,7 +690,7 @@ impl App {
                 }
             }
             Err(note) => {
-                self.bad_s(format!("cannot edit {}: {note}", self.rel(&path)));
+                self.bad_edit(&path, &note);
                 self.replay = None;
             }
         }

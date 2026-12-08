@@ -25,9 +25,15 @@ fn extend_unique(dst: &mut Vec<PathBuf>, src: Vec<PathBuf>) {
     if dst.is_empty() {
         *dst = src;
     } else if !src.is_empty() {
-        let have: HashSet<PathBuf> = dst.iter().cloned().collect();
-        let new: Vec<PathBuf> = src.into_iter().filter(|p| !have.contains(p)).collect();
-        dst.extend(new);
+        let mut have = HashSet::with_capacity(dst.len());
+        for p in dst.iter() {
+            have.insert(p.clone());
+        }
+        for p in src {
+            if have.insert(p.clone()) {
+                dst.push(p);
+            }
+        }
     }
 }
 
@@ -187,7 +193,8 @@ mod imp {
     fn parse_mountinfo(info: &str) -> Vec<(PathBuf, bool)> {
         let mut out = Vec::new();
         for line in info.lines() {
-            let Some((left, right)) = line.split_once(" - ") else { continue };
+            let Some(sep) = crate::simd::find(line, " - ") else { continue };
+            let (left, right) = (&line[..sep], &line[sep + 3..]);
             let Some(raw_mp) = left.split(' ').nth(4) else { continue };
             let Some(fs_type) = right.split(' ').next() else { continue };
             out.push((PathBuf::from(unescape_mount_path(raw_mp)), is_local_fs_name(fs_type)));
@@ -524,8 +531,12 @@ mod imp {
 
         fn drop_under(&mut self, roots: &HashSet<PathBuf>) -> HashSet<PathBuf> {
             self.invalidate_admitting(roots);
-            let doomed: HashSet<PathBuf> =
-                self.by_path.keys().filter(|p| p.ancestors().any(|a| roots.contains(a))).cloned().collect();
+            let mut doomed = HashSet::new();
+            for p in self.by_path.keys() {
+                if p.ancestors().any(|a| roots.contains(a)) {
+                    doomed.insert(p.clone());
+                }
+            }
             #[cfg(test)]
             {
                 self.work += self.by_path.len();
@@ -704,7 +715,12 @@ mod imp {
                 }
             }
             let anchor = want_order.first().cloned();
-            let stale: HashSet<PathBuf> = self.by_path.keys().filter(|p| !want.contains(*p)).cloned().collect();
+            let mut stale = HashSet::new();
+            for p in self.by_path.keys() {
+                if !want.contains(p) {
+                    stale.insert(p.clone());
+                }
+            }
             self.drop_paths(&stale);
             self.admitting.retain(|(p, _)| want.contains(p));
             let deadline = (!wait_budget.is_zero()).then(|| Instant::now() + wait_budget);

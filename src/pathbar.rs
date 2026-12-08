@@ -172,7 +172,8 @@ fn folders(dir: &Path) -> DirEntries {
     };
     let mut names = Vec::new();
     if let Some(entries) = entries {
-        for e in entries.flatten() {
+        for e in entries {
+            let Ok(e) = e else { continue };
             let is_dir =
                 |t: std::fs::FileType| t.is_dir() || (t.is_symlink() && crate::tree::link_dir(&e.path(), &mut true));
             if e.file_type().is_ok_and(is_dir) {
@@ -664,6 +665,21 @@ impl Bar {
         self.selection().is_some_and(|(a, b)| self.del(a, b))
     }
 
+    /// Truncates the field to at most `max_bytes` UTF-8 bytes on a grapheme boundary. Returns true if truncated.
+    #[inline(never)]
+    pub fn truncate_bytes(&mut self, max_bytes: usize) -> bool {
+        if self.text.len() <= max_bytes {
+            return false;
+        }
+        let mut cut = max_bytes;
+        while cut > 0 && !self.text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let end = count_chars(&self.text[..cut]);
+        let all = self.len_chars();
+        self.del(end, all)
+    }
+
     #[cfg(any(feature = "extras", test))]
     pub fn word_at(&self, col: usize) -> (usize, usize) {
         let (st, st_b) = self.char_to_byte(self.snap(col));
@@ -769,7 +785,13 @@ impl Bar {
     }
 
     pub fn insert(&mut self, s: &str) {
-        let s: String = s.chars().filter(|c| !c.is_control()).collect();
+        let mut clean = String::with_capacity(s.len());
+        for c in s.chars() {
+            if !c.is_control() {
+                clean.push(c);
+            }
+        }
+        let s = clean;
         if s.is_empty() {
             return;
         }

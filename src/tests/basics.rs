@@ -1242,12 +1242,19 @@ fn the_help_wraps_long_rows_in_a_narrow_pane() {
     let root = fixture("helpwrap");
     let mut app = App::new(root.clone());
     press(&mut app, KeyCode::F(1));
-    // The help with the fix 10 rows and the F7 and F8 rows is longer than 120 rows at this width.
-    let terminal = draw_at(&mut app, 80, 200);
+    // The help with the fix 10 rows, F7/F8, and project search rows is longer than 200 rows at this width.
+    let terminal = draw_at(&mut app, 80, 220);
     let b = terminal.backend().buffer();
-    let text: String = (1..199).map(|y| (31..80).map(|x| b[(x, y)].symbol()).collect::<String>() + " ").collect();
+    let text: String = (1..219).map(|y| (31..80).map(|x| b[(x, y)].symbol()).collect::<String>() + " ").collect();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let new = ["the parent folder the root", "the line or lines", "at that line and column", "to line:column", "256"];
+    let new = [
+        "the parent folder the root",
+        "the line or lines",
+        "at that line and column",
+        "to line:column",
+        "256",
+        "Ctrl-Shift-F, Alt-/",
+    ];
     for want in [
         "or a folder if the name ends in /",
         "unsaved edits: save, discard, cancel",

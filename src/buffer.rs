@@ -191,8 +191,12 @@ pub fn split(text: &str) -> Vec<String> {
     if text.is_empty() {
         return vec![String::new()];
     }
-    let line = |l: &str| l.strip_suffix('\n').map_or(l, |l| l.strip_suffix('\r').unwrap_or(l)).to_string();
-    text.split_inclusive('\n').map(line).collect()
+    let mut out = Vec::new();
+    for l in text.split_inclusive('\n') {
+        let s = l.strip_suffix('\n').map_or(l, |l| l.strip_suffix('\r').unwrap_or(l));
+        out.push(s.to_string());
+    }
+    out
 }
 
 fn byte_at(line: &str, col: usize, ascii: bool) -> usize {
@@ -228,10 +232,20 @@ fn ascii_class(b: u8) -> u8 {
 /// so a word move or a double click stops only between clusters.
 fn classes(line: &str) -> Vec<u8> {
     if line.is_ascii() {
-        return line.chars().map(class).collect();
+        let mut out = Vec::with_capacity(line.len());
+        for &b in line.as_bytes() {
+            out.push(ascii_class(b));
+        }
+        return out;
     }
-    let of = |g: &str| std::iter::repeat_n(class(g.chars().next().unwrap_or(' ')), g.chars().count());
-    clusters(line).flat_map(of).collect()
+    let mut out = Vec::with_capacity(line.len());
+    for g in clusters(line) {
+        let cls = class(g.chars().next().unwrap_or(' '));
+        for _ in g.chars() {
+            out.push(cls);
+        }
+    }
+    out
 }
 
 /// A place typed as `line` or `line:column`, both from 1, as a place from 0.
@@ -412,7 +426,7 @@ impl Buffer {
         self.edit_gen = self.edit_gen.wrapping_add(1);
         self.touched = self.touched.min(a.line);
         // A change inside one line edits it in place and keeps the rows of the other lines.
-        if a.line == b.line && !text.contains('\n') {
+        if a.line == b.line && !text.as_bytes().contains(&b'\n') {
             let ascii = self.ascii[a.line];
             let line = &mut self.lines[a.line];
             let range = byte_at(line, a.col, ascii)..byte_at(line, b.col, ascii);
@@ -430,8 +444,11 @@ impl Buffer {
         // Only `text` is parsed, so a `\r` at the end of the old text stays in its line.
         let (mut lines, mut crlf, mut ascii) = match ends {
             Some(ends) => {
-                let lines: Vec<String> = text.split('\n').map(String::from).collect();
-                let ascii = lines.iter().map(|l| l.is_ascii()).collect();
+                let (mut lines, mut ascii) = (Vec::new(), Vec::new());
+                for s in text.split('\n') {
+                    ascii.push(s.is_ascii());
+                    lines.push(s.to_string());
+                }
                 (lines, [ends, &[false]].concat(), ascii)
             }
             None => parse(text, false),
@@ -517,7 +534,7 @@ impl Buffer {
         let (a, b) = self.selection().unwrap_or((self.cur, self.cur));
         let kind = if a == b { kind } else { Kind::Other };
         let owned;
-        let text = if self.crlf[a.line] && text.contains('\n') {
+        let text = if self.crlf[a.line] && text.as_bytes().contains(&b'\n') {
             owned = text.replace('\n', "\r\n");
             owned.as_str()
         } else {
@@ -743,7 +760,6 @@ impl Buffer {
             return found;
         }
         let (qb, q_ascii) = (query.as_bytes(), query.is_ascii());
-        let (q0, mask0) = (qb[0], if qb[0].is_ascii_lowercase() { 0x20 } else { 0 });
         'lines: for (i, line) in self.lines.iter().enumerate() {
             if line.len() < query.len() {
                 continue;
@@ -752,48 +768,16 @@ impl Buffer {
                 if !q_ascii {
                     continue;
                 }
-                // A run of the first byte is stepped byte by byte, and the SWAR scan skips the rest. `debt` counts the
-                // bytes that matched in failed candidates. When it passes the bytes scanned, the needle repeats in this
-                // line, and KMP ends the line in linear time.
                 let (lb, qlen) = (line.as_bytes(), qb.len());
-                let (limit, mut at, mut debt, mut rest) = (lb.len() - qlen, 0, 0, None);
-                while at <= limit {
-                    if (lb[at] | mask0) != q0 {
-                        let Some(hit) = find_ascii_byte(lb, at + 1, limit, q0, mask0) else { break };
-                        at = hit;
+                let mut at = 0;
+                while let Some(rel) = find_ci_bytes(&lb[at..], qb, &mut kmp_fail) {
+                    let hit = at + rel;
+                    if found.len() >= cap {
+                        found.capped = true;
+                        break 'lines;
                     }
-                    let mut k = 1;
-                    while k < qlen && lb[at + k].to_ascii_lowercase() == qb[k] {
-                        k += 1;
-                    }
-                    if k == qlen {
-                        if found.len() >= cap {
-                            found.capped = true;
-                            break 'lines;
-                        }
-                        found.push(Pos::new(i, at));
-                        at += qlen;
-                    } else {
-                        at += 1;
-                        debt += k - 1;
-                        if debt > at + 64 {
-                            rest = Some(at);
-                            break;
-                        }
-                    }
-                }
-                if let Some(from) = rest {
-                    let (fail, mut pos) = (kmp_fail.get_or_insert_with(|| kmp_table(qb)), from);
-                    for at in (KmpMatches { hay: lb, needle: qb, fail, at: from, q: 0 }) {
-                        if at >= pos {
-                            if found.len() >= cap {
-                                found.capped = true;
-                                break 'lines;
-                            }
-                            found.push(Pos::new(i, at));
-                            pos = at + qlen;
-                        }
-                    }
+                    found.push(Pos::new(i, hit));
+                    at = hit + qlen;
                 }
                 continue;
             }
@@ -829,7 +813,7 @@ impl Buffer {
 /// Word-at-a-time (`u64` SWAR) scan for the first index `i` in `start..=limit` where `(hay[i] | mask) == target_lo`
 /// (`mask == 0x20` for ASCII letters `a..=z`, `0` otherwise).
 #[inline]
-fn find_ascii_byte(hay: &[u8], start: usize, limit: usize, target_lo: u8, mask: u8) -> Option<usize> {
+pub(crate) fn find_ascii_byte(hay: &[u8], start: usize, limit: usize, target_lo: u8, mask: u8) -> Option<usize> {
     if start > limit {
         return None;
     }
@@ -864,8 +848,14 @@ fn find_ascii_byte(hay: &[u8], start: usize, limit: usize, target_lo: u8, mask: 
 /// queries cannot overlap, so they keep the plain pass. `table` caches the KMP prefix table of `query` across lines
 /// and is only built when it is needed.
 fn find_in_line(line: &str, lower: &str, query: &str, table: &mut Option<Fail>, mut emit: impl FnMut(usize) -> bool) {
+    if query.is_empty() {
+        return;
+    }
     let mut walk = GraphemeWalk::new(line);
-    for (at, _) in lower.match_indices(query) {
+    let mut from = 0;
+    while let Some(rel) = crate::simd::find(&lower[from..], query) {
+        let at = from + rel;
+        from = at + query.len();
         if let Some(col) = walk.at(at)
             && walk.at(at + query.len()).is_some()
         {
@@ -932,9 +922,50 @@ fn kmp_table(needle: &[u8]) -> Fail {
 }
 
 /// A KMP prefix table, stored as `u32` whenever its largest possible entry (`needle.len() - 1`) fits.
-enum Fail {
+pub(crate) enum Fail {
     Narrow(Vec<u32>),
     Wide(Vec<usize>),
+}
+
+/// First ASCII case-insensitive occurrence of lowercased `needle` in `hay`, using SWAR + linear-time KMP fallback.
+#[inline(never)]
+pub(crate) fn find_ci_bytes(hay: &[u8], needle: &[u8], kmp: &mut Option<Fail>) -> Option<usize> {
+    let qlen = needle.len();
+    if qlen == 0 {
+        return Some(0);
+    }
+    if hay.len() < qlen {
+        return None;
+    }
+    let q0 = needle[0];
+    let mask0 = if q0.is_ascii_lowercase() { 0x20 } else { 0 };
+    let limit = hay.len() - qlen;
+    let last = needle[qlen - 1];
+    let (mut at, mut debt) = (0usize, 0usize);
+    while at <= limit {
+        if (hay[at] | mask0) != q0 {
+            at = find_ascii_byte(hay, at + 1, limit, q0, mask0)?;
+        }
+        if qlen == 1 {
+            return Some(at);
+        }
+        if hay[at + qlen - 1].to_ascii_lowercase() == last {
+            let mut k = 1;
+            while k + 1 < qlen && hay[at + k].to_ascii_lowercase() == needle[k] {
+                k += 1;
+            }
+            if k + 1 == qlen {
+                return Some(at);
+            }
+            debt += k;
+        }
+        at += 1;
+        if debt > at + 64 {
+            let fail = kmp.get_or_insert_with(|| kmp_table(needle));
+            return (KmpMatches { hay, needle, fail, at, q: 0 }).next();
+        }
+    }
+    None
 }
 
 impl Fail {

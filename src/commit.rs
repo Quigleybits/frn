@@ -118,7 +118,12 @@ pub fn job(
             ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-relative", "--ignore-submodules=none"];
         let rev = snap.head.as_deref().map_or(vec![], |oid| vec!["--end-of-options", oid]);
         let staged = read(&[&args[..], &["--ita-invisible-in-index"], &rev, &["--"]].concat(), &[])?;
-        snap.staged = staged.split(|&b| b == 0).filter(|p| !p.is_empty()).map(path).collect();
+        snap.staged.clear();
+        for p in staged.split(|&b| b == 0) {
+            if !p.is_empty() {
+                snap.staged.push(path(p));
+            }
+        }
         snap.inside = snap.staged.iter().any(|p| within(p.as_os_str().as_bytes()));
         Ok(snap)
     };
@@ -144,8 +149,16 @@ pub fn job(
         None => Vec::new(),
     };
     let index = read(&["ls-files", "--stage", "-v", "-z"], &[])?;
-    let mut all: HashMap<&[u8], u32> = tree.split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| (p, 0)).collect();
-    for e in index.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+    let mut all: HashMap<&[u8], u32> = HashMap::new();
+    for p in tree.split(|&b| b == 0) {
+        if !p.is_empty() {
+            all.insert(p, 0);
+        }
+    }
+    for e in index.split(|&b| b == 0) {
+        if e.is_empty() {
+            continue;
+        }
         let p = &e[e.iter().position(|&b| b == b'\t').ok_or("git gave an index entry that frn cannot read")? + 1..];
         if e[0] != b'H' && within(p) {
             return Err(format!("{} has a hidden index flag", text(p)));
@@ -157,13 +170,30 @@ pub fn job(
         all.insert(r.1.as_os_str().as_bytes(), 0);
     }
     for &p in all.keys() {
-        let mut up = p.iter().enumerate().filter(|b| *b.1 == b'/').map(|(i, _)| &p[..i]);
-        if up.any(|a| all.contains_key(a) && within(a) != within(p)) || !scope.1 && below(p) {
+        let mut conflict = !scope.1 && below(p);
+        if !conflict {
+            for (i, &b) in p.iter().enumerate() {
+                if b == b'/' {
+                    let a = &p[..i];
+                    if all.contains_key(a) && within(a) != within(p) {
+                        conflict = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if conflict {
             return Err(format!("{} is a file and a folder across the scope", text(p)));
         }
     }
-    let paths: Vec<&OsStr> = snap.rows.iter().map(|r| r.1.as_os_str()).collect();
-    let mut attr_in = Vec::with_capacity(paths.iter().map(|p| p.len() + 1).sum());
+    let mut paths = Vec::with_capacity(snap.rows.len());
+    let mut attr_len = 0usize;
+    for r in &snap.rows {
+        let p = r.1.as_os_str();
+        attr_len += p.len() + 1;
+        paths.push(p);
+    }
+    let mut attr_in = Vec::with_capacity(attr_len);
     for p in &paths {
         attr_in.extend_from_slice(p.as_bytes());
         attr_in.push(0);
@@ -284,8 +314,9 @@ pub fn hook(run: &dyn Fn(&[&str]) -> Result<Output, String>, at: &Path, event: &
         (Some(0), Some(names)) => Some(names),
         _ => return Err(format!("frn cannot read the {event} hooks")),
     };
-    let mut names = names.into_iter().flat_map(|n| n.split(|&b| b == 0));
-    let on = names.find(|n| !n.starts_with(b"disabled\t") && !n.starts_with(b"event-disabled\t"));
+    let on = names.and_then(|n| {
+        n.split(|&b| b == 0).find(|n| !n.starts_with(b"disabled\t") && !n.starts_with(b"event-disabled\t"))
+    });
     let name = on.map_or_else(|| at.display().to_string(), |n| String::from_utf8_lossy(n).into_owned());
     Ok((on.is_some() || runs(at)).then_some(name))
 }

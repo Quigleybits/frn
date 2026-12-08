@@ -183,14 +183,20 @@ pub fn view(run: Run, top: &Path, raw: &OsStr, mode: u8, cancelled: &dyn Fn() ->
     let (a, b) = (old.as_ref().map_or(&[][..], |s| &s.1[..]), new.as_ref().map_or(&[][..], |s| &s.1[..]));
     let hunks = crate::diff::rows(a, b, cancelled);
     let note = note.or_else(|| hunks.is_none().then(|| "no diff: a side is not text or passes the diff caps".into()));
-    let rows = head.into_iter().chain(note).map(|h| ('#', None, None, h)).chain(hunks.into_iter().flatten()).collect();
+    let mut rows = Vec::new();
+    for h in head.into_iter().chain(note) {
+        rows.push(('#', None, None, h));
+    }
+    if let Some(hunks) = hunks {
+        rows.extend(hunks);
+    }
     (!cancelled()).then_some(Gut::Rows(rows, s.disk, s.key))
 }
 
 /// The stage write of `act` in the commit job, after commit preflight checks. `write` runs git in the Write class.
 #[cfg(feature = "git-write")]
 pub fn job(run: Run, write: Run<()>, top: &Path, act: Act) -> Result<String, String> {
-    let (raw, key, hunk) = (act.0.as_os_str(), act.1, act.1.is_lowercase());
+    let (raw, key, hunk) = (act.0.as_os_str(), act.1, act.1.is_ascii_lowercase());
     let now = snap(run, top, raw, act.2, hunk)?;
     // `u` takes nothing from the disk, so a disk change does not stop it.
     if act.4.is_some_and(|s| s.0 != now.key.0 || key != 'u' && s.1 != now.key.1) {
