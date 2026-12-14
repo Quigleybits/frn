@@ -47,6 +47,9 @@ impl BitOr for Modifier {
     }
 }
 
+// A palette style fits in one word. Keep it aligned so drawing can load it in one go.
+// Cells store their color and modifiers separately and pay no padding for this.
+#[repr(align(8))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
     pub fg: Color,
@@ -702,31 +705,37 @@ fn local_hostname() -> String {
 const SHOW_DEC: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1015h\x1b[?1006h\x1b[?2004h";
 #[cfg(not(feature = "extras"))]
 const SHOW_DEC: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h";
-/// Kitty keyboard disambiguate + event-type reporting pushed once per active alt-screen session (`CSI > 3 u`).
-pub(crate) const KITTY_PUSH: &[u8] = b"\x1b[>3u";
-/// Display modes that `show` turns on initially: `SHOW_DEC` followed by `KITTY_PUSH` on the alternate screen so
+/// Kitty keyboard disambiguate + event-type reporting pushed once per active alt-screen session (`CSI > 3 u`), then
+/// xterm `modifyOtherKeys` level 2 (`CSI > 4 ; 2 m`): tmux forwards Ctrl-Shift and other extended keys to a pane only
+/// when the program asks with `modifyOtherKeys`, and a terminal with the Kitty protocol on keeps using that.
+const KITTY_PUSH: &[u8] = b"\x1b[>3u";
+const MODIFY_ON: &[u8] = b"\x1b[>4;2m";
+#[cfg(test)]
+pub(crate) const KEYS_PUSH: &[u8] = b"\x1b[>3u\x1b[>4;2m";
+/// Display modes that `show` turns on initially: `SHOW_DEC` followed by `KEYS_PUSH` on the alternate screen so
 /// terminals that support it report key repeats distinct from presses.
 #[cfg(all(test, feature = "extras"))]
 pub(crate) const SHOW: &[u8] =
-    b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1015h\x1b[?1006h\x1b[?2004h\x1b[>3u";
+    b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1015h\x1b[?1006h\x1b[?2004h\x1b[>3u\x1b[>4;2m";
 #[cfg(all(test, not(feature = "extras")))]
-pub(crate) const SHOW: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[>3u";
+pub(crate) const SHOW: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[>3u\x1b[>4;2m";
 /// Cleanup prefix: CAN ends any escape sequence that a cut write left open, then DEC 2026 synchronized update ends.
 const HIDE_HEAD: &[u8] = b"\x18\x1b[?2026l";
-/// Pops Kitty keyboard mode from the alternate screen stack (`CSI < u`) before leaving the alternate screen.
-pub(crate) const KITTY_POP: &[u8] = b"\x1b[<u";
+/// Turns `modifyOtherKeys` off (`CSI > 4 ; 0 m`) and pops Kitty keyboard mode from the alternate screen stack
+/// (`CSI < u`) before leaving the alternate screen.
+pub(crate) const KEYS_POP: &[u8] = b"\x1b[>4;0m\x1b[<u";
 /// Leaves the alternate screen, resets SGR, and restores the remaining DEC modes.
 #[cfg(feature = "extras")]
 const HIDE_TAIL: &[u8] =
     b"\x1b[?1049l\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1015l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?25h";
 #[cfg(not(feature = "extras"))]
 const HIDE_TAIL: &[u8] = b"\x1b[?1049l\x1b[0m\x1b[?2004l\x1b[?1004l\x1b[?25h";
-/// Undoes `SHOW`: `HIDE_HEAD` + `KITTY_POP` + `HIDE_TAIL`.
+/// Undoes `SHOW`: `HIDE_HEAD` + `KEYS_POP` + `HIDE_TAIL`.
 #[cfg(all(test, feature = "extras"))]
 pub(crate) const HIDE: &[u8] =
-    b"\x18\x1b[?2026l\x1b[<u\x1b[?1049l\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1015l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?25h";
+    b"\x18\x1b[?2026l\x1b[>4;0m\x1b[<u\x1b[?1049l\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1015l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?25h";
 #[cfg(all(test, not(feature = "extras")))]
-pub(crate) const HIDE: &[u8] = b"\x18\x1b[?2026l\x1b[<u\x1b[?1049l\x1b[0m\x1b[?2004l\x1b[?1004l\x1b[?25h";
+pub(crate) const HIDE: &[u8] = b"\x18\x1b[?2026l\x1b[>4;0m\x1b[<u\x1b[?1049l\x1b[0m\x1b[?2004l\x1b[?1004l\x1b[?25h";
 /// Pushes and pops the window title (CSI 22;0t and CSI 23;0t).
 const TITLE_PUSH: &[u8] = b"\x1b[22;0t";
 const TITLE_POP: &[u8] = b"\x1b[23;0t";
@@ -748,9 +757,10 @@ fn show() -> io::Result<()> {
     out.write(SHOW_DEC)?;
     if !out.modes.kitty_kbd {
         out.write(KITTY_PUSH)?;
+        // A cut during the following, idempotent request still owes this pop.
         out.modes.kitty_kbd = true;
     }
-    Ok(())
+    out.write(MODIFY_ON)
 }
 
 /// Takes the terminal: opens it, reads its size and sets raw mode. The display modes go out with the first frame.
@@ -799,7 +809,7 @@ pub fn leave() -> io::Result<()> {
     raw.and(display)
 }
 
-/// Undoes the display modes and pops the title, in one write before `HIDE_LIMIT`, under the writer lock, so a second
+/// Undoes the display modes and pops the title before `HIDE_LIMIT`, under the writer lock, so a second
 /// cleanup finds the modes off and pops nothing. With no mode on, the write still sends the CAN that a cut
 /// write is owed, so the next bytes of the shell cannot end a cut escape sequence. A frn that does not own the
 /// terminal, or cannot tell, writes nothing there and keeps the modes, so a later cleanup can still undo them. If a
@@ -814,30 +824,24 @@ fn hide() -> io::Result<()> {
         }
         return Ok(());
     }
-    let mut head_sent = false;
-    if out.modes.kitty_kbd {
-        let mut head = Vec::with_capacity(HIDE_HEAD.len() + KITTY_POP.len());
-        head.extend_from_slice(HIDE_HEAD);
-        head.extend_from_slice(KITTY_POP);
-        out.write(&head).map_err(failed)?;
-        out.modes.kitty_kbd = false;
-        head_sent = true;
-    }
-    let mut seq = Vec::with_capacity(HIDE_HEAD.len() + HIDE_TAIL.len() + TITLE_POP.len());
+    // Keep the panic path allocation-free on success. Record each completed pop before the next fallible write.
     if out.modes.shown {
-        if !head_sent {
-            seq.extend_from_slice(HIDE_HEAD);
-        }
-        seq.extend_from_slice(HIDE_TAIL);
+        out.write(HIDE_HEAD).map_err(failed)?;
+    }
+    if out.modes.kitty_kbd {
+        out.write(KEYS_POP).map_err(failed)?;
+        out.modes.kitty_kbd = false;
+    }
+    if out.modes.shown {
+        out.write(HIDE_TAIL).map_err(failed)?;
+        out.modes.shown = false;
     }
     if out.modes.titled {
-        seq.extend_from_slice(TITLE_POP);
+        out.write(TITLE_POP).map_err(failed)?;
+        out.modes.titled = false;
+    } else if terminal::cut_owed() {
+        out.write(&[]).map_err(failed)?;
     }
-    if !seq.is_empty() || !head_sent {
-        out.write(&seq).map_err(failed)?;
-    }
-    out.modes.shown = false;
-    out.modes.titled = false;
     Ok(())
 }
 

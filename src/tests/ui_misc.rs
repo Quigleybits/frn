@@ -517,7 +517,7 @@ fn ctrl_right_keeps_tree_position_and_second_ctrl_left_reveals_open_file() {
 #[test]
 fn theme_resolution_ansi_sgr_and_sanitized_osc_escapes() {
     use crate::term::{Color, LiveBackend, Style, push_osc0, push_osc7};
-    use crate::ui::{Theme, file_color_for, resolve_theme};
+    use crate::ui::{Theme, dim_for, file_style_for, resolve_theme};
     use std::ffi::OsStr;
 
     assert_eq!(resolve_theme(None, None, None), Ok(Theme::Ansi));
@@ -533,10 +533,19 @@ fn theme_resolution_ansi_sgr_and_sanitized_osc_escapes() {
     assert_eq!(resolve_theme(Some("mocha"), Some("ansi"), Some(OsStr::new("1"))), Ok(Theme::Mocha));
     assert!(resolve_theme(Some("vivid\x1b[31m"), None, None).is_err());
 
-    assert_eq!(file_color_for(Theme::Ansi, "dir", true), Color::Ansi(4));
-    assert_eq!(file_color_for(Theme::Ansi, "a.rs", false), Color::Reset);
-    assert_eq!(file_color_for(Theme::Mono, "dir", true), Color::Reset);
-    assert_eq!(file_color_for(Theme::Mono, "a.md", false), Color::Reset);
+    assert_eq!(file_style_for(Theme::Ansi, "dir", true), Style::new().fg(Color::Ansi(4)));
+    assert_eq!(file_style_for(Theme::Ansi, "a.rs", false), Style::new());
+    assert_eq!(file_style_for(Theme::Mono, "dir", true), Style::new());
+    assert_eq!(file_style_for(Theme::Mono, "a.md", false), Style::new());
+    // ANSI dim text is color 8, the muted color of each theme. A comment is italic in it and not also faint, and
+    // Mocha and mono keep their colors.
+    let muted = Style::new().fg(Color::Ansi(8));
+    assert_eq!(dim_for(Theme::Ansi), (muted, muted.add_modifier(Modifier::ITALIC), Color::Ansi(8)));
+    assert_eq!(file_style_for(Theme::Ansi, ".env", false), muted);
+    assert_eq!(file_style_for(Theme::Ansi, "prod.env", false), muted);
+    let mocha = Style::new().fg(crate::ui::DIM);
+    assert_eq!(dim_for(Theme::Mocha), (mocha, mocha.add_modifier(Modifier::ITALIC), crate::ui::DIVIDER));
+    assert_eq!(dim_for(Theme::Mono), (Style::new(), Style::new().add_modifier(Modifier::ITALIC), Color::Reset));
 
     // ANSI-16 emits standard 30-37 / 90-97 SGR; Mono (Color::Reset) emits zero color codes.
     let mut live = LiveBackend::new(10, 1);
@@ -846,12 +855,13 @@ fn unix_mouse_enable_skips_all_motion_hover_tracking() {
 
 #[test]
 fn the_cleanup_undoes_every_display_mode_and_ends_a_cut_frame_first() {
-    // Kitty keyboard reporting (`CSI > 3 u` pushed on alt screen, popped via `CSI < u` before `?1049l`).
+    // Kitty keyboard reporting (`CSI > 3 u`) and xterm modifyOtherKeys (`CSI > 4 ; 2 m`) go on on the alt screen, and
+    // off (`CSI > 4 ; 0 m`, `CSI < u`) before `?1049l`.
     let on = std::str::from_utf8(crate::term::SHOW).unwrap();
     let off = std::str::from_utf8(crate::term::HIDE).unwrap();
-    // CAN ends a cut escape sequence, then DEC 2026, Kitty pop on alt screen, alt screen leave, and SGR reset.
-    assert!(off.starts_with("\x18\x1B[?2026l\x1B[<u\x1B[?1049l\x1B[0m"), "the cleanup order: {off:?}");
-    let dec_on = on.strip_suffix("\x1B[>3u").expect("SHOW ends with Kitty CSI > 3 u on alt screen");
+    // CAN ends a cut escape sequence, then DEC 2026, the key modes off on alt screen, alt screen leave, and SGR reset.
+    assert!(off.starts_with("\x18\x1B[?2026l\x1B[>4;0m\x1B[<u\x1B[?1049l\x1B[0m"), "the cleanup order: {off:?}");
+    let dec_on = on.strip_suffix("\x1B[>3u\x1B[>4;2m").expect("SHOW ends with the key modes on alt screen");
     assert!(on.find("\x1B[?1049h").unwrap() < on.find("\x1B[>3u").unwrap());
     assert!(off.find("\x1B[<u").unwrap() < off.find("\x1B[?1049l").unwrap());
     for mode in dec_on.split("\x1B[?").filter(|m| !m.is_empty()) {
@@ -859,7 +869,7 @@ fn the_cleanup_undoes_every_display_mode_and_ends_a_cut_frame_first() {
         let undo = match mode.split_at(mode.len() - 1) {
             (n, "h") => format!("\x1B[?{n}l"),
             (n, "l") => format!("\x1B[?{n}h"),
-            _ => panic!("SHOW holds only DEC mode changes + Kitty push: {on:?}"),
+            _ => panic!("SHOW holds only DEC mode changes and the key modes: {on:?}"),
         };
         assert!(off.contains(&undo), "mode {mode} is not undone: {off:?}");
     }
@@ -986,7 +996,7 @@ fn image_header_metadata_parsing_covers_formats_and_rejects_malformed_input() {
 
 #[cfg(feature = "desktop")]
 #[test]
-fn enter_opens_a_confirmed_video_in_omacut_or_audio_in_mpv_and_never_a_text_body_or_a_polyglot() {
+fn enter_opens_a_confirmed_video_with_xdg_open_or_audio_in_mpv_and_never_a_text_body_or_a_polyglot() {
     let root = fixture("video-open");
     let mp4 = b"\0\0\0\x18ftypisom\0\0\x02\0isommp41";
     fs::write(root.join("clip.mp4"), mp4).unwrap();
@@ -1004,7 +1014,7 @@ fn enter_opens_a_confirmed_video_in_omacut_or_audio_in_mpv_and_never_a_text_body
     };
     let mut app = App::new(root.clone());
     enter(&mut app, "clip.mp4");
-    assert!(matches!(app.msg, Some((ref m, _)) if m == "clip.mp4 opened in Omacut"), "{:?}", app.msg);
+    assert!(matches!(app.msg, Some((ref m, _)) if m == "clip.mp4 opened"), "{:?}", app.msg);
     enter(&mut app, "song.mp3");
     assert!(matches!(app.msg, Some((ref m, _)) if m == "song.mp3 opened in mpv"), "{:?}", app.msg);
     for name in ["clip.bat", "flac.txt", "note.wav", "note.mp4"] {
@@ -1018,8 +1028,8 @@ fn enter_opens_a_confirmed_video_in_omacut_or_audio_in_mpv_and_never_a_text_body
         &["mpv", "--no-video", "--no-config", "--sub-auto=no", "--audio-file-auto=no", "--"][..],
     );
     assert!(root.is_absolute());
-    let want = [(root.join("clip.mp4"), "omacut", &[][..]), mpv];
-    assert_eq!(opened, want, "only the confirmed video and audio launch, in Omacut and mpv");
+    let want = [(root.join("clip.mp4"), "xdg-open", &[][..]), mpv];
+    assert_eq!(opened, want, "only the confirmed video and audio launch, with xdg-open and in mpv");
     assert_eq!(app.doc.as_ref().map(|d| d.path.clone()), Some(root.join("note.mp4")), "a text .mp4 is edited");
 }
 
@@ -1032,7 +1042,7 @@ fn a_video_or_audio_file_over_16_mb_previews_as_one_media_line() {
         fs::write(root.join(name), head).unwrap();
         fs::File::options().write(true).open(root.join(name)).unwrap().set_len(20 << 20).unwrap();
     }
-    let line = "MKV video, 20.0 MB · Enter: Omacut, Alt-O: external";
+    let line = "MKV video, 20.0 MB · Enter or Alt-O: external";
     let load = |name: &str| preview::load(&root.join(name), PREVIEW_BYTES);
     let audio = "FLAC audio, 20.0 MB · Enter: mpv, Alt-O: external";
     assert_eq!(load("clip.mkv"), Content::Media("video", line.into()));

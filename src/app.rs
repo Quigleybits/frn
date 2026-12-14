@@ -197,6 +197,15 @@ type Cap = (u64, PathBuf, Key);
 /// The item that Ctrl-X marked to move, with the keys of its folder and of the item as frn listed them.
 type Cut = (PathBuf, Option<(Key, Key)>);
 
+/// The last move or rename in the tree, which Ctrl-Z there takes back: the path before and the path now, the keys of
+/// the folder that holds the item now and of the item, and for a move the key of the folder that held it before.
+pub struct LastMove {
+    from: PathBuf,
+    to: PathBuf,
+    ids: (Key, Key),
+    back: Option<Key>,
+}
+
 /// The open file after a move: its `Cap`, its stamps before and after, the ids of its folder before and after, and its
 /// real path.
 type Follow = Option<(Cap, Moved, (Id, Id), Option<PathBuf>)>;
@@ -449,6 +458,8 @@ pub struct App {
     pub help_sel: Option<[(usize, usize); 2]>,
     /// Cached wrapped F1 help rows keyed by `(pane_width, Theme)`.
     pub(crate) help_cache: crate::ui::HelpCache,
+    /// Opt-in user keys from `~/.config/frn/keys`, empty by default.
+    pub keymap: crate::keymap::KeyMap,
     /// The file that Ctrl-O opens again, at its cursor and scroll.
     prev: Option<(PathBuf, Place)>,
     pub git: Git,
@@ -549,6 +560,8 @@ pub struct App {
     chord: bool,
     /// The item that Ctrl-X marked, until Ctrl-V moves it, Esc drops it or the root changes.
     pub cut: Option<Cut>,
+    /// Until Ctrl-Z takes it back, another move or rename replaces it, the root changes or the item goes to the Trash.
+    pub last_move: Option<LastMove>,
     #[cfg(feature = "extras")]
     pub tree_drag: Option<TreeDrag>,
 }
@@ -605,6 +618,7 @@ impl App {
             help: None,
             help_sel: None,
             help_cache: None,
+            keymap: Default::default(),
             prev: None,
             git: Git::default(),
             #[cfg(feature = "git")]
@@ -668,6 +682,7 @@ impl App {
             latch: None,
             chord: false,
             cut: None,
+            last_move: None,
             #[cfg(feature = "extras")]
             tree_drag: None,
         };

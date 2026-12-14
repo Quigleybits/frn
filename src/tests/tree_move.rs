@@ -87,6 +87,26 @@ fn ctrl_x_and_ctrl_v_move_a_file_into_a_folder_and_out_by_a_file_or_the_root_row
 }
 
 #[test]
+fn a_moving_ansi_name_stays_distinct_after_selection_moves_away() {
+    let (_, mut app) = moving_with("mvfaint", |root| {
+        for name in [".env", "prod.env", ".hidden"] {
+            fs::write(root.join(name), "").unwrap();
+        }
+    });
+    for name in [".env", "prod.env", ".hidden", "a.rs"] {
+        let mark = (name == "a.rs").then_some(crate::git::Mark::Ahead);
+        cut(&mut app, name);
+        pick(&mut app, "z.toml");
+        let i = app.tree.rows.iter().position(|r| r.name == name).unwrap();
+        let row = &app.tree.rows[i];
+        let style = |moving| ui::tree_name_modifiers(ui::Theme::Ansi, row, mark, moving);
+        assert_eq!(style(false), Modifier::EMPTY, "{name}");
+        assert_eq!(style(true), Modifier::DIM | Modifier::ITALIC, "{name}");
+        assert!(look(&draw_at(&mut app, 80, 12), 1 + i as u16, name).contains(Modifier::ITALIC));
+    }
+}
+
+#[test]
 fn the_mark_switches_survives_a_filter_and_esc_clears_the_filter_then_the_mark() {
     let (root, mut app) = moving("mvmark");
     cut(&mut app, "a.rs");
@@ -318,7 +338,8 @@ fn a_click_opens_a_folder_on_the_release_and_a_drag_moves_the_item_instead() {
     drag(&mut app, (3, 3), &[(3, 2), (3, 1)]);
     let t = draw_at(&mut app, 80, 24);
     assert!(screen_row(&t, 23).contains("move a.rs to ./A"), "{}", screen_row(&t, 23));
-    assert!(look(&t, 1, "A").contains(Modifier::REVERSED) && look(&t, 3, "a.rs").contains(Modifier::DIM));
+    assert!(look(&t, 1, "A").contains(Modifier::REVERSED));
+    assert!(look(&t, 3, "a.rs").contains(Modifier::DIM | Modifier::ITALIC));
     release(&mut app, 3, 1);
     assert_eq!(msg(&app), "a.rs moved to ./A");
     assert!(root.join("A/a.rs").is_file());
@@ -337,6 +358,11 @@ fn a_click_opens_a_folder_on_the_release_and_a_drag_moves_the_item_instead() {
     release(&mut app, 60, 3);
     drag(&mut app, (3, 4), &[(3, 3)]);
     press(&mut app, KeyCode::Up);
+    release(&mut app, 3, 3);
+    drag(&mut app, (3, 4), &[(3, 3)]);
+    app.keymap = crate::keymap::KeyMap::parse(b"find=none");
+    ctrl(&mut app, 'f');
+    assert!(app.tree_drag.is_none(), "even a disabled key cancels the move");
     release(&mut app, 3, 3);
     drag(&mut app, (3, 4), &[(3, 3)]);
     draw_at(&mut app, 70, 24);
@@ -519,6 +545,7 @@ fn a_late_move_after_another_root_and_back_reads_the_folders_again_and_keeps_the
     assert!(until(&mut app, |a| !a.busy() && !names(&a.tree).contains(&"a.rs")), "{:?}", names(&app.tree));
     assert!(root.join("A/a.rs").is_file() && app.tree.root_selected);
     assert_eq!(msg(&app), format!("a.rs moved to {}", root.join("A").display()));
+    assert_eq!(undo(&mut app), "nothing to undo");
 }
 
 #[test]
@@ -1022,4 +1049,209 @@ fn a_closed_folder_that_holds_only_one_folder_takes_the_git_color_of_the_file_be
     open_row(&mut app, "test");
     assert_ne!(name_fg(&mut app, "test"), ui::GREEN);
     assert_eq!(name_fg(&mut app, "test 2"), ui::GREEN);
+}
+
+/// Ctrl-Z in the tree, and the notice once the undo ended.
+fn undo(app: &mut App) -> String {
+    app.focus = Focus::Tree;
+    ctrl(app, 'z');
+    assert!(until(app, |a| !a.busy()));
+    msg(app).to_string()
+}
+
+#[test]
+fn ctrl_z_takes_back_a_move_or_a_rename_once_and_the_open_file_and_the_selection_follow() {
+    let (root, mut app) = moving("undo");
+    open_file(&mut app, "a.rs");
+    app.focus = Focus::Tree;
+    cut(&mut app, "a.rs");
+    assert_eq!(paste(&mut app, Some("A")), "a.rs moved to ./A");
+    assert_eq!(app.doc.as_ref().map(|d| d.path.clone()), Some(root.join("A/a.rs")));
+    pick(&mut app, "z.toml");
+    assert_eq!(undo(&mut app), "a.rs is back in ./");
+    assert!(root.join("a.rs").is_file() && !root.join("A/a.rs").exists());
+    assert_eq!(app.doc.as_ref().map(|d| d.path.clone()), Some(root.join("a.rs")), "the open file follows");
+    assert_eq!(app.tree.selected().map(|r| r.path()), Some(root.join("a.rs")), "and the selection");
+    assert!(app.last_move.is_none());
+    assert_eq!(undo(&mut app), "nothing to undo", "one level only");
+    assert!(root.join("a.rs").is_file());
+    // F2 and Right rename a file, and a folder moves with what is in it.
+    pick(&mut app, "z.toml");
+    press(&mut app, KeyCode::F(2));
+    ctrl(&mut app, 'a');
+    type_text(&mut app, "y.toml");
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!(undo(&mut app), "z.toml is back in ./");
+    assert!(root.join("z.toml").is_file() && !root.join("y.toml").exists());
+    pick(&mut app, "a.rs");
+    press(&mut app, KeyCode::Right);
+    ctrl(&mut app, 'a');
+    type_text(&mut app, "b.rs");
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!(app.doc.as_ref().map(|d| d.path.clone()), Some(root.join("b.rs")));
+    assert_eq!(undo(&mut app), "a.rs is back in ./");
+    assert_eq!(app.doc.as_ref().map(|d| d.path.clone()), Some(root.join("a.rs")));
+    cut(&mut app, "b");
+    assert_eq!(paste(&mut app, Some("A")), "b moved to ./A");
+    assert_eq!(undo(&mut app), "b is back in ./");
+    assert!(root.join("b").is_dir() && !root.join("A/b").exists() && root.join("A/inner.md").is_file());
+    // A later move replaces the record, so Ctrl-Z takes back only that one.
+    cut(&mut app, "a.rs");
+    paste(&mut app, Some("A"));
+    cut(&mut app, "z.toml");
+    paste(&mut app, Some("b"));
+    assert_eq!(undo(&mut app), "z.toml is back in ./");
+    assert_eq!(undo(&mut app), "nothing to undo");
+    assert!(root.join("z.toml").is_file() && root.join("A/a.rs").is_file());
+}
+
+#[cfg(feature = "extras")]
+#[test]
+fn ctrl_z_takes_back_a_drag() {
+    let (root, mut app) = moving("undodrag");
+    draw_at(&mut app, 80, 24);
+    drag(&mut app, (3, 3), &[(3, 2), (3, 1)]);
+    release(&mut app, 3, 1);
+    assert!(root.join("A/a.rs").is_file(), "{}", msg(&app));
+    assert_eq!(undo(&mut app), "a.rs is back in ./");
+    assert!(root.join("a.rs").is_file() && !root.join("A/a.rs").exists());
+}
+
+#[test]
+fn ctrl_z_replaces_nothing_and_refuses_an_item_or_a_folder_that_changed() {
+    let out = fixture("undoout").join("b");
+    let (root, mut app) = moving("undorefuse");
+    // Another file at the old name stays, and so does the moved one.
+    cut(&mut app, "z.toml");
+    paste(&mut app, Some("A"));
+    fs::write(root.join("z.toml"), "other\n").unwrap();
+    assert_eq!(
+        undo(&mut app),
+        format!("cannot move z.toml: z.toml already exists in {}", root.file_name().unwrap().display())
+    );
+    assert_eq!((read(root.join("z.toml")), read(root.join("A/z.toml"))), ("other\n".into(), "x = 1\n".into()));
+    assert!(app.last_move.is_none(), "a refused undo drops the record");
+    // A new file at the new path has another inode than the one that frn moved.
+    cut(&mut app, "a.rs");
+    paste(&mut app, Some("A"));
+    fs::write(root.join("A/new"), "new\n").unwrap();
+    fs::rename(root.join("A/new"), root.join("A/a.rs")).unwrap();
+    assert_eq!(undo(&mut app), "frn did not move a.rs: it changed after frn listed it");
+    assert!(!root.join("a.rs").exists() && read(root.join("A/a.rs")) == "new\n");
+    // The folder that the item left became a link out of the root.
+    pick(&mut app, "A");
+    press(&mut app, KeyCode::Right);
+    assert!(until(&mut app, |a| names(&a.tree).contains(&"inner.md")));
+    cut(&mut app, "inner.md");
+    paste(&mut app, Some("b"));
+    assert!(root.join("b/inner.md").is_file());
+    fs::rename(root.join("A"), root.join("A2")).unwrap();
+    symlink(&out, root.join("A")).unwrap();
+    assert_eq!(undo(&mut app), "frn did not move inner.md: it changed after frn listed it");
+    assert!(root.join("b/inner.md").is_file() && !out.join("inner.md").exists() && !root.join("A2/inner.md").exists());
+}
+
+#[test]
+fn the_record_goes_with_the_trash_and_another_root() {
+    let (root, mut app) = moving("undogone");
+    app.trash = Some(root.with_file_name("Trash"));
+    cut(&mut app, "a.rs");
+    paste(&mut app, Some("A"));
+    pick(&mut app, "A");
+    press(&mut app, KeyCode::Delete);
+    confirm_prompt(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert!(app.last_move.is_none(), "{}", msg(&app));
+    cut(&mut app, "z.toml");
+    paste(&mut app, Some("b"));
+    assert!(app.last_move.is_some());
+    for to in [root.join("b"), root.clone()] {
+        bar_type(&mut app, &plain_path(&to));
+        press(&mut app, KeyCode::Enter);
+        assert!(until(&mut app, |a| a.tree.root == to && !a.busy()));
+    }
+    assert_eq!(undo(&mut app), "nothing to undo");
+    assert!(root.join("b/z.toml").is_file());
+}
+
+#[test]
+fn a_late_rename_keeps_the_new_roots_undo_record() {
+    let (root, mut app) = moving("undoroot");
+    let held = root.join("a.rs");
+    let _guard = Unhold(held.clone());
+    pick(&mut app, "a.rs");
+    press(&mut app, KeyCode::F(2));
+    ctrl(&mut app, 'a');
+    type_text(&mut app, "renamed.rs");
+    hold(&held);
+    press(&mut app, KeyCode::Enter);
+    wait_at(&held);
+    let to = root.join("A");
+    bar_type(&mut app, &plain_path(&to));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.tree.root == to && !a.tree.busy() && a.root_resolved().is_some()));
+    pick(&mut app, "inner.md");
+    press(&mut app, KeyCode::F(2));
+    ctrl(&mut app, 'a');
+    type_text(&mut app, "new.md");
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.last_move.is_some()));
+    release_and_wait(&held);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!(undo(&mut app), "inner.md is back in ./");
+    assert!(root.join("renamed.rs").is_file() && to.join("inner.md").is_file());
+}
+
+#[test]
+fn a_late_undo_leaves_a_newer_move_to_undo() {
+    let (root, mut app) = moving("undonewer");
+    cut(&mut app, "a.rs");
+    paste(&mut app, Some("A"));
+    let held = root.join("A/a.rs");
+    let _guard = Unhold(held.clone());
+    hold(&held);
+    ctrl(&mut app, 'z');
+    wait_at(&held);
+    cut(&mut app, "z.toml");
+    pick(&mut app, "b");
+    ctrl(&mut app, 'v');
+    assert!(until(&mut app, |a| a.last_move.is_some()));
+    release_and_wait(&held);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!(undo(&mut app), "z.toml is back in ./");
+    assert!(root.join("a.rs").is_file() && root.join("z.toml").is_file());
+}
+
+#[test]
+fn undo_preserves_an_unrelated_mark_and_active_filter() {
+    let (root, mut app) = moving("undofilter");
+    cut(&mut app, "a.rs");
+    paste(&mut app, Some("A"));
+    cut(&mut app, "z.toml");
+    type_text(&mut app, "z.toml");
+    wait_filter(&mut app.tree);
+    assert_eq!(undo(&mut app), "a.rs is back in ./");
+    assert_eq!(app.tree.filter, "z.toml");
+    assert_eq!(marked(&app), Some(root.join("z.toml")));
+    assert_eq!(app.tree.selected().map(|r| r.path()), marked(&app));
+    assert!(root.join("a.rs").is_file());
+}
+
+#[test]
+fn a_late_undo_keeps_a_selection_that_changed_while_it_ran() {
+    let (root, mut app) = moving("undolate");
+    cut(&mut app, "a.rs");
+    paste(&mut app, Some("A"));
+    let held = root.join("A/a.rs");
+    hold(&held);
+    ctrl(&mut app, 'z');
+    wait_at(&held);
+    pick(&mut app, "z.toml");
+    release_and_wait(&held);
+    assert!(until(&mut app, |a| !a.busy() && names(&a.tree).contains(&"a.rs")), "{:?}", names(&app.tree));
+    assert!(root.join("a.rs").is_file());
+    assert_eq!(app.tree.selected().map(|r| r.name.as_str()), Some("z.toml"));
+    assert_eq!(msg(&app), format!("a.rs is back in {}", root.display()));
 }

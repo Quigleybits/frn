@@ -76,10 +76,10 @@ pub fn resolve_theme(flag: Option<&str>, env_theme: Option<&str>, no_color: Opti
     Ok(Theme::Ansi)
 }
 
-#[derive(Clone, Copy)]
 struct Palette {
     text: Color,
-    dim: Color,
+    /// Comments, line numbers, hints, dotfiles, sizes and notes.
+    dim: Style,
     divider: Color,
     blue: Color,
     teal: Color,
@@ -91,7 +91,7 @@ struct Palette {
 
 const MOCHA: Palette = Palette {
     text: TEXT,
-    dim: DIM,
+    dim: fg(DIM),
     divider: DIVIDER,
     blue: BLUE,
     teal: TEAL,
@@ -101,9 +101,10 @@ const MOCHA: Palette = Palette {
     red: RED,
 };
 
+/// Dim text is color 8, the muted color of each theme, dark or light. A comment is that color in italic, not faint.
 const ANSI: Palette = Palette {
     text: Color::Reset,
-    dim: Color::Ansi(8),
+    dim: fg(Color::Ansi(8)),
     divider: Color::Ansi(8),
     blue: Color::Ansi(4),
     teal: Color::Ansi(6),
@@ -115,7 +116,7 @@ const ANSI: Palette = Palette {
 
 const MONO: Palette = Palette {
     text: Color::Reset,
-    dim: Color::Reset,
+    dim: fg(Color::Reset),
     divider: Color::Reset,
     blue: Color::Reset,
     teal: Color::Reset,
@@ -126,11 +127,16 @@ const MONO: Palette = Palette {
 };
 
 #[inline]
-fn palette() -> Palette {
-    match theme() {
-        Theme::Mocha => MOCHA,
-        Theme::Ansi => ANSI,
-        Theme::Mono => MONO,
+fn palette() -> &'static Palette {
+    palette_of(theme())
+}
+
+#[inline]
+const fn palette_of(theme: Theme) -> &'static Palette {
+    match theme {
+        Theme::Mocha => &MOCHA,
+        Theme::Ansi => &ANSI,
+        Theme::Mono => &MONO,
     }
 }
 
@@ -141,66 +147,52 @@ const fn fg(color: Color) -> Style {
 
 #[cfg(test)]
 pub fn file_color(name: &str, dir: bool) -> Color {
-    file_color_with(palette(), name, dir)
+    file_style(palette(), name, dir).fg
 }
 
 #[cfg(test)]
-pub fn file_color_for(theme: Theme, name: &str, dir: bool) -> Color {
-    let p = match theme {
-        Theme::Mocha => MOCHA,
-        Theme::Ansi => ANSI,
-        Theme::Mono => MONO,
-    };
-    file_color_with(p, name, dir)
+pub fn file_style_for(theme: Theme, name: &str, dir: bool) -> Style {
+    file_style(palette_of(theme), name, dir)
 }
 
-fn file_color_with(p: Palette, name: &str, dir: bool) -> Color {
+/// The dim text, a comment and the divider of `theme`.
+#[cfg(test)]
+pub fn dim_for(theme: Theme) -> (Style, Style, Color) {
+    let p = palette_of(theme);
+    (p.dim, token_style(Some(&Token::Comment), p), p.divider)
+}
+
+fn file_style(p: &Palette, name: &str, dir: bool) -> Style {
     if dir {
-        return p.blue;
+        return fg(p.blue);
     }
     if name.starts_with('.') {
         return p.dim;
     }
-    let Some((_, ext)) = name.rsplit_once('.') else { return p.text };
-    if ext.eq_ignore_ascii_case("md")
-        || ext.eq_ignore_ascii_case("markdown")
-        || ext.eq_ignore_ascii_case("txt")
-        || ext.eq_ignore_ascii_case("rst")
-    {
-        p.teal
-    } else if ext.eq_ignore_ascii_case("json")
-        || ext.eq_ignore_ascii_case("toml")
-        || ext.eq_ignore_ascii_case("yaml")
-        || ext.eq_ignore_ascii_case("yml")
-        || ext.eq_ignore_ascii_case("lock")
-        || ext.eq_ignore_ascii_case("ini")
-        || ext.eq_ignore_ascii_case("cfg")
-    {
-        p.purple
+    let Some((_, ext)) = name.rsplit_once('.') else { return fg(p.text) };
+    if crate::preview::ext_in(ext, &["md", "markdown", "txt", "rst"]) {
+        fg(p.teal)
+    } else if crate::preview::ext_in(ext, &["json", "toml", "yaml", "yml", "lock", "ini", "cfg"]) {
+        fg(p.purple)
     } else if ext.eq_ignore_ascii_case("env") {
         p.dim
     } else {
-        p.text
+        fg(p.text)
     }
 }
 
-fn field_styles(p: Palette) -> [Style; 4] {
+fn field_styles(p: &Palette) -> [Style; 4] {
     [
         fg(p.text),
         fg(p.text).add_modifier(Modifier::REVERSED),
         fg(p.blue).add_modifier(Modifier::REVERSED | Modifier::BOLD),
-        fg(p.dim).add_modifier(Modifier::DIM),
+        p.dim.add_modifier(Modifier::DIM),
     ]
 }
 
 #[cfg(all(test, feature = "extras"))]
 pub fn field_styles_for(theme: Theme) -> [Style; 4] {
-    let p = match theme {
-        Theme::Mocha => MOCHA,
-        Theme::Ansi => ANSI,
-        Theme::Mono => MONO,
-    };
-    field_styles(p)
+    field_styles(palette_of(theme))
 }
 
 fn draw_field(buf: &mut Buffer, x: u16, y: u16, max_x: u16, bar: &mut Bar) -> u16 {
@@ -313,6 +305,7 @@ pub fn seek_rect(app: &App) -> Option<FieldRect> {
 #[allow(clippy::too_many_arguments)]
 fn draw_tree_row(
     buf: &mut Buffer,
+    p: &Palette,
     y: u16,
     width: u16,
     row: &Row,
@@ -325,16 +318,14 @@ fn draw_tree_row(
     unreadable: bool,
     moving: bool,
 ) {
-    let p = palette();
     let tone = |mark: Option<Mark>| match mark {
-        Some(Mark::Changed) => p.yellow,
-        Some(Mark::New) => p.green,
-        Some(Mark::Staged) => p.purple,
-        Some(Mark::Conflict) => p.red,
+        Some(Mark::Changed) => fg(p.yellow),
+        Some(Mark::New) => fg(p.green),
+        Some(Mark::Staged) => fg(p.purple),
+        Some(Mark::Conflict) => fg(p.red),
         Some(Mark::Ahead) => p.dim,
-        None => file_color_with(p, &row.name, row.dir),
+        None => file_style(p, &row.name, row.dir),
     };
-    let color = if row.note { p.dim } else { tone(mark) };
     let sel_mod = if selected && focused && rename.is_none() { Modifier::REVERSED } else { Modifier::EMPTY };
     let mut x = buf.put_spaces(0, y, width, depth.saturating_mul(2), Style::default());
     if row.dir {
@@ -344,7 +335,7 @@ fn draw_tree_row(
         x = buf.put_spaces(x, y, width, 2, Style::default());
     }
     if row.note {
-        let mut style = fg(p.dim).add_modifier(sel_mod);
+        let mut style = p.dim.add_modifier(sel_mod);
         if selected && !focused {
             style = style.add_modifier(Modifier::BOLD);
         }
@@ -354,13 +345,13 @@ fn draw_tree_row(
     if let Some(bar) = rename {
         x = draw_field(buf, x, y, width, bar);
     } else {
-        let mut name_style = fg(color).add_modifier(sel_mod);
+        let mut name_style = tone(mark).add_modifier(sel_mod);
         if selected && !focused {
             name_style = name_style.add_modifier(Modifier::BOLD);
         }
-        // The item that Ctrl-X marked or a drag moves shows faint.
+        // Faint and italic mark the item that Ctrl-X marked or a drag moves, also a dotfile in the dim color.
         if moving {
-            name_style = name_style.add_modifier(Modifier::DIM);
+            name_style = name_style.add_modifier(Modifier::DIM | Modifier::ITALIC);
         }
         // A long name is cut, so the git letter shows at the end of the row.
         let room = if letter.is_some() { usize::from(width).saturating_sub(depth * 2 + 4) } else { usize::MAX };
@@ -375,33 +366,41 @@ fn draw_tree_row(
         if let Some(m) = letter
             && x < width
         {
-            x = buf.put_str(width - 1, y, width, m.letter(), fg(tone(Some(m))).add_modifier(sel_mod));
+            x = buf.put_str(width - 1, y, width, m.letter(), tone(Some(m)).add_modifier(sel_mod));
         }
     }
     // Leave suffixes outside the selection and keep them visible during F2 rename.
     if loading {
-        x = buf.put_str(x, y, width, " loading", fg(p.dim));
+        x = buf.put_str(x, y, width, " loading", p.dim);
     }
     if unreadable {
         buf.put_str(x, y, width, " cannot read", fg(p.red));
     }
 }
 
+/// Inspect an unselected row without changing the process-wide theme in parallel tests.
+#[cfg(test)]
+pub fn tree_name_modifiers(theme: Theme, row: &Row, mark: Option<Mark>, moving: bool) -> Modifier {
+    let mut buf = Buffer::empty(Rect::new(0, 0, 32, 1));
+    let p = palette_of(theme);
+    draw_tree_row(&mut buf, p, 0, 32, row, (0, false), false, true, None, (mark, mark), false, false, moving);
+    buf[(2, 0)].modifier
+}
+
 /// The built-in syntax colors.
 #[inline]
-const fn token_style(token: Option<&Token>, p: Palette) -> Style {
+const fn token_style(token: Option<&Token>, p: &Palette) -> Style {
     match token {
         Some(Token::Word) => fg(p.blue),
         Some(Token::Str) => fg(p.green),
-        Some(Token::Comment) => fg(p.dim).add_modifier(Modifier::ITALIC),
+        Some(Token::Comment) => p.dim.add_modifier(Modifier::ITALIC),
         Some(Token::Code) => fg(p.teal),
         _ => fg(p.text),
     }
 }
 
 /// The color of a name on the bottom row: the git color of its tree mark, so the pane and the tree agree, or `plain`.
-fn name_tone(git: &crate::git::Git, path: &std::path::Path, plain: Color) -> Color {
-    let p = palette();
+fn name_tone(p: &Palette, git: &crate::git::Git, path: &std::path::Path, plain: Color) -> Color {
     match git.mark(path, false) {
         Some(Mark::Changed) => p.yellow,
         Some(Mark::New) => p.green,
@@ -438,7 +437,7 @@ fn draw_text(
         let rows = wraps.get(lines, i, w);
         let starts = &rows.starts;
         let tokens = syntax.tokens(lines, i);
-        let num_style = fg(if cur.is_some_and(|c| c.line == i) { p.text } else { p.dim });
+        let num_style = if cur.is_some_and(|c| c.line == i) { fg(p.text) } else { p.dim };
         let cur_col = cur.filter(|c| c.line == i).map(|c| c.col);
         let line_sel = sel.and_then(|(a, b)| {
             if i < a.line || i > b.line {
@@ -572,11 +571,11 @@ const HELP_CORE_MID: &str = concat!(
     "Home, End\tgo to the first or last row\n",
     "Right\topen a folder or go into it\n",
     "Left\tclose a folder or go to its parent\n",
-    "Alt-Up\tmake the parent folder the root\n",
+    "Alt-Up, Ctrl-Up\tmake the parent folder the root\n",
 );
 #[cfg(feature = "desktop")]
 const HELP_TREE_ENTER: &str =
-    "*Enter\tedit the file, open an image externally, a video in Omacut or audio in mpv, or open or close the folder\n";
+    "*Enter\tedit the file, open an image or a video externally or audio in mpv, or open or close the folder\n";
 #[cfg(not(feature = "desktop"))]
 const HELP_TREE_ENTER: &str = "*Enter\tedit the file, or open or close the folder\n";
 const HELP_CORE_EDIT: &str = concat!(
@@ -585,6 +584,8 @@ const HELP_CORE_EDIT: &str = concat!(
     "*Right, Shift-Right\trename a file, a folder; again at end selects all\n",
     "Delete\tsend to the Trash\n",
     "Ctrl-X, Ctrl-V\tmove: mark the item, then put it in the selected folder, beside the selected file, or in the root from its row. Esc cancels\n",
+    "Ctrl-Z\tundo the last move or rename of an item\n",
+    "Ctrl-D\tduplicate the file in its folder as <name> copy\n",
     "Ctrl-C\tcopy the full path of the item\n",
     "letters\tsearch the folder or file's parent recursively. * matches any text, / searches paths. Esc clears\n",
     "\n",
@@ -592,7 +593,7 @@ const HELP_CORE_EDIT: &str = concat!(
     "arrows, Home, End\tmove the cursor\n",
     "PgUp, PgDn\tmove by a page\n",
     "Ctrl-Home, Ctrl-End\tgo to the start or end of the file\n",
-    "Alt-Left, Alt-Right\tmove by words, also in text fields; Ctrl-Shift-Left/Right selects by word\n",
+    "Alt-Left/Right, Alt-B/W\tmove by words, also in text fields; with Shift, or Ctrl-Shift-Left/Right, select by word\n",
     "Ctrl/Alt-Backspace\tdelete the previous word (also Ctrl-W), Ctrl/Alt-Delete the next word\n",
     "Shift + a move key\tselect (including Shift-Home/End in text fields)\n",
     "Ctrl-A\tselect all, also in text fields\n",
@@ -677,16 +678,12 @@ fn rows_of(text: &str, room: usize) -> Vec<String> {
 }
 
 /// The text of the most-used keys in F1: half way between the text and the dim text. A terminal theme gives no color
-/// to mix, so there the text shows faint, which most terminals draw at about two thirds of its brightness.
+/// to mix, so there the text of the most-used keys is the plain text.
 pub fn half(theme: Theme) -> Style {
-    match theme {
-        Theme::Mocha => fg(HALF),
-        Theme::Ansi => fg(Color::Reset).add_modifier(Modifier::DIM),
-        Theme::Mono => fg(Color::Reset),
-    }
+    fg(if theme == Theme::Mocha { HALF } else { Color::Reset })
 }
 
-fn help_lines(width: usize) -> Vec<HelpRow> {
+fn help_lines(width: usize, keys: &crate::keymap::KeyMap) -> Vec<HelpRow> {
     let p = palette();
     // In a pane of 31 columns or less, the key has its own row and the text goes under it.
     let narrow = width < 32;
@@ -703,7 +700,10 @@ fn help_lines(width: usize) -> Vec<HelpRow> {
             out.push((format!("  {key:<pad$}"), color, what, bright));
         }
     };
+    // The rules of `~/.config/frn/keys` go first, so F1 shows the keys that work.
+    let custom = keys.help();
     let sections: &[&str] = &[
+        &custom,
         HELP_CORE_TOP,
         #[cfg(feature = "desktop")]
         HELP_DESKTOP_TOP,
@@ -773,18 +773,23 @@ fn help_cut(rows: &[HelpRow], [a, z]: [(usize, usize); 2]) -> Vec<(usize, usize,
 }
 
 #[inline(never)]
-fn cached_help_lines(cache: &mut HelpCache, width: usize) -> &[HelpRow] {
+fn cached_help_lines<'a>(cache: &'a mut HelpCache, width: usize, keys: &crate::keymap::KeyMap) -> &'a [HelpRow] {
     let cur = theme();
     if !cache.as_ref().is_some_and(|(w, t, _)| *w == width && *t == cur) {
-        *cache = Some((width, cur, help_lines(width)));
+        *cache = Some((width, cur, help_lines(width, keys)));
     }
     &cache.as_ref().unwrap().2
 }
 
 /// The text of the help that a drag covers in a pane `width` columns wide, a line for each row.
 #[cfg(feature = "extras")]
-pub fn help_copy(cache: &mut HelpCache, width: usize, sel: [(usize, usize); 2]) -> String {
-    let rows = help_cut(cached_help_lines(cache, width), sel);
+pub fn help_copy(
+    cache: &mut HelpCache,
+    width: usize,
+    sel: [(usize, usize); 2],
+    keys: &crate::keymap::KeyMap,
+) -> String {
+    let rows = help_cut(cached_help_lines(cache, width, keys), sel);
     let mut out = String::new();
     for (i, (.., text)) in rows.iter().enumerate() {
         if i > 0 {
@@ -824,13 +829,13 @@ pub fn window_title(app: &App) -> String {
 type Status = Vec<(Cow<'static, str>, Style)>;
 
 #[inline(never)]
-fn push_lit(status: &mut Status, s: &'static str, color: Color) {
-    status.push((Cow::Borrowed(s), fg(color)));
+fn push_lit(status: &mut Status, s: &'static str, style: Style) {
+    status.push((Cow::Borrowed(s), style));
 }
 
 #[inline(never)]
-fn push_own(status: &mut Status, s: String, color: Color) {
-    status.push((Cow::Owned(s), fg(color)));
+fn push_own(status: &mut Status, s: String, style: Style) {
+    status.push((Cow::Owned(s), style));
 }
 
 #[inline(never)]
@@ -916,7 +921,7 @@ fn fit_tail(s: &str, room: usize) -> String {
 fn draw_psearch(
     buf: &mut Buffer,
     text: Rect,
-    p: Palette,
+    p: &Palette,
     ps: &mut crate::search::ProjectSearch,
     field_rect: &mut Option<FieldRect>,
     status: &mut Status,
@@ -930,7 +935,7 @@ fn draw_psearch(
     }
     let mut nb = [0u8; 20];
     if y < max_y {
-        let st = fg(p.dim);
+        let st = p.dim;
         let mut x = text.x;
         let msg = if ps.bar.text().is_empty() {
             Some((if ps.query_capped { "type to search" } else { "type to search · Enter opens · Esc closes" }, st))
@@ -1003,8 +1008,8 @@ fn draw_psearch(
 }
 
 #[inline(never)]
-fn draw_help(buf: &mut Buffer, text: Rect, p: Palette, app: &mut App, status: &mut Status, top: usize) {
-    let lines = cached_help_lines(&mut app.help_cache, usize::from(text.width));
+fn draw_help(buf: &mut Buffer, text: Rect, p: &Palette, app: &mut App, status: &mut Status, top: usize) {
+    let lines = cached_help_lines(&mut app.help_cache, usize::from(text.width), &app.keymap);
     let top = top.min(lines.len().saturating_sub(usize::from(text.height)));
     app.help = Some(top);
     let max_x = text.x + text.width;
@@ -1013,7 +1018,7 @@ fn draw_help(buf: &mut Buffer, text: Rect, p: Palette, app: &mut App, status: &m
         let y = text.y + offset as u16;
         let x = buf.put_str(text.x, y, max_x, left, fg(*color));
         if !right.is_empty() {
-            buf.put_str(x, y, max_x, right, if *bright { half(theme()) } else { fg(p.dim) });
+            buf.put_str(x, y, max_x, right, if *bright { half(theme()) } else { p.dim });
         }
     }
     #[cfg(feature = "extras")]
@@ -1038,7 +1043,7 @@ fn draw_help(buf: &mut Buffer, text: Rect, p: Palette, app: &mut App, status: &m
 fn draw_commit(
     buf: &mut Buffer,
     text: Rect,
-    p: Palette,
+    p: &Palette,
     c: &mut crate::commit::Commit,
     field_rect: &mut Option<FieldRect>,
 ) {
@@ -1075,12 +1080,12 @@ fn draw_commit(
         if y >= max_y {
             break;
         }
-        let color = fg(match m {
-            'A' => p.green,
-            'D' => p.red,
+        let color = match m {
+            'A' => fg(p.green),
+            'D' => fg(p.red),
             '?' => p.dim,
-            _ => p.yellow,
-        });
+            _ => fg(p.yellow),
+        };
         buf.put_str(text.x, y, max_x, &clean(&format!("{m} {}", f.to_string_lossy())), color);
         y += 1;
     }
@@ -1095,7 +1100,7 @@ fn draw_commit(
 
 #[cfg(feature = "git-write")]
 #[inline(never)]
-fn draw_push(buf: &mut Buffer, text: Rect, p: Palette, b: &mut crate::push::Bar) {
+fn draw_push(buf: &mut Buffer, text: Rect, p: &Palette, b: &mut crate::push::Bar) {
     let mut rows = Vec::new();
     let w = usize::from(text.width);
     for l in &b.lines {
@@ -1113,7 +1118,7 @@ fn draw_push(buf: &mut Buffer, text: Rect, p: Palette, b: &mut crate::push::Bar)
 fn draw_diff(
     buf: &mut Buffer,
     text: Rect,
-    p: Palette,
+    p: &Palette,
     app: &mut App,
     tag: Option<&crate::git::Tag>,
     status: &mut Status,
@@ -1164,7 +1169,7 @@ fn draw_diff(
         y += 1;
     }
     if !note.is_empty() && y < max_y {
-        buf.put_str(text.x, y, max_x, &note, fg(p.dim));
+        buf.put_str(text.x, y, max_x, &note, p.dim);
         y += 1;
     }
     let skip = d.sel / body * body;
@@ -1231,7 +1236,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         }
     }
     let ver_x = area.width.saturating_sub(version_w);
-    buf.put_str(ver_x, 0, area.width, VERSION, fg(p.dim));
+    buf.put_str(ver_x, 0, area.width, VERSION, p.dim);
 
     let tree_h = app.tree_h();
     app.tree.scroll_into_view(tree_h);
@@ -1244,18 +1249,18 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     if filtering && app.tree.rows.is_empty() && tree_h > 0 {
         let (note, color) = match end {
             _ if scanning => ("searching...", p.dim),
-            ScanEnd::Unreadable => ("cannot read this folder", p.red),
+            ScanEnd::Unreadable => ("cannot read this folder", fg(p.red)),
             ScanEnd::Capped | ScanEnd::CappedPartial => ("search limit reached", p.dim),
             ScanEnd::Partial => ("incomplete search", p.dim),
             _ => ("no matches", p.dim),
         };
-        buf.put_str(0, 1, tree_w, note, fg(color));
+        buf.put_str(0, 1, tree_w, note, color);
     } else if pick && app.tree.rows.is_empty() && tree_h > 0 {
         let note = ["changed files unavailable", "no changed files"][usize::from(git.source.is_some())];
-        buf.put_str(0, 1, tree_w, if git.settled { note } else { "loading" }, fg(p.dim));
+        buf.put_str(0, 1, tree_w, if git.settled { note } else { "loading" }, p.dim);
     } else if !filtering && !pick && app.tree.loading(&app.tree.root) {
         if tree_h > 0 {
-            buf.put_str(0, 1, tree_w, "loading", fg(p.dim));
+            buf.put_str(0, 1, tree_w, "loading", p.dim);
         }
     } else if !filtering && !pick && app.tree.unreadable(&app.tree.root) && app.tree.rows.is_empty() {
         if tree_h > 0 {
@@ -1295,7 +1300,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             let loading = !filtering && !pick && open && app.tree.loading(rpath);
             let unreadable = !filtering && !pick && open && app.tree.unreadable(rpath);
             let is_ren = field.is_some();
-            draw_tree_row(buf, y, tree_w, r, shape, selected, focused, field, shown, loading, unreadable, moving);
+            draw_tree_row(buf, p, y, tree_w, r, shape, selected, focused, field, shown, loading, unreadable, moving);
             if is_ren {
                 let fx = (depth.saturating_mul(2) + 2).min(usize::from(tree_w)) as u16;
                 app.field_rect = Some(FieldRect { kind: FieldKind::Rename, y, x: fx, max_x: tree_w });
@@ -1306,7 +1311,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let last_y = 1 + tree_h as u16;
     match &mut app.naming {
         Some((Naming::New(..), bar)) => {
-            let x = buf.put_str(0, last_y, tree_w, "new: ", fg(p.dim));
+            let x = buf.put_str(0, last_y, tree_w, "new: ", p.dim);
             draw_field(buf, x, last_y, tree_w, bar);
             app.field_rect = Some(FieldRect { kind: FieldKind::New, y: last_y, x, max_x: tree_w });
         }
@@ -1325,7 +1330,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             }
             let mut x = 0;
             if start == 0 && remaining >= 8 {
-                x = buf.put_str(0, last_y, tree_w, "filter", fg(p.dim));
+                x = buf.put_str(0, last_y, tree_w, "filter", p.dim);
                 if remaining > 11
                     && let Some(scope) = app.tree.filter_scope().and_then(|p| p.strip_prefix(&app.tree.root).ok())
                     && !scope.as_os_str().is_empty()
@@ -1337,16 +1342,16 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                     } else {
                         clean(&scope.file_name().unwrap_or_default().to_string_lossy())
                     };
-                    x = buf.put_str(x, last_y, tree_w, " (", fg(p.dim));
-                    let end = buf.put_str(x, last_y, x + room as u16, &name, fg(p.dim));
+                    x = buf.put_str(x, last_y, tree_w, " (", p.dim);
+                    let end = buf.put_str(x, last_y, x + room as u16, &name, p.dim);
                     if end == x {
-                        x = buf.put_str(x, last_y, tree_w, "…", fg(p.dim));
+                        x = buf.put_str(x, last_y, tree_w, "…", p.dim);
                     } else {
                         x = end;
                     }
-                    x = buf.put_str(x, last_y, tree_w, ")", fg(p.dim));
+                    x = buf.put_str(x, last_y, tree_w, ")", p.dim);
                 }
-                x = buf.put_str(x, last_y, tree_w, ": ", fg(p.dim));
+                x = buf.put_str(x, last_y, tree_w, ": ", p.dim);
             }
             let visible = if start == query.len() { "…" } else { crate::text::str_from(&query, start) };
             let x = buf.put_str(x, last_y, tree_w, visible, fg(p.text));
@@ -1359,7 +1364,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 _ => "",
             };
             if str_width(suffix) <= usize::from(tree_w.saturating_sub(x)) {
-                buf.put_str(x, last_y, tree_w, suffix, fg(p.dim));
+                buf.put_str(x, last_y, tree_w, suffix, p.dim);
             }
         }
         _ => {}
@@ -1418,7 +1423,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     if overlay_drawn {
     } else if let Some(path) = &app.opening {
         if text.height > 0 {
-            buf.put_str(text.x, text.y, text.x + text.width, &format!("loading {}", name_of(path)), fg(p.dim));
+            buf.put_str(text.x, text.y, text.x + text.width, &format!("loading {}", name_of(path)), p.dim);
         }
     } else if let (true, Some(doc)) = (shown, &mut app.doc) {
         doc.syntax.edited(std::mem::replace(&mut doc.buf.touched, usize::MAX));
@@ -1427,36 +1432,36 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         draw_text(buf, text, lines, (doc.top, doc.row), cursor, (syntax, wraps), &mut app.layout);
         let b = &doc.buf;
         let plain = if app.focus == Focus::Edit { p.blue } else { p.text };
-        push_own(&mut status, name_of(&doc.path), name_tone(&app.git, &doc.path, plain));
+        push_own(&mut status, name_of(&doc.path), fg(name_tone(p, &app.git, &doc.path, plain)));
         if b.dirty() {
-            push_lit(&mut status, " +", p.yellow);
+            push_lit(&mut status, " +", fg(p.yellow));
         }
         if doc.save_failed {
-            push_lit(&mut status, "  not saved", p.red);
+            push_lit(&mut status, "  not saved", fg(p.red));
         }
         msg_at = status.len();
         push_own(&mut status, format!("  ln {}, col {}", b.cur.line + 1, b.cur.col + 1), p.dim);
         if let Some(target) = &doc.out_link {
-            push_own(&mut status, format!("  symlink → {}", clean(&crate::pathbar::shown(target))), p.yellow);
+            push_own(&mut status, format!("  symlink → {}", clean(&crate::pathbar::shown(target))), fg(p.yellow));
         }
         if doc.links > 1 {
-            push_own(&mut status, format!("  {} links", doc.links), p.yellow);
+            push_own(&mut status, format!("  {} links", doc.links), fg(p.yellow));
         }
         if doc.changed {
-            push_lit(&mut status, "  changed on disk", p.yellow);
+            push_lit(&mut status, "  changed on disk", fg(p.yellow));
         }
         if gut_off {
             push_lit(&mut status, "  gutter off (filter attribute)", p.dim);
         }
         if doc.follow {
-            push_lit(&mut status, "  following the end", p.teal);
+            push_lit(&mut status, "  following the end", fg(p.teal));
         }
         if app.seek.is_some() {
             seek_dirty = Some(b.dirty());
         }
     } else if let Some(view) = &mut app.view {
         let size = view.size().map(human).unwrap_or_default();
-        push_own(&mut status, name_of(&view.path), name_tone(&app.git, &view.path, p.text));
+        push_own(&mut status, name_of(&view.path), fg(name_tone(p, &app.git, &view.path, p.text)));
         msg_at = 1;
         push_own(&mut status, format!("  {size}"), p.dim);
         match &view.content {
@@ -1486,22 +1491,22 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 };
                 let hint_row = if text.height >= 4 { 3 } else { 2 };
                 for (row, line, color) in
-                    [(0u16, title.as_str(), p.blue), (1, detail.as_str(), p.text), (hint_row, hint, p.dim)]
+                    [(0u16, title.as_str(), fg(p.blue)), (1, detail.as_str(), fg(p.text)), (hint_row, hint, p.dim)]
                 {
                     if row < text.height {
-                        buf.put_str(text.x, text.y + row, text.x + text.width, line, fg(color));
+                        buf.put_str(text.x, text.y + row, text.x + text.width, line, color);
                     }
                 }
             }
             Content::Note(note) | Content::Media(_, note) => {
                 if text.height > 0 {
-                    buf.put_str(text.x, text.y, text.x + text.width, note, fg(p.dim));
+                    buf.put_str(text.x, text.y, text.x + text.width, note, p.dim);
                 }
             }
         }
         if let Some(doc) = app.doc.as_ref().filter(|d| d.buf.dirty()) {
-            push_own(&mut status, format!("  {}", name_of(&doc.path)), p.yellow);
-            push_lit(&mut status, " +", p.yellow);
+            push_own(&mut status, format!("  {}", name_of(&doc.path)), fg(p.yellow));
+            push_lit(&mut status, " +", fg(p.yellow));
             unsaved = true;
         }
     }
@@ -1537,13 +1542,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 Tone::Copied(n) => (n, p.yellow),
             };
             let n = crate::text::byte_offset(msg, n);
-            put_notice(&mut status, msg_at, clean(crate::text::str_from(msg, n)), color);
+            put_notice(&mut status, msg_at, clean(crate::text::str_from(msg, n)), fg(color));
             put_notice(&mut status, msg_at, format!("  {}", clean(crate::text::str_to(msg, n))), p.dim);
             None
         }
         (None, None) => {
             if let Some(hint) = hint {
-                put_notice(&mut status, msg_at, format!("  {}", clean(&hint)), p.blue);
+                put_notice(&mut status, msg_at, format!("  {}", clean(&hint)), fg(p.blue));
             }
             None
         }
@@ -1558,7 +1563,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         if plan.name_room == 0 {
             status.clear();
             if plan.dirty_only {
-                push_lit(&mut status, "+", p.yellow);
+                push_lit(&mut status, "+", fg(p.yellow));
             }
         } else if !plan.extras {
             status.truncate(1 + usize::from(doc_dirty));
@@ -1577,7 +1582,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         app.field_rect = Some(FieldRect { kind: FieldKind::Seek, y: status_y, x: field_x, max_x: rect_max });
         let mut sx = drawn_end;
         if let Some((cnt, red)) = &plan.counter {
-            sx = buf.put_str(sx, status_y, status_max, cnt, fg(if *red { p.red } else { p.dim }));
+            sx = buf.put_str(sx, status_y, status_max, cnt, if *red { fg(p.red) } else { p.dim });
         }
         if !plan.extras
             && let Some((msg, tone)) = &app.msg
@@ -1657,6 +1662,6 @@ fn fit(text: &str, width: usize) -> String {
 
 /// Puts `text` in color `c` into the bottom row at part `n`, before the parts after it.
 #[inline(never)]
-fn put_notice(s: &mut Status, n: usize, text: String, c: Color) {
-    s.insert(n, (Cow::Owned(text), fg(c)));
+fn put_notice(s: &mut Status, n: usize, text: String, style: Style) {
+    s.insert(n, (Cow::Owned(text), style));
 }

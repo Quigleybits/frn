@@ -1,8 +1,8 @@
 # frn
 
-*`frn` stands for **file right now** — and is also short for **fern**, nature's branching analogue to a file tree.*
+*`frn` stands for **file right now**. The branching frond in the logo echoes the file tree.*
 
-`frn` is a sub-megabyte Linux terminal file manager, TUI file browser, previewer, editor, and sandboxed git UI (`978 KB` stripped, `< 1 MB`), built with stable Rust and 2 crates (`libc`, `unicode-segmentation`). It is designed for untrusted directories and repositories: git runs inside Linux namespaces + Landlock, and file writes stay contained inside the opened folder.
+`frn` is a sub-megabyte Linux terminal file manager, TUI file browser, previewer, editor, and sandboxed git UI (under 1 MB stripped), built with stable Rust and 2 crates (`libc`, `unicode-segmentation`). It is designed for untrusted directories and repositories: git runs inside Linux namespaces + Landlock, and file writes stay contained inside the opened folder.
 
 <p align="center">
   <img src="docs/assets/screenshot.png" alt="frn browsing src/ and previewing Cargo.toml" width="640">
@@ -11,7 +11,7 @@
 ## Why frn
 
 - **Security-first for untrusted workspaces:** built to defend against hostile repos, crafted filenames, symlink races, and terminal/paste escape injection ([Security](#security)).
-- **Sub-MB footprint & measured speed:** `978 KB` stripped (`< 1 MB` with `rust-lld` or GNU `ld`), with no user config file or LLVM tuning flags needed. First frame in `1.4 ms` on an 18-file folder, `~0.11 ms` navigation and `19.6 MiB` (`20,052 KiB`) RSS at `100,000` rows, and `0` idle wakeups/sec when unfocused with follow mode off. Debounced git and content-only `inotify` handle frequent background saves.
+- **Sub-MB footprint & measured speed:** `~990 KB` stripped (`< 1 MB` with `rust-lld` or GNU `ld`), with no user config file or LLVM tuning flags needed. First frame in `1.4 ms` on an 18-file folder, `~0.11 ms` navigation and `19.6 MiB` (`20,052 KiB`) RSS at `100,000` rows, and `0` idle wakeups/sec when unfocused with follow mode off. Debounced git and content-only `inotify` handle frequent background saves.
 - **One binary, one keymap:** browse, filter, search text across a folder, preview, edit, diff, log, stage hunks, and commit in one tool (replacing most daily `yazi` + `micro` + `lazygit` switching), tracking live Omarchy ANSI-16 themes.
 
 ### Built for Omarchy 4 & agentic workflows
@@ -26,7 +26,7 @@ Need an even smaller static binary for popups, SSH boxes, containers, or rescue 
 
 | | `frn` (this repo) | [`frn0`](https://github.com/Quigleybits/frn0) |
 |---|---|---|
-| Binary size | `978 KB` (`< 1 MB`, pure stable Rust) | `< 100 KB` (static PIE, `no_std` Rust) |
+| Binary size | `~990 KB` (`< 1 MB`, pure stable Rust) | `~96 KB` (`< 100 KB`, static PIE, `no_std` Rust) |
 | Dependencies | `2` crates (`libc`, `unicode-segmentation`) | `0` crates, `0` `libc` |
 | Cold start | `~1.4 ms` | `~0.3 ms` |
 
@@ -47,7 +47,7 @@ Kernel notes: `frn0` needs Linux `5.19+` (Landlock ABI 2) to save, create, renam
 **Pre-built Linux binary (GitHub Releases):**
 
 ```sh
-ver=0.1.3
+ver=0.1.4
 base="https://github.com/Quigleybits/frn/releases/download/v$ver"
 tgz="frn-v$ver-x86_64-linux-gnu.tar.gz"
 curl -fsSLO "$base/$tgz"
@@ -64,7 +64,7 @@ FRN_SLIM=1 RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" \
   cargo install frn --locked
 ```
 
-Plain `cargo install frn --locked` also works. A local `cargo build --release --locked` without the slim settings produced a `1.15 MB` binary (`1,146,888 B`).
+Plain `cargo install frn --locked` also works. A local `cargo build --release --locked` without the slim settings produced a `1.16 MB` binary (`1,162,968 B`).
 
 If you previously installed `frn` as a local Arch package (`pacman -Qm frn`), remove it with `sudo pacman -R frn` and install the pre-built GitHub Release binary above instead.
 
@@ -87,12 +87,13 @@ Press `F1` (or `Alt-H`) anywhere for the key overlay, and `Ctrl-Q` to quit.
 
 ## Features
 
-- **Project-wide text search:** `Ctrl-Shift-F` works directly in Foot, Omarchy's default terminal. Use `Alt-/` in `tmux`, Ghostty 1.3+ Linux/GTK, and legacy terminals, which take `Ctrl-Shift-F` for their own search or collapse it to `Ctrl-F` (`Alt-/` needs a terminal that sends Alt as an Escape prefix or Kitty CSI u, such as Xterm with `metaSendsEscape`). Search streams case-insensitive ASCII matches across the opened folder off-thread with a single reusable `64 KB` buffer, strict root-relative `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`) + `O_PATH`/`S_ISREG` containment, binary/`.git`/`>16 MB` skipping, sanitized previews, instant `Esc` cancellation, and strict contained `Enter` jump to `file:line`.
-- **Tree moves:** one folder per row. Use `Ctrl-X` then `Ctrl-V` or drag and drop to move items within the opened folder. Each move uses atomic `renameat2(RENAME_NOREPLACE)` and leaves any existing destination item in place.
-- **Live preview & raster headers:** reads at most `64 KB` as you move; displays format and size for `PNG`, `JPEG`, `GIF`, `WebP`, and `AVIF`, plus pixel dimensions for `PNG`, `JPEG`, `GIF`, and `WebP`, with zero image crates. `Enter` opens videos in Omacut, audio in `mpv` in a terminal, and images with `xdg-open`; when Omacut or the terminal launcher is not installed, `xdg-open` opens the file instead. `Alt-O` always uses `xdg-open`.
+- **Project-wide text search:** `Ctrl-Shift-F` works directly in Foot, Omarchy's default terminal, and in `tmux` with `extended-keys on` (as in Omarchy's `tmux` config), because `frn` asks for xterm `modifyOtherKeys`. Use `Alt-/` in other `tmux` setups, Ghostty 1.3+ Linux/GTK, and legacy terminals, which take `Ctrl-Shift-F` for their own search or collapse it to `Ctrl-F` (`Alt-/` needs a terminal that sends Alt as an Escape prefix or Kitty CSI u, such as Xterm with `metaSendsEscape`). Search streams case-insensitive ASCII matches across the opened folder off-thread with a single reusable `64 KB` buffer, strict root-relative `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`) + `O_PATH`/`S_ISREG` containment, binary/`.git`/`>16 MB` skipping, sanitized previews, instant `Esc` cancellation, and strict contained `Enter` jump to `file:line`.
+- **Tree moves:** one folder per row. Use `Ctrl-X` then `Ctrl-V` or drag and drop to move items within the opened folder. Each move uses atomic `renameat2(RENAME_NOREPLACE)` and leaves any existing destination item in place. `Ctrl-Z` in the tree takes back the last move or rename the same way, and `Ctrl-D` duplicates a file in its folder as `<name> copy`.
+- **Live preview & raster headers:** reads at most `64 KB` as you move; displays format and size for `PNG`, `JPEG`, `GIF`, `WebP`, and `AVIF`, plus pixel dimensions for `PNG`, `JPEG`, `GIF`, and `WebP`, with zero image crates. `Enter` opens videos and images with `xdg-open` (Omaview on Omarchy) and audio in `mpv` in a terminal; when the terminal launcher is not installed, `xdg-open` opens the file instead. `Alt-O` always uses `xdg-open`.
 - **Editor, syntax & reload:** UTF-8 files up to `16 MB` / `1,048,576` lines, exact line-ending/final-newline preservation, auto-indent, word/grapheme wrap, built-in syntax coloring (Rust, Python, Markdown, JSON, TOML, shell; plain text above `64 KB/line`), lasting red `not saved` indicator, `D` disk reload or `<name>.frn-conflict-<n>` on save conflict, and `inotify` live reload including unfocused `F8` follow.
 - **Git UI:** off-thread marks (`M`/`S`/`U`/`!`/`↑`) rolled up onto closed folders, `Alt-G` changed-only view, `Alt-D` inline diff + hunk/file staging, `Alt-L` commit log (`1,000` commits), `Alt-C` commit one file, one folder, or the whole root, `F6` hunk jumps, and opt-in allowlisted `Alt-P` push via `~/.config/frn/push.gitconfig`. Hunk staging and commits deliberately fail closed on active commit hooks, `commit.gpgSign`, linked worktrees, the reftable backend, sparse checkouts, a split index, `core.ignoreCase`, clean/smudge filters (such as LFS), a detached `HEAD`, or unresolved conflicts ([security model](docs/security.md)).
 - **Terminal & mouse:** native `libc` raw mode, DEC 2026 sync output, OSC 0 window titles, OSC 7 cwd, Wayland `wl-copy`/`wl-paste` + OSC 52 fallback; click/double-click tree, drag/double-click auto-copy in editor, wheel scroll, draggable divider, and clickable path row.
+- **Non-goals:** one file open at a time (a single buffer), no regex search or replace, no plugins, and no image rendering in the terminal.
 - **Omarchy & platform:** live ANSI-16 theme tracking plus `--theme mocha`, `NO_COLOR`/`--theme mono`, `EDITOR=frn` (`file:line[:col]`), `--write-cwd` helper, and [contrib/frn.desktop](contrib/frn.desktop) on Linux `x86_64`.
 
 ## How frn compares
@@ -130,7 +131,7 @@ Installed sizes are decimal MB from Arch package data (December 2026). `nnn` is 
 Flea (`flea --tui`, in `omarchy-pkgs`) is the closest Omarchy tool to `frn`. They do different jobs:
 
 - **Pick Flea** for a native GUI file manager window that also runs in a terminal with `flea --tui`. It is already in `omarchy-pkgs`, offers Default, Vim, Mac, and Windows key sets, follows the Omarchy theme and window transparency, and can set itself as the default file manager.
-- **Pick `frn`** for an editor and git review in the terminal pane. Flea is about `70 MB` installed (`66.6 MiB`) and manages files only: it has no built-in editor and no git diff, log, stage, or commit UI. `frn` is `< 1 MB` (`978 KB`) with `2` crates, runs natively in the terminal (it fits inside `tmux` and other multiplexer panes next to Plain and Folio), and combines a file tree, a CUA editor, and sandboxed git review in one binary with `openat2` and Landlock containment.
+- **Pick `frn`** for an editor and git review in the terminal pane. Flea is about `70 MB` installed (`66.6 MiB`) and manages files only: it has no built-in editor and no git diff, log, stage, or commit UI. `frn` is `< 1 MB` (`~990 KB`) with `2` crates, runs natively in the terminal (it fits inside `tmux` and other multiplexer panes next to Plain and Folio), and combines a file tree, a CUA editor, and sandboxed git review in one binary with `openat2` and Landlock containment.
 
 ## Security
 
@@ -151,11 +152,11 @@ Requires stable Rust (edition 2024; tested on 1.100.1) on Linux `x86_64`.
 # Standard release build
 cargo build --release --locked
 
-# Slim stable build (977,688 B rust-lld, 980,600 B GNU ld, no builder paths)
+# Slim stable build (under 1 MB with rust-lld or GNU ld, no builder paths)
 FRN_SLIM=1 RUSTFLAGS="\
-  --remap-path-prefix=$PWD=/src \
-  --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo \
   --remap-path-prefix=$HOME=/build \
+  --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo \
+  --remap-path-prefix=$PWD=. \
   -C link-arg=-Wl,--gc-sections \
   -C link-arg=-Wl,-z,pack-relative-relocs" \
   cargo build --release --locked
@@ -167,7 +168,7 @@ target/release/frn [PATH | FILE[:LINE[:COL]]]
 
 [.cargo/config.toml](.cargo/config.toml) enables `--gc-sections` and `-z pack-relative-relocs` on `x86_64-unknown-linux-gnu` (LLD or GNU `ld` 2.38+, glibc 2.36+). `FRN_SLIM=1` discards `.eh_frame`/`.gcc_except_table` via [contrib/no-unwind.ld](contrib/no-unwind.ld) in release builds while keeping `cargo test` unwinding intact.
 
-**Packaging note:** a downstream package recipe (for example an Arch package) must carry `FRN_SLIM=1` and `-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,-z,pack-relative-relocs` itself, because a `RUSTFLAGS` value replaces the flags in `.cargo/config.toml`. With them, Arch's default `-C force-frame-pointers=yes` still gives `979 KB` (`< 1 MB`). A plain `cargo build --frozen --release` followed by `strip` gives `1.13–1.15 MB`.
+**Packaging note.** A downstream package recipe must set `FRN_SLIM=1` and include `-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,-z,pack-relative-relocs` because `RUSTFLAGS` replaces the flags in `.cargo/config.toml`. With these flags and Arch's default `-C force-frame-pointers=yes`, the stripped binary stays under 1 MB with both `rust-lld` and GNU `ld`. A plain `cargo build --frozen --release` followed by `strip` gives `1.16–1.17 MB`.
 
 ### Shell, push & Omarchy notes
 
@@ -179,7 +180,23 @@ target/release/frn [PATH | FILE[:LINE[:COL]]]
   directPushUrl = ssh://git@github.com/owner/repo.git
 ```
 
-- **Omarchy integration:** install [contrib/frn.desktop](contrib/frn.desktop) and the Omarchy launcher (`SUPER+SPACE`) starts `frn` in its own terminal window (class `org.omarchy.frn`). To use `frn` as the editor in shells, git, and `tmux` or other multiplexer panes, add `export EDITOR=frn` to `~/.bashrc`. Omarchy's `Setup > Defaults > Editor` menu has a fixed list and does not include `frn`; do not write `frn` into `~/.local/state/omarchy/defaults/editor` by hand, because Omarchy would start it without a terminal.
+- **Your own keys (optional):** `frn` needs no config. To change keys, write rules to `~/.config/frn/keys` (or `$XDG_CONFIG_HOME/frn/keys`), one `action = key[, key]` per line, or `action = none` to take an action's keys away. A rule replaces the built-in shortcuts for its action. `Ctrl-Q` stays bound to quit, and help lists your keys first. This example gives the editor the `Ctrl-Left`/`Right` word motion of most editors and moves the pane focus to `Alt-T`/`E`:
+
+```ini
+word_left = ctrl+left
+word_right = ctrl+right
+focus_tree = alt+t
+focus_editor = alt+e
+```
+
+  Available actions depend on the build. They are `quit`, `help`, `save`, `path_bar`, `focus_tree`, `focus_editor`, `find`, `goto_line`, `prev_file`, `project_search`, `open_external`, `copy_ref`, `next_changed`, `follow`, `changed_only`, `diff`, `log`, `commit`, `stage`, `unstage`, `push`, `next_hunk`, `prev_hunk`, `tree_root_up`, `new_item`, `rename`, `trash`, `move_cut`, `move_paste`, `copy_path`, `tree_undo`, `duplicate`, `word_left`, `word_right`, `undo`, `redo`, `delete_word_back`, `delete_word_fwd`.
+
+  A key is `ctrl`, `alt` and `shift` joined with `+` or `-` to a letter, digit or sign, `f1` to `f12`, or a name such as `left`, `up`, `home`, `pgup`, `tab`, `enter`, `esc`, `space`, `backspace`, `delete`, `insert`, `plus`, `minus` or `comma`. Use `ctrl` or `alt` for printable keys. Shift added to a word shortcut selects text. An explicit shifted shortcut takes priority. For signs, use the character your terminal sends. Some terminals report `Ctrl-Plus` as `Ctrl-Shift-Equals`, so you can bind both with `ctrl+plus, ctrl+shift+=`.
+
+  Rules apply where the built-in action works. Confirmation prompts keep their own controls. Help, text fields and Git views keep plain navigation and editing keys such as `Esc`, `Enter`, `Tab` and `Backspace`. Use modified keys or function keys for shortcuts you want there.
+
+  `frn` only uses an absolute config path without `..` components. It never searches the working or opened folder. The file must be a regular file you own with no group or other write permission. Each folder on its path must belong to you or root, with no group or other write permission unless sticky. Symlinks are refused. The limits are `16 KiB` and `128` rules. An invalid file leaves the built-in keys in place. An invalid rule leaves the preceding rules in effect. See [the security notes](docs/security.md) for details.
+- **Omarchy integration:** install [contrib/frn.desktop](contrib/frn.desktop) and the Omarchy launcher (`SUPER+SPACE`) starts `frn` in its own terminal window (class `org.omarchy.frn`). For a manual install, also copy `frn.svg` from the release tarball to `~/.local/share/icons/hicolor/scalable/apps/frn.svg` so the launcher shows the `frn` icon. To use `frn` as the editor in shells, git, and `tmux` or other multiplexer panes, add `export EDITOR=frn` to `~/.bashrc`. Omarchy's `Setup > Defaults > Editor` menu has a fixed list and does not include `frn`; do not write `frn` into `~/.local/state/omarchy/defaults/editor` by hand, because Omarchy would start it without a terminal.
 
 ## Keys
 
@@ -192,7 +209,7 @@ target/release/frn [PATH | FILE[:LINE[:COL]]]
 | `Ctrl-L` | Edit path bar |
 | `Ctrl-Left` / `Ctrl-Right` | Focus tree (repeat to reveal open file) / Focus editor |
 | `Ctrl-F` / `Ctrl-G` / `Ctrl-O` | Find in file / Go to `line[:col]` / Jump to previous file |
-| `Ctrl-Shift-F` / `Alt-/` | Search text across the opened folder (case-insensitive ASCII; `Ctrl-Shift-F` works in Foot; use `Alt-/` in `tmux`, Ghostty 1.3+, or legacy terminals; `Enter` opens, `Esc` closes) |
+| `Ctrl-Shift-F` / `Alt-/` | Search text across the opened folder (case-insensitive ASCII; `Ctrl-Shift-F` works in Foot and in `tmux` with `extended-keys on`; use `Alt-/` in Ghostty 1.3+ or legacy terminals; `Enter` opens, `Esc` closes) |
 | `Alt-O` / `F4` (`Alt-K`) | Open externally (`xdg-open`) / Copy `path[:line[-end]]` |
 | `F7` (`Alt-N`) / `F8` (`Alt-F`) | Next changed file / Toggle live follow mode |
 | `Alt-G` / `Alt-D` / `Alt-L` | Changed-only view / Diff (`Tab`, `s`/`u`, `S`/`U`) / Commit log |
@@ -205,9 +222,10 @@ target/release/frn [PATH | FILE[:LINE[:COL]]]
 |---|---|
 | `Up`/`Down`, `PgUp`/`PgDn`, `Home`/`End` | Move selection & live preview (`Up` at top selects root) |
 | `Right` / `Shift-Right` / `Left` | Open folder or rename file / Rename / Close folder or jump to parent |
-| `Alt-Up` / `Enter` | Move tree root up / Toggle folder, open media, or edit file |
+| `Alt-Up` or `Ctrl-Up` / `Enter` | Move tree root up / Toggle folder, open media, or edit file |
 | `Ctrl-N` / `F2` (`Alt-R`) / `Delete` | New file or `dir/` / Rename / Move to Trash |
 | `Ctrl-X` / `Ctrl-V` / `Esc` | Mark an item to move / Move it into the selected folder, beside the selected file, or into the root from its row / Cancel |
+| `Ctrl-Z` / `Ctrl-D` | Undo the last move or rename / Duplicate the file as `<name> copy` |
 | `Ctrl-C` / Letters, `*`, `/`, `Backspace`, `Esc` | Copy full path / Recursive search filter (`*` glob, `/` path), edit, or clear |
 
 ### Edit pane, prompts & path bar
@@ -215,7 +233,7 @@ target/release/frn [PATH | FILE[:LINE[:COL]]]
 | Key | Action |
 |---|---|
 | Arrows, `Home`/`End`, `PgUp`/`PgDn`, `Ctrl-Home`/`End` | Move cursor by grapheme cluster / jump to file bounds |
-| `Alt-Left`/`Right`, `Ctrl`/`Alt-Backspace`, `Ctrl-W`, `Ctrl`/`Alt-Del` | Move or delete by word (also in input bars) |
+| `Alt-Left`/`Right` or `Alt-B`/`W`, `Ctrl`/`Alt-Backspace`, `Ctrl-W`, `Ctrl`/`Alt-Del` | Move or delete by word (also in input bars; with `Shift`, select by word) |
 | `Shift`+move / `Ctrl-A` / `Esc` | Extend selection / Select all / Clear selection |
 | `Ctrl-C`/`X`/`V` / `Ctrl-Z` / `Ctrl-Y` (`Ctrl-Shift-Z` where supported) | Copy, cut, paste / Undo / Redo |
 | `F6` (`Alt-.`) / `Shift-F6` (`Alt-,`) | Next / previous change hunk against `HEAD` |
@@ -223,7 +241,7 @@ target/release/frn [PATH | FILE[:LINE[:COL]]]
 | Prompts (`S`/`D`/`Esc`, `Enter`/`Esc`) | Save, discard/reload, or cancel; confirm/cancel Trash |
 | Path bar (`Tab`, `Right`, `Down`, `Enter`, `Esc`) | Complete/cycle folders, accept hint, drop to tree, jump `file:line[:col]` |
 
-**Terminal & Omarchy key notes:** Omarchy's default `tmux` config and its agent multiplexer config bind `Alt-Left`/`Right`/`Up` without a prefix, so inside them those keys switch tabs or sessions instead of moving by word or moving the tree root up. Omarchy's dictation binds holding **Right Alt** to push-to-talk, so type `frn`'s Alt chords with **Left Alt**.
+**Terminal & Omarchy key notes:** Omarchy's default `tmux` config and its agent multiplexer config bind `Alt-Left`/`Right`/`Up` without a prefix, so inside them those keys switch tabs or sessions. Use `Alt-B`/`W` to move by word and `Ctrl-Up` to move the tree root up there. Omarchy's dictation binds holding **Right Alt** to push-to-talk, so type `frn`'s Alt chords with **Left Alt**.
 
 ## License & security reporting
 

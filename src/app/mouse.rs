@@ -304,7 +304,7 @@ impl App {
                 let text = self
                     .help_sel
                     .take()
-                    .map(|sel| crate::ui::help_copy(&mut self.help_cache, width, sel))
+                    .map(|sel| crate::ui::help_copy(&mut self.help_cache, width, sel, &self.keymap))
                     .unwrap_or_default();
                 if !text.is_empty() {
                     self.copy(text, Some(("copied".into(), Tone::Copied(0))));

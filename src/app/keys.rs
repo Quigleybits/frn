@@ -90,7 +90,7 @@ impl App {
 
     #[inline(never)]
     pub fn key(&mut self, mut key: KeyEvent) {
-        if key.kind == KeyEventKind::Release || key.modifiers.contains(KeyModifiers::SUPER) {
+        if key.kind == KeyEventKind::Release || !key.modifiers.supported() {
             return;
         }
         // Normalize uppercase Ctrl-letters (e.g. Caps Lock or CSI u) while keeping AltGr (Ctrl+Alt) untouched.
@@ -100,6 +100,12 @@ impl App {
         {
             *c = c.to_ascii_lowercase();
         }
+        #[cfg(feature = "git-write")]
+        let commit_open = self.commit.is_some();
+        #[cfg(not(feature = "git-write"))]
+        let commit_open = false;
+        let field =
+            self.bar.is_some() || self.naming.is_some() || self.seek.is_some() || self.psearch.is_some() || commit_open;
         // A key while the button is down ends a text drag or a tree move, so the release copies or moves nothing.
         (self.msg, self.msg_until, self.select_drag, self.bar_drag, self.last_bar_click) =
             (None, None, false, None, None);
@@ -109,6 +115,8 @@ impl App {
         }
         self.cancel_pending();
         let (quitting, chord) = (std::mem::take(&mut self.quitting), std::mem::take(&mut self.chord));
+        // Even a key disabled by a rule ends a drag, a pending move or a two-key sequence.
+        let Some(key) = crate::keymap::KeyMap::map(self, key, field) else { return };
         // On laptops the F keys often control media/brightness, so each F-key action also has an Alt letter.
         // Ctrl and Alt together are AltGr, which types a character, so they are no Alt letter.
         let (shift, alt, ctrl) = (
@@ -162,16 +170,10 @@ impl App {
         }
         #[cfg(not(feature = "git-write"))]
         let _ = chord;
-        #[cfg(feature = "git-write")]
-        let commit_open = self.commit.is_some();
-        #[cfg(not(feature = "git-write"))]
-        let commit_open = false;
         #[cfg(feature = "git")]
         let diff_open = self.diff.is_some();
         #[cfg(not(feature = "git"))]
         let diff_open = false;
-        let field =
-            self.bar.is_some() || self.naming.is_some() || self.seek.is_some() || self.psearch.is_some() || commit_open;
         if ctrl && key.code == KeyCode::Char('v') && (field || (self.focus == Focus::Edit && !diff_open)) {
             return self.paste_clip();
         }
@@ -279,7 +281,10 @@ impl App {
             KeyCode::Right if key.modifiers == KeyModifiers::SHIFT && self.focus == Focus::Tree => {
                 self.tree_key(KeyCode::F(2), false, false)
             }
-            KeyCode::Up if alt && self.focus == Focus::Tree => self.up_root(),
+            // Ctrl-Up too, as tmux in Omarchy takes Alt-Up.
+            KeyCode::Up if (alt || key.modifiers == KeyModifiers::CONTROL) && self.focus == Focus::Tree => {
+                self.up_root()
+            }
             #[cfg(feature = "git")]
             _ if hunk.is_some() && self.focus == Focus::Edit && self.doc_shown() => self.jump(hunk == Some(true)),
             code if self.focus == Focus::Tree => self.tree_key(code, ctrl, alt_only),
@@ -740,7 +745,7 @@ impl App {
 
     /// The item `path` as frn lists it once its folders read again, or none with a notice.
     #[inline(never)]
-    fn settled(&mut self, path: &Path, is_dir: bool) -> Option<Option<(Key, Key)>> {
+    pub(super) fn settled(&mut self, path: &Path, is_dir: bool) -> Option<Option<(Key, Key)>> {
         if !self.sync_tree_target(path) {
             return None;
         }
@@ -752,7 +757,7 @@ impl App {
     }
 
     /// The path of the selected item and whether it is a folder. Only the keys that act on the item make the path.
-    fn selected_item(&self) -> Option<(PathBuf, bool)> {
+    pub(super) fn selected_item(&self) -> Option<(PathBuf, bool)> {
         self.tree.selected().filter(|r| !r.note).map(|r| (r.path(), r.dir))
     }
 
@@ -831,6 +836,9 @@ impl App {
                 }
                 return;
             }
+            // Ctrl-Z takes back the last move or rename, and Ctrl-D duplicates a file.
+            KeyCode::Char('z') if ctrl && !pick => return self.undo_move(),
+            KeyCode::Char('d') if ctrl && !pick => return self.duplicate(),
             KeyCode::Char('h' | 'w') if ctrl && !self.tree.filter.is_empty() => self.tree.set_filter(String::new()),
             KeyCode::Char(_) if ctrl || alt || pick => return,
             KeyCode::Char(c) if !c.is_control() => {

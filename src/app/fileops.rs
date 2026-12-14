@@ -41,9 +41,14 @@ impl Stale {
     }
 }
 
-/// What the tree showed when an action began: its listing generation (a new root or filter changes it), the count of
-/// opens, and the selected root row or path. A late end takes the selection and the preview only while they stay.
-pub(super) type Intent = (u64, u64, bool, Option<PathBuf>);
+/// Selection and preview follow only the original view. Undo belongs to the root even if the filter changed.
+struct Intent {
+    root_ver: u64,
+    navigation_id: u64,
+    opens: u64,
+    root_selected: bool,
+    selected: Option<PathBuf>,
+}
 
 pub(super) fn stale(e: &io::Error) -> Option<&Stale> {
     e.get_ref()?.downcast_ref()
@@ -268,6 +273,101 @@ fn shift(
     (got, follow)
 }
 
+/// The name of copy `n` of the file `name`: ` copy` (` copy 2` and on) before the last extension, as in `a copy.md`,
+/// `a.tar copy.gz`, `Makefile copy` or `.env copy`. None when it would be longer than a name can be.
+pub fn copy_name(name: &[u8], n: u32) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    let at = name.iter().rposition(|&b| b == b'.').filter(|&i| i > 0).unwrap_or(name.len());
+    let (stem, ext) = name.split_at(at);
+    let mut out = Vec::with_capacity(name.len() + b" copy 99".len());
+    out.extend_from_slice(stem);
+    out.extend_from_slice(b" copy");
+    if n > 1 {
+        out.extend_from_slice(format!(" {n}").as_bytes());
+    }
+    out.extend_from_slice(ext);
+    (out.len() <= 255).then(|| std::ffi::OsString::from_vec(out))
+}
+
+const ONLY_FILES: &str = "only a regular file can be duplicated";
+
+/// Ctrl-D: copies the regular file at `path`, which frn listed as `(parent, item)`, to the first free `copy_name` in its
+/// folder. The bytes go to a new temporary file in the folder, which takes the permission bits of the file (no set-ID or
+/// sticky bit) and then the name with `renameat2(RENAME_NOREPLACE)`, so frn replaces no item and no name shows half a
+/// copy. On an error frn removes the temporary file, and only while that name is still the file that it made. A link,
+/// folder, FIFO, socket or device is refused before it opens. Gives the path of the copy.
+fn copy(own: &Own, root: &RootPin, path: &Path, (parent, item): (Key, Key)) -> io::Result<PathBuf> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let (dir, name) = (path.parent().unwrap_or(path), Path::new(path.file_name().unwrap_or_default()));
+    let place = pinned(dir, parent)?;
+    enter(own, root, &place, false)?;
+    #[cfg(test)]
+    crate::tests::at("duplicate", path);
+    let fd = place.as_raw_fd();
+    let regular = |mode: u32| match mode & libc::S_IFMT {
+        libc::S_IFREG => Ok(()),
+        _ => Err(crate::fsio::other(ONLY_FILES)),
+    };
+    regular(tree::key_at(fd, name, false).map_err(|_| Stale::Changed.err())?.1)?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    let mut src = openat2_raw(fd, &cstring(name)?, flags as u64, resolve).map_err(|e| match e.raw_os_error() {
+        Some(libc::ENOENT | libc::ELOOP | libc::ESTALE) => Stale::Changed.err(),
+        _ => e,
+    })?;
+    let (key, mode) = tree::key_and_mode(&src)?;
+    regular(mode)?;
+    if key != item {
+        return Err(Stale::Changed.err());
+    }
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let (tmp_name, mut tmp) = (0..64u32)
+        .find_map(|n| {
+            let tmp_name = PathBuf::from(format!(".frn-{}-{}~", crate::fsio::pid(), nanos.wrapping_add(n)));
+            match open_at(fd, &tmp_name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                tmp => Some(tmp.map(|tmp| (tmp_name, tmp))),
+            }
+        })
+        .unwrap_or_else(|| Err(crate::fsio::other("cannot make a unique temporary file")))?;
+    // A temporary file that frn cannot identify stays.
+    let mine = facts(&tmp)?.id;
+    let got = (|| {
+        let mut buf = vec![0; 64 << 10];
+        loop {
+            match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => tmp.write_all(crate::text::slice_to(&buf, n))?,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        chmod_fd(&tmp, mode & 0o777)?;
+        tmp.sync_all()?;
+        #[cfg(test)]
+        crate::tests::wait_if_held(&path.with_file_name(".frn-copy"));
+        let from = cstring(&tmp_name)?;
+        for n in 1..100 {
+            let to =
+                copy_name(name.as_os_str().as_bytes(), n).ok_or_else(|| crate::fsio::other("the name is too long"))?;
+            match rename_at(fd, &from, fd, &cstring(Path::new(&to))?, libc::RENAME_NOREPLACE) {
+                Ok(()) if id_at(fd, Path::new(&to)) == Some(mine) => return Ok(dir.join(to)),
+                Ok(()) => return Err(crate::fsio::other("frn made a copy but could not verify it")),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(no_flag(e, "this file system cannot rename without overwrite")),
+            }
+        }
+        Err(crate::fsio::other("the names up to copy 99 are taken"))
+    })();
+    // Where another user can change the names, the name can lead to another file just after the check, so it stays.
+    if got.is_err() && id_at(fd, &tmp_name) == Some(mine) && facts(&place).is_ok_and(|f| trash::guards(&f)) {
+        let _ = unlink_at(fd, &tmp_name, 0);
+    }
+    got
+}
+
 impl App {
     /// The pin of the folder that frn shows, for an action that changes it.
     fn pin_to_change(&self) -> io::Result<RootPin> {
@@ -362,13 +462,40 @@ impl App {
         }
     }
 
-    pub(super) fn intent(&self) -> Intent {
-        (self.tree.navigation_id, self.opens, self.tree.root_selected, self.tree.selected().map(|r| r.path()))
+    fn intent(&self) -> Intent {
+        Intent {
+            root_ver: self.root_ver,
+            navigation_id: self.tree.navigation_id,
+            opens: self.opens,
+            root_selected: self.tree.root_selected,
+            selected: self.tree.selected().map(|r| r.path()),
+        }
     }
 
     /// True when nothing took the keys, moved the selection or changed the tree since an action began with `intent`.
     fn still(&self, intent: &Intent) -> bool {
-        self.can_follow_name(intent.1) && self.intent() == *intent
+        self.can_follow_name(intent.opens)
+            && self.root_ver == intent.root_ver
+            && self.tree.navigation_id == intent.navigation_id
+            && self.tree.root_selected == intent.root_selected
+            && match (self.tree.selected(), &intent.selected) {
+                (Some(row), Some(path)) => row.path_eq(path),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    /// A finished action still updates listings after a root change, but cannot restore the old undo record.
+    fn remember_move(&mut self, intent: &Intent, from: &Path, to: PathBuf, ids: (Key, Key), back: Option<Key>) {
+        if self.root_ver == intent.root_ver {
+            self.last_move = Some(LastMove { from: from.to_path_buf(), to, ids, back });
+        }
+    }
+
+    #[inline(never)]
+    fn name_notice(&mut self, path: &Path, action: &str, target: &str) {
+        let name = leaf_text(path);
+        self.set_msg(format!("{name} {action} {target}"), Tone::Named(name.chars().count()));
     }
 
     pub(super) fn can_follow_name(&self, opens: u64) -> bool {
@@ -485,7 +612,7 @@ impl App {
     /// when it is where the Enter left it.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    pub(super) fn named(
+    fn named(
         &mut self,
         naming: Naming,
         bar: Bar,
@@ -495,7 +622,8 @@ impl App {
         got: io::Result<(PathBuf, Option<Key>)>,
         follow: Follow,
     ) {
-        let (opens, current) = (intent.1, !matches!(naming, Naming::New(..)) || self.tree.navigation_id == intent.0);
+        let opens = intent.opens;
+        let current = !matches!(naming, Naming::New(..)) || self.tree.navigation_id == intent.navigation_id;
         match (got, &naming) {
             (Ok((path, file)), Naming::New(dir, _)) => {
                 if !current {
@@ -530,18 +658,19 @@ impl App {
                     self.edit();
                 }
             }
-            (Ok((path, _)), Naming::Rename(old, _)) => {
+            (Ok((path, _)), Naming::Rename(old, ids)) => {
                 let still = self.still(&intent);
                 self.relocated(old, &path, follow, still);
-                let old_name = crate::fsio::leaf_text(old);
-                let new_name = crate::fsio::leaf_text(&path);
-                self.set_msg(format!("{old_name} renamed to {new_name}"), Tone::Named(old_name.chars().count()));
+                self.name_notice(old, "renamed to", &leaf_text(&path));
                 // A late rename moves the selection only from where the Enter left it, and the preview goes with it.
                 if still {
                     if !matches!(after, AfterName::Neighbor { .. } | AfterName::Step(_)) {
                         self.preview();
                     }
                     self.finish_name_move(after, Some((old, &path)));
+                }
+                if let Some(ids) = ids {
+                    self.remember_move(&intent, old, path, *ids, None);
                 }
             }
             (Err(e), _) => {
@@ -571,7 +700,7 @@ impl App {
                         let target = if current { name } else { &at };
                         self.bad_s(format!("cannot {what} {target}: {e}"));
                         // The field opens again only in the listing of the Enter, and a rename only on a row that shows.
-                        let editable = self.tree.navigation_id == intent.0
+                        let editable = self.tree.navigation_id == intent.navigation_id
                             && match &naming {
                                 Naming::Rename(old, _) => self.tree.rows.exact_index(old).is_some(),
                                 Naming::New(..) => true,
@@ -670,29 +799,59 @@ impl App {
         if shown.is_some_and(|shown| shown.is_none() || shown != key) {
             return Some(cut);
         }
-        let (cap, intent, (old, listed)) = (self.cap(&cut.0), self.intent(), cut);
+        let (old, listed) = cut;
         let ready = check(listed, self.tree.listed(&old))
-            .and_then(|ids| Ok((ids, key.ok_or_else(|| Stale::Unchecked.err())?, self.pin_to_change()?)));
+            .and_then(|ids| Ok((ids, Some(key.ok_or_else(|| Stale::Unchecked.err())?), self.pin_to_change()?)));
+        let new = dir.join(old.file_name().unwrap_or_default());
+        self.shift_to(old, new, ready, false);
+        None
+    }
+
+    /// Moves or renames the item `old` to `new` on its own thread (`shift`), for Ctrl-V, a drop and Ctrl-Z (`undo`).
+    /// `ready` holds the keys of the folder of `old` and of the item, the key of the folder of `new` for a move, and the
+    /// pinned root.
+    #[inline(never)]
+    fn shift_to(
+        &mut self,
+        old: PathBuf,
+        new: PathBuf,
+        ready: io::Result<((Key, Key), Option<Key>, RootPin)>,
+        undo: bool,
+    ) {
+        let (cap, intent) = (self.cap(&old), self.intent());
         self.act(
             &old.clone(),
             Lost::None,
             Box::new(move || {
-                let to = Path::new(old.file_name().unwrap_or_default());
-                let (got, follow) = match ready {
-                    Ok((ids, key, root)) => shift(&root, &old, ids, Some((&dir, key)), to, cap),
-                    Err(e) => (Err(e), None),
+                let (dir, name) = (new.parent().unwrap_or(&new), Path::new(new.file_name().unwrap_or_default()));
+                let (got, follow, keys) = match ready {
+                    Ok(((was, item), key, root)) => {
+                        let (got, follow) = shift(&root, &old, (was, item), key.map(|key| (dir, key)), name, cap);
+                        (got, follow, key.filter(|_| !undo).map(|key| (was, item, key)))
+                    }
+                    Err(e) => (Err(e), None, None),
                 };
-                Box::new(move |app: &mut App| app.moved_to(&old, &dir, got, follow, &intent))
+                Box::new(move |app: &mut App| {
+                    app.moved_to(&old, new.parent().unwrap_or(&new), got, follow, &intent, keys)
+                })
             }),
         );
-        None
     }
 
-    /// The end of a move of `old` into `dir`. The listings and the open file always follow it. The selection, the
-    /// preview and a folder name relative to the root follow only the `intent` that the move began with.
+    /// The end of a move of `old` into `dir`, or with no `keys` of Ctrl-Z. The listings and the open file always follow
+    /// it. The selection, the preview and a folder name relative to the root follow only the `intent` that the move
+    /// began with. `keys` (of the folder that the item left, of the item and of `dir`) let Ctrl-Z take the move back.
     #[inline(never)]
-    fn moved_to(&mut self, old: &Path, dir: &Path, got: io::Result<PathBuf>, follow: Follow, intent: &Intent) {
-        let (leaf, current) = (crate::fsio::leaf_text(old), self.still(intent));
+    fn moved_to(
+        &mut self,
+        old: &Path,
+        dir: &Path,
+        got: io::Result<PathBuf>,
+        follow: Follow,
+        intent: &Intent,
+        keys: Option<(Key, Key, Key)>,
+    ) {
+        let current = self.still(intent);
         let to = match dir.strip_prefix(&self.tree.root) {
             Ok(rel) if current => format!("./{}", rel.to_string_lossy()),
             _ => pathbar::shown(dir),
@@ -703,10 +862,18 @@ impl App {
                 if current {
                     self.preview();
                 }
-                return self.set_msg(format!("{leaf} moved to {to}"), Tone::Named(leaf.chars().count()));
+                if let Some((was, item, now)) = keys {
+                    self.name_notice(old, "moved to", &to);
+                    self.remember_move(intent, old, new, (now, item), Some(was));
+                } else {
+                    // Ctrl-Z already took its record. A newer move may have finished while it ran.
+                    self.name_notice(&new, "is back in", &to);
+                }
+                return;
             }
             Err(e) => e,
         };
+        let leaf = leaf_text(old);
         let text = match stale(&e) {
             None => return self.bad_s(format!("cannot move {leaf}: {e}")),
             Some(Stale::Unconfirmed) => format!("moved {leaf} to {to}, but frn could not verify the item there"),
@@ -799,11 +966,68 @@ impl App {
             self.pending_view = None;
         }
         self.cut.take_if(|c| c.0.starts_with(path));
+        self.last_move.take_if(|m| m.to.starts_with(path) || m.from.starts_with(path));
         self.focus = Focus::Tree;
         self.tree.changed_path(path);
         self.git_run();
         self.preview();
         let name = path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
         self.msg = Some(moved(&name));
+    }
+
+    /// Ctrl-Z in the tree: the item of the last move or rename goes back, with each check of a move (`shift_to`). It
+    /// must still be the item that frn moved, in the folder that frn moved it into, and frn never replaces an item at its
+    /// old name.
+    #[inline(never)]
+    pub(super) fn undo_move(&mut self) {
+        let Some(LastMove { from, to, ids, back }) = self.last_move.take() else {
+            // The whole notice is grey.
+            return self.set_msg("nothing to undo".into(), Tone::Named(15));
+        };
+        let ready = self.pin_to_change().map(|root| (ids, back, root));
+        self.shift_to(to, from, ready, true);
+    }
+
+    /// Ctrl-D in the tree: a copy of the selected regular file in its folder, made on its own thread (`copy`).
+    #[inline(never)]
+    pub(super) fn duplicate(&mut self) {
+        let Some((path, false)) = self.selected_item() else { return self.bad(ONLY_FILES) };
+        let Some(listed) = self.settled(&path, false) else { return };
+        let ready = listed.ok_or_else(|| Stale::Unchecked.err()).and_then(|ids| Ok((ids, self.pin_to_change()?)));
+        let intent = self.intent();
+        self.act(
+            &path.clone(),
+            Lost::None,
+            Box::new(move || {
+                let got = ready.and_then(|(ids, root)| writelock::alone(|own| copy(&own, &root, &path, ids)));
+                Box::new(move |app: &mut App| app.duplicated(&path, got, &intent))
+            }),
+        );
+    }
+
+    /// The end of Ctrl-D. The copy takes the selection only while the user is where Ctrl-D left them, with no filter.
+    #[inline(never)]
+    fn duplicated(&mut self, path: &Path, got: io::Result<PathBuf>, intent: &Intent) {
+        match got {
+            Ok(copy) => {
+                let still = self.still(intent) && self.tree.filter.is_empty();
+                self.refresh_created(&copy, &copy);
+                if still {
+                    self.tree.reveal(&copy);
+                    self.preview();
+                }
+                self.name_notice(path, "duplicated as", &leaf_text(&copy));
+            }
+            Err(e) => {
+                // A stale item shows the folder as it is now.
+                let reason = if let Some(reason) = stale(&e) {
+                    self.tree.build();
+                    reason.why("it")
+                } else {
+                    e.to_string()
+                };
+                self.bad_s(format!("cannot duplicate {}: {reason}", leaf_text(path)));
+            }
+        }
     }
 }

@@ -520,8 +520,8 @@ mod imp {
         fn forget(&mut self, wd: i32) -> Vec<PathBuf> {
             let paths = wd_take(&mut self.by_wd, wd);
             for p in &paths {
-                if self.by_path.get(p) == Some(&wd) {
-                    self.by_path.remove(p);
+                if self.by_path.get(p.as_path()) == Some(&wd) {
+                    self.by_path.remove(p.as_path());
                 }
             }
             if !paths.is_empty() {
@@ -646,7 +646,7 @@ mod imp {
         fn drop_paths(&mut self, paths: &HashSet<PathBuf>) {
             let mut wds: Vec<i32> = Vec::new();
             for p in paths {
-                if let Some(wd) = self.by_path.remove(p) {
+                if let Some(wd) = self.by_path.remove(p.as_path()) {
                     wd_insert(&mut wds, wd);
                 }
             }
@@ -656,7 +656,7 @@ mod imp {
                     {
                         self.work += v.len();
                     }
-                    v.retain(|p| !paths.contains(p));
+                    v.retain(|p| !paths.contains(p.as_path()));
                     v.is_empty()
                 });
                 if last {
@@ -725,23 +725,23 @@ mod imp {
             let mut want = HashSet::with_capacity(dirs.len().min(MAX_WATCHES));
             let mut capped = false;
             for dir in dirs {
-                if want.len() >= MAX_WATCHES && !want.contains(&dir) {
+                if want.len() >= MAX_WATCHES && !want.contains(dir.as_path()) {
                     capped = true;
                     break;
                 }
-                if !self.by_path.contains_key(&dir) && !want.contains(&dir) {
+                if !self.by_path.contains_key(dir.as_path()) && !want.contains(dir.as_path()) {
                     missing.push(dir.clone());
                 }
                 want.insert(dir);
             }
             let mut stale = crate::new_set();
             for p in self.by_path.keys() {
-                if !want.contains(p) {
+                if !want.contains(p.as_path()) {
                     stale.insert(p.clone());
                 }
             }
             self.drop_paths(&stale);
-            self.admitting.retain(|(p, _)| want.contains(p));
+            self.admitting.retain(|(p, _)| want.contains(p.as_path()));
             let deadline = (!wait_budget.is_zero()).then(|| crate::slow::deadline(wait_budget));
             let mut ok_all = !capped && !want.is_empty();
             for path in missing {

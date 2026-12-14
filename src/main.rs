@@ -14,6 +14,7 @@ mod git;
 #[path = "git_stub.rs"]
 mod git;
 mod input;
+mod keymap;
 #[cfg(any(feature = "git", feature = "desktop", test))]
 mod kill;
 mod pathbar;
@@ -594,6 +595,9 @@ fn draw_frame(terminal: &mut term::LiveBackend, app: &mut app::App) -> io::Resul
 #[inline(never)]
 fn run(target: StartTarget) -> (io::Result<()>, io::Result<Option<PathBuf>>) {
     // A start that fails part way puts the terminal back too.
+    // Before the terminal, so a slow config folder cannot hold a raw terminal.
+    let var = std::env::var_os;
+    let keymap = keymap::KeyMap::load(keymap::path(var("XDG_CONFIG_HOME").as_deref(), var("HOME").as_deref()));
     let mut terminal = match init() {
         Ok(terminal) => terminal,
         Err(e) => return (restore(), Err(e)),
@@ -605,6 +609,10 @@ fn run(target: StartTarget) -> (io::Result<()>, io::Result<Option<PathBuf>>) {
     // SIGWINCH is caught from here on, so a resize during the start is read now.
     terminal.resized();
     let mut app = app::App::new_at_verified(target.root, target.root_pin, true, target.open);
+    app.keymap = keymap;
+    if app.msg.is_none() {
+        app.msg = app.keymap.warn.take().map(|warn| (warn, app::Tone::Bad));
+    }
     let mut watcher = watch::Watcher::new();
     let mut resync = true;
     let mut watch_stamp: WatchStamp = None;

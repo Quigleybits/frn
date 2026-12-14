@@ -580,15 +580,24 @@ pub struct Ident {
     pub target: Option<Option<Key>>,
 }
 
-/// The key and the mode of `name` in the folder `dir`, or of `dir` itself for an empty name. `follow` follows a link at
+/// The key and file type of `name` in the folder `dir`, or of `dir` itself for an empty name. `follow` follows a link at
 /// the end. The lookup never mounts an automount point.
 pub fn key_at(dir: RawFd, name: &Path, follow: bool) -> io::Result<(Key, u32)> {
+    stat_key(dir, name, follow, 0)
+}
+
+/// Copying permissions also needs the mode bits. Ordinary listings only need the file type.
+pub fn key_and_mode(file: &fs::File) -> io::Result<(Key, u32)> {
+    stat_key(file.as_raw_fd(), Path::new(""), false, libc::STATX_MODE)
+}
+
+fn stat_key(dir: RawFd, name: &Path, follow: bool, extra: u32) -> io::Result<(Key, u32)> {
     /// `struct file_handle` with room for 128 bytes, the most that a handle holds.
     #[repr(C)]
     struct Handle(libc::c_uint, libc::c_int, [u8; 128]);
     let c = crate::fsio::cstring(name)?;
     let empty = if name.as_os_str().is_empty() { libc::AT_EMPTY_PATH } else { 0 };
-    let mask = libc::STATX_TYPE | libc::STATX_INO;
+    let mask = libc::STATX_TYPE | libc::STATX_INO | extra;
     // SAFETY: statx is plain data, and all zero bytes is a valid value.
     let mut sx: libc::statx = unsafe { std::mem::zeroed() };
     let flags = empty | libc::AT_NO_AUTOMOUNT | if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
@@ -600,7 +609,7 @@ pub fn key_at(dir: RawFd, name: &Path, follow: bool) -> io::Result<(Key, u32)> {
         return Err(io::Error::other("automount point"));
     }
     if sx.stx_mask & mask != mask {
-        return Err(io::Error::other("no inode number"));
+        return Err(io::Error::other("missing file identity or mode"));
     }
     let (mut h, mut mount) = (Handle(128, 0, [0; 128]), 0);
     let flags = empty | libc::AT_HANDLE_FID | if follow { libc::AT_SYMLINK_FOLLOW } else { 0 };
@@ -3188,7 +3197,7 @@ impl Tree {
         let (mut missing, mut visited) = (Vec::new(), crate::new_set());
         // Without expansions or a cap notice the listing already is the layout: depth zero, all folders closed.
         let rows = if self.open.is_empty()
-            && let Some(root) = self.lists.get(&self.root).filter(|l| !l.capped)
+            && let Some(root) = self.lists.get(self.root.as_path()).filter(|l| !l.capped)
         {
             visited.insert(self.root.clone());
             Arc::clone(&root.rows)
@@ -3207,7 +3216,7 @@ impl Tree {
         let unvisited: Vec<PathBuf> = self
             .lists
             .keys()
-            .filter(|p| *p != &self.root && !visited.contains(*p) && !under_missing(p))
+            .filter(|p| *p != &self.root && !visited.contains(p.as_path()) && !under_missing(p))
             .cloned()
             .collect();
         for p in &unvisited {
@@ -3403,7 +3412,7 @@ impl Tree {
             return false;
         }
         if let Some(search) = &mut self.search
-            && changed.iter().any(|dir| !self.lists.contains_key(dir) && dir.starts_with(&search.scope))
+            && changed.iter().any(|dir| !self.lists.contains_key(dir.as_path()) && dir.starts_with(&search.scope))
         {
             search.dirty = true;
         }

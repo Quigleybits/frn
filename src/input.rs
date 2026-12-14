@@ -742,18 +742,8 @@ fn parse_mod_kind(field: &str) -> Option<(KeyModifiers, KeyEventKind)> {
 
 /// Strict modifier[:kind] parser for `ESC [ 1; <mod>[:<kind>] R` so malformed fields like `1;:R` are dropped.
 fn parse_strict_mod_kind(field: &str) -> Option<(KeyModifiers, KeyEventKind)> {
-    let mut sub = field.split(':');
-    let raw_mod = sub.next()?.parse::<u16>().ok().filter(|&v| (1..=256).contains(&v))?;
-    let kind = match sub.next() {
-        None | Some("1") => KeyEventKind::Press,
-        Some("2") => KeyEventKind::Repeat,
-        Some("3") => KeyEventKind::Release,
-        Some(_) => return None,
-    };
-    if sub.next().is_some() {
-        return None;
-    }
-    Some((mods_from_mask((raw_mod - 1) as u8), kind))
+    field.as_bytes().first()?.is_ascii_digit().then_some(())?;
+    parse_mod_kind(field)
 }
 
 fn map_codepoint(cp: u32) -> Option<KeyCode> {
@@ -780,8 +770,9 @@ fn map_codepoint(cp: u32) -> Option<KeyCode> {
         57424 => KeyCode::End,
         57425 => KeyCode::Insert,
         57426 => KeyCode::Delete,
-        // Drop unmapped Kitty PUA functional/modifier keys instead of emitting PUA characters.
-        0xE000..=0xF8FF => return None,
+        // Drop unmapped Kitty PUA functional/modifier keys instead of emitting PUA characters, and C0/C1 controls
+        // other than the keys above. `char::from_u32` drops surrogates and values past U+10FFFF.
+        0xE000..=0xF8FF | 0..=0x1f | 0x80..=0x9f => return None,
         _ => KeyCode::Char(char::from_u32(cp)?),
     })
 }
@@ -801,6 +792,10 @@ fn parse_csi_u(body: &str) -> Option<InputEvent> {
     } else {
         primary
     };
+    codepoint_key(cp, mods, kind)
+}
+
+fn codepoint_key(cp: u32, mods: KeyModifiers, kind: KeyEventKind) -> Option<InputEvent> {
     let code = if cp == 9 && mods == KeyModifiers::SHIFT { KeyCode::BackTab } else { map_codepoint(cp)? };
     Some(InputEvent::Key(KeyEvent::new_with_kind(code, mods, kind)))
 }
@@ -808,11 +803,12 @@ fn parse_csi_u(body: &str) -> Option<InputEvent> {
 fn parse_csi_tilde(body: &str) -> Option<InputEvent> {
     let mut parts = body.split(';');
     let first = parts.next()?.parse::<u32>().ok()?;
-    // xterm modifyOtherKeys: ESC [ 27; <mod>; <codepoint> ~
+    // xterm modifyOtherKeys: ESC [ 27; <mod>; <codepoint> ~, which frn asks for (level 2) so that tmux passes
+    // Ctrl-Shift keys on. A missing field or a fourth field drops the sequence.
     if first == 27 {
-        let (mods, kind) = parts.next().map_or(Some((KeyModifiers::NONE, KeyEventKind::Press)), parse_mod_kind)?;
+        let (mods, kind) = parse_strict_mod_kind(parts.next()?)?;
         let cp = parts.next()?.parse::<u32>().ok()?;
-        return Some(InputEvent::Key(KeyEvent::new_with_kind(map_codepoint(cp)?, mods, kind)));
+        return codepoint_key(cp, mods, kind).filter(|_| parts.next().is_none());
     }
     let (mods, kind) = parts.next().map_or(Some((KeyModifiers::NONE, KeyEventKind::Press)), parse_mod_kind)?;
     let code = match first {

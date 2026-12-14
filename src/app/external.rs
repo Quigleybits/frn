@@ -22,7 +22,7 @@ mod imp {
     /// Validated external-opener target holding the pinned `O_PATH` descriptor across `spawn()` so the inode stays alive
     /// and `pre_exec` can re-verify `(dev, ino)` with `RESOLVE_NO_SYMLINKS` right before `execve`.
     ///
-    /// Note on the Linux OS boundary: external openers (`xdg-open`, `omacut`, `omarchy-launch-tui`) take pathname CLI
+    /// Note on the Linux OS boundary: external openers (`xdg-open`, `omarchy-launch-tui`) take pathname CLI
     /// arguments after `execve`, so the child resolves the pathname itself after exec; frn pins the object and confirms
     /// that the canonical path contains no symlinks and matches `(dev, ino)` immediately before `execve`.
     pub(crate) struct VerifiedTarget {
@@ -63,7 +63,7 @@ mod imp {
     /// bytes of both original and resolved names, and unsafe characters.
     #[inline(never)]
     pub(crate) fn check_external_target(abs: &Path, boundary: Option<&RootPin>) -> io::Result<VerifiedTarget> {
-        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+        use std::os::unix::fs::MetadataExt;
         if is_desktop_entry(abs) {
             return Err(crate::fsio::other("refusing to launch desktop entry"));
         }
@@ -93,8 +93,7 @@ mod imp {
             return Err(crate::fsio::other("target path has an unsafe character"));
         }
         let (dev, ino) = (meta.dev(), meta.ino());
-        let c_dest = std::ffi::CString::new(dest.as_os_str().as_bytes())
-            .map_err(|_| crate::fsio::other("target path has an unsafe character"))?;
+        let c_dest = cstring(&dest).map_err(|_| other("target path has an unsafe character"))?;
         // SAFETY: `c_dest` is a live NUL-terminated C string.
         match unsafe { stat_no_symlinks(&c_dest) } {
             Ok((d, i)) if d == dev && i == ino => {}
@@ -119,11 +118,8 @@ mod imp {
         (program, args): (&'static str, &'static [&'static str]),
     ) -> io::Result<crate::spawn::Command> {
         use crate::spawn::{Command, Stdio};
-        use std::os::unix::ffi::OsStrExt;
-        let c_path = std::ffi::CString::new(target.path.as_os_str().as_bytes())
-            .map_err(|_| io::Error::other("target path has an unsafe character"))?;
-        let c_boundary = std::ffi::CString::new(target.boundary_path.as_os_str().as_bytes())
-            .map_err(|_| io::Error::other("cannot verify folder boundary"))?;
+        let c_path = cstring(&target.path).map_err(|_| other("target path has an unsafe character"))?;
+        let c_boundary = cstring(&target.boundary_path).map_err(|_| other("cannot verify folder boundary"))?;
         let (dev, ino, boundary_id) = (target.dev, target.ino, target.boundary_id);
         let mut cmd = Command::new(program);
         let arg = if target.path.is_absolute() { target.path.clone() } else { Path::new(".").join(&target.path) };
@@ -461,7 +457,6 @@ impl App {
                     .and_then(|dest| imp::launch_external(&dest, opener));
                 Box::new(move |app: &mut App| {
                     app.msg = Some(match got {
-                        Ok("omacut") => (format!("{name} opened in Omacut"), Tone::Named(name.chars().count())),
                         Ok("omarchy-launch-tui") => {
                             (format!("{name} opened in mpv"), Tone::Named(name.chars().count()))
                         }
@@ -475,16 +470,17 @@ impl App {
 
     #[cfg(feature = "desktop")]
     pub(super) fn enter_opener(&self, path: &Path) -> Option<(&'static str, &'static [&'static str])> {
-        let content = &self.view.as_ref().filter(|v| v.path == path)?.content;
-        let image = matches!(content, Content::Image(_)) && preview::is_image_ext(path);
-        let Content::Media(kind, _) = content else { return image.then_some(("xdg-open", &[])) };
-        // `omarchy-launch-tui` runs `exec... -e "$1" "${@:2}"`, so mpv receives `--` before the path;
-        // `omacut` reads `arguments()[1]` directly into `QFileInfo` (no option parser), so it must not receive `--`.
-        Some(if *kind == "audio" {
-            ("omarchy-launch-tui", &["mpv", "--no-video", "--no-config", "--sub-auto=no", "--audio-file-auto=no", "--"])
-        } else {
-            ("omacut", &[])
-        })
+        match &self.view.as_ref().filter(|v| v.path == path)?.content {
+            // `omarchy-launch-tui` runs `exec... -e "$1" "${@:2}"`, so mpv receives `--` before the path.
+            Content::Media("audio", _) => Some((
+                "omarchy-launch-tui",
+                &["mpv", "--no-video", "--no-config", "--sub-auto=no", "--audio-file-auto=no", "--"],
+            )),
+            // A video opens in the default viewer, as an image does (Omaview on Omarchy 4.6).
+            Content::Media(..) => Some(("xdg-open", &[])),
+            Content::Image(_) if preview::is_image_ext(path) => Some(("xdg-open", &[])),
+            _ => None,
+        }
     }
 
     pub(super) fn open_selected_file(&mut self) {

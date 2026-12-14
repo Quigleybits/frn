@@ -33,7 +33,7 @@ pub enum Content {
     Image(ImageInfo),
     /// One line that tells why the file does not show.
     Note(String),
-    /// The one line of a confirmed `video` or `audio` file (its kind), which `Enter` opens in Omacut or mpv.
+    /// The one line of a confirmed `video` or `audio` file (its kind), which `Enter` opens with `xdg-open` or in mpv.
     Media(&'static str, String),
 }
 
@@ -46,11 +46,17 @@ impl Content {
     }
 }
 
+/// Match a file extension without allocating a lowercase copy of it.
+#[inline(never)]
+pub fn ext_in(ext: &str, choices: &[&str]) -> bool {
+    choices.iter().any(|choice| ext.eq_ignore_ascii_case(choice))
+}
+
 /// True when `path` has a recognized raster image filename extension (case-insensitive).
 #[cfg(feature = "desktop")]
 pub fn is_image_ext(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
-    matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "avif")
+    ext_in(ext, &["png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "avif"])
 }
 
 #[cfg(not(feature = "desktop"))]
@@ -58,7 +64,7 @@ pub fn is_image_ext(_path: &Path) -> bool {
     false
 }
 
-/// For an upper-case `ext` that Omacut or mpv opens: its kind, and true when `bytes` start with its header.
+/// For an upper-case `ext` of a video or audio file: its kind, and true when `bytes` start with its header.
 #[cfg(feature = "desktop")]
 fn media_header(ext: &str, bytes: &[u8]) -> Option<(&'static str, bool)> {
     let at = |r: std::ops::Range<usize>| bytes.get(r).unwrap_or_default();
@@ -310,8 +316,8 @@ fn read_raw_at(
     let partial = want < size || bytes.len() as u64 != size;
     bytes.truncate(want as usize);
     if allow_large_image && let Some((kind, true)) = media_header(&ext, &bytes) {
-        let player = if kind == "audio" { "mpv" } else { "Omacut" };
-        return ReadRaw::Media(kind, format!("{ext} {kind}, {} · Enter: {player}, Alt-O: external", human(size)));
+        let keys = if kind == "audio" { "Enter: mpv, Alt-O: external" } else { "Enter or Alt-O: external" };
+        return ReadRaw::Media(kind, format!("{ext} {kind}, {} · {keys}", human(size)));
     }
     if large {
         return match parse_image(&bytes, size).filter(|_| is_image_ext(logical_path)) {

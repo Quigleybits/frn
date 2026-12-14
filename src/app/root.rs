@@ -326,6 +326,7 @@ impl App {
         // A mark from another root moves nothing.
         (self.tree, self.going, self.pending_create_step, self.pending_view, self.preview_title_at, self.cut) =
             (Tree::new(root), None, None, None, None, None);
+        self.last_move = None;
         #[cfg(feature = "extras")]
         {
             self.tree_drag = None;

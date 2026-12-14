@@ -40,6 +40,20 @@ impl KeyModifiers {
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
+
+    /// The bits: Shift 1, Ctrl 2, Alt 4, Super 8.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Super and unknown modifiers must never turn into a shortcut.
+    pub const fn supported(self) -> bool {
+        self.0 & !(Self::SHIFT.0 | Self::CONTROL.0 | Self::ALT.0) == 0
+    }
+
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
 }
 
 impl BitOr for KeyModifiers {

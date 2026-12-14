@@ -555,6 +555,11 @@ fn act(app: &mut App, what: &str) -> String {
             pick(app, "A");
             ctrl(app, 'v');
         }
+        "undo" => ctrl(app, 'z'),
+        "duplicate" => {
+            pick(app, "s.md");
+            ctrl(app, 'd');
+        }
         "delete" => {
             pick(app, "d.md");
             press(app, KeyCode::Delete);
@@ -589,10 +594,13 @@ fn each_action_writes_on_a_thread_that_can_change_only_its_folders() {
     fs::create_dir(&bin).unwrap();
     chmod(&bin, 0o700);
     let all = ["", "root", "root/A", "data", "data/Trash", "ext", "ext/deep", "other"];
-    let cases: [(&str, &[Scope]); 6] = [
+    let cases: [(&str, &[Scope]); 8] = [
         ("create", &[("create", "root", &["root", "root/A"], false)]),
         ("rename", &[("rename", "root", &["root", "root/A"], true)]),
         ("move", &[("rename", "root", &["root", "root/A"], true)]),
+        // Ctrl-Z moves m.md back with the thread of a move.
+        ("undo", &[("rename", "root", &["root", "root/A"], true)]),
+        ("duplicate", &[("duplicate", "root", &["root", "root/A"], false)]),
         (
             "delete",
             &[
@@ -632,7 +640,7 @@ fn each_action_writes_on_a_thread_that_can_change_only_its_folders() {
     }
     let root = top.join("root");
     assert!(root.join("new.md").is_file() && root.join("b.rs").is_file() && bin.join("files/d.md").is_file());
-    assert!(root.join("A/m.md").is_file() && !root.join("m.md").exists());
+    assert!(root.join("m.md").is_file() && !root.join("A/m.md").exists() && read(root.join("s copy.md")) == "old\n");
     assert_eq!((read(root.join("s.md")), read(top.join("ext/deep/t.md"))), ("Aold\n".into(), "Aold\n".into()));
 
     // The thread of the keys and the threads that frn uses again have no limit: the next root takes each action.
@@ -681,15 +689,20 @@ fn state(dir: &Path) -> Vec<(PathBuf, [i64; 5], String)> {
 
 #[test]
 fn an_old_kernel_writes_with_no_landlock_and_another_error_stops_each_write() {
-    let actions = ["create", "rename", "move", "delete", "s.md", "link.md"];
+    let actions = ["create", "rename", "move", "duplicate", "delete", "s.md", "link.md"];
     // Linux 5.13 to 5.18, a kernel with no Landlock, and one that has it off.
     for (n, abi) in [Ok(1), Err(libc::ENOSYS), Err(libc::EOPNOTSUPP)].into_iter().enumerate() {
         let (top, mut app) = scopes(&format!("nolock{n}"));
         LANDLOCK.lock().unwrap().push((top.clone(), "abi", abi));
         let (seen, other) = (std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), top.join("other"));
-        for (step, dir) in
-            [("create", "root"), ("rename", "root"), ("trash setup", "root"), ("trash move", "root"), ("save", "")]
-        {
+        for (step, dir) in [
+            ("create", "root"),
+            ("rename", "root"),
+            ("duplicate", "root"),
+            ("trash setup", "root"),
+            ("trash move", "root"),
+            ("save", ""),
+        ] {
             let (seen, other) = (seen.clone(), other.clone());
             on(step, &top.join(dir), move |_| {
                 ready(&other);
@@ -699,10 +712,10 @@ fn an_old_kernel_writes_with_no_landlock_and_another_error_stops_each_write() {
         let said = actions.map(|what| act(&mut app, what));
         let root = top.join("root");
         assert!(root.join("new.md").is_file() && root.join("b.rs").is_file(), "{abi:?}: {said:?}");
-        assert!(root.join("A/m.md").is_file(), "{abi:?}: {said:?}");
+        assert!(root.join("A/m.md").is_file() && root.join("s copy.md").is_file(), "{abi:?}: {said:?}");
         assert!(top.join("data/Trash/files/d.md").is_file() && !root.join("d.md").exists(), "{abi:?}: {said:?}");
         assert_eq!([read(root.join("s.md")), read(top.join("ext/deep/t.md"))], ["Aold\n"; 2], "{abi:?}: {said:?}");
-        assert_eq!(*seen.lock().unwrap(), [[None; 7]; 7], "{abi:?}: no thread has a limit");
+        assert_eq!(*seen.lock().unwrap(), [[None; 7]; 8], "{abi:?}: no thread has a limit");
     }
     if !locks() {
         return;

@@ -1304,11 +1304,10 @@ fn the_help_scrolls_with_the_wheel_copies_a_drag_and_shows_the_most_used_keys_br
     let (save, path) = (y_of("Ctrl-S"), y_of("Ctrl-L"));
     let what = |y: u16| b[(x + 22, y)].fg;
     assert_eq!((b[(x + 2, save)].fg, what(save), what(path)), (TEXT, ui::HALF, DIM));
-    assert_eq!(
-        ui::half(ui::Theme::Ansi),
-        crate::term::Style::new().fg(Color::Reset).add_modifier(Modifier::DIM),
-        "faint"
-    );
+    // A terminal theme gives no color to mix, so the most-used rows take the plain text and the others color 8.
+    let plain = crate::term::Style::new().fg(Color::Reset);
+    assert_eq!((ui::half(ui::Theme::Ansi), ui::half(ui::Theme::Mono)), (plain, plain));
+    assert_eq!(ui::dim_for(ui::Theme::Ansi).0, plain.fg(Color::Ansi(8)), "the other rows are muted");
     // Right and Shift-Right are keys, so they show in the key column.
     let tall = draw_at(&mut app, 200, 80);
     let rename = (1..79).map(|y| row_text(&tall, y, x)).find(|r| r.starts_with("  Right, Shift-Right "));

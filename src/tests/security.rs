@@ -254,7 +254,7 @@ fn external_openers_hardening_and_reaper() {
     assert!(until(&mut app, |a| !a.busy()));
     assert_eq!(opened_count(&canon_a), ok_before + 1, "in-tree symlink launches verified canonical target");
 
-    // Enter on audio passes hardened mpv flags; Enter on video passes omacut with no `--`.
+    // Enter on audio passes hardened mpv flags; Enter on video uses xdg-open, as an image does.
     pick(&mut app, "song.mp3");
     assert!(until(&mut app, |a| !a.busy()));
     press(&mut app, KeyCode::Enter);
@@ -270,7 +270,7 @@ fn external_openers_hardening_and_reaper() {
     assert!(until(&mut app, |a| !a.busy()));
     press(&mut app, KeyCode::Enter);
     assert!(until(&mut app, |a| !a.busy()));
-    assert_eq!(last_opened(&root.join("clip.mp4")), Some(("omacut", &[][..])));
+    assert_eq!(last_opened(&root.join("clip.mp4")), Some(("xdg-open", &[][..])));
 
     // external_command sets CWD to `/` and strips LD_PRELOAD / LD_LIBRARY_PATH / LD_AUDIT.
     use std::os::unix::fs::MetadataExt as _;
@@ -927,19 +927,19 @@ fn path_lookup_keeps_permission_denied_for_a_program_that_cannot_run() {
     let names = ["plain", "folder", "empty", "looped", "closed", "gone", "dangling", "through", "good"];
     let dirs = names.map(|name| root.join(name));
     let [plain, folder, empty, looped, closed, gone, dangling, through, good] = &dirs;
-    for dir in [plain, &folder.join("omacut"), empty, looped, closed, dangling, through, good] {
+    for dir in [plain, &folder.join("omarchy-launch-tui"), empty, looped, closed, dangling, through, good] {
         fs::create_dir_all(dir).unwrap();
     }
-    fs::write(plain.join("omacut"), "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(plain.join("omacut"), fs::Permissions::from_mode(0o644)).unwrap();
-    symlink("omacut", looped.join("omacut")).unwrap();
-    symlink(gone, dangling.join("omacut")).unwrap();
-    symlink(plain.join("omacut/below"), through.join("omacut")).unwrap();
-    symlink("/bin/sh", good.join("omacut")).unwrap();
+    fs::write(plain.join("omarchy-launch-tui"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(plain.join("omarchy-launch-tui"), fs::Permissions::from_mode(0o644)).unwrap();
+    symlink("omarchy-launch-tui", looped.join("omarchy-launch-tui")).unwrap();
+    symlink(gone, dangling.join("omarchy-launch-tui")).unwrap();
+    symlink(plain.join("omarchy-launch-tui/below"), through.join("omarchy-launch-tui")).unwrap();
+    symlink("/bin/sh", good.join("omarchy-launch-tui")).unwrap();
     fs::set_permissions(closed, fs::Permissions::from_mode(0o000)).unwrap();
     // `Ok(false)` is a miss.
     let found = |dirs: &[&PathBuf]| {
-        let mut cmd = Command::new("omacut");
+        let mut cmd = Command::new("omarchy-launch-tui");
         crate::clip::strip_ld_env_from(&mut cmd, [("PATH".into(), std::env::join_paths(dirs).unwrap())]);
         let child = cmd.stdin(Stdio::null()).spawn_found().map_err(|e| e.raw_os_error())?;
         Ok(child.map(|mut child| child.wait().unwrap()).is_some())
@@ -950,14 +950,15 @@ fn path_lookup_keeps_permission_denied_for_a_program_that_cannot_run() {
     assert_eq!(found(&[plain, empty]), denied, "a later folder does not have it");
     assert_eq!(found(&[empty, gone, plain]), denied, "an earlier folder does not have it");
     // Root can search each folder, and this one is empty.
-    let locked = fs::metadata(closed.join("omacut")).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    let locked = fs::metadata(closed.join("omarchy-launch-tui"))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
     assert_eq!(found(&[closed]), if locked { denied } else { Ok(false) }, "a PATH folder of mode 0000");
     assert_eq!(found(&[looped, empty]), Err(Some(libc::ELOOP)), "a symlink loop");
     assert_eq!(found(&[looped, plain]), Err(Some(libc::ELOOP)), "the first error stays");
     assert_eq!(found(&[dangling, empty]), Err(Some(libc::ENOENT)), "a dangling symlink");
     assert_eq!(found(&[empty, through]), Err(Some(libc::ENOTDIR)), "a symlink to a place below a file");
     assert_eq!(found(&[dangling, through, plain, good]), Ok(true), "a later program that can run wins");
-    assert_eq!(found(&[empty, gone, &plain.join("omacut")]), Ok(false), "control: no folder has it");
+    assert_eq!(found(&[empty, gone, &plain.join("omarchy-launch-tui")]), Ok(false), "control: no folder has it");
     fs::set_permissions(closed, fs::Permissions::from_mode(0o700)).unwrap();
     fs::remove_dir_all(&root).unwrap();
 }
@@ -975,10 +976,10 @@ fn xdg_open_runs_only_when_the_launcher_is_not_installed() {
     }
     // A shell with no arguments and an empty stdin ends at once with status 0.
     symlink("/bin/sh", xdg.join("xdg-open")).unwrap();
-    symlink("/bin/sh", good.join("omacut")).unwrap();
-    symlink(root.join("gone"), dangling.join("omacut")).unwrap();
+    symlink("/bin/sh", good.join("omarchy-launch-tui")).unwrap();
+    symlink(root.join("gone"), dangling.join("omarchy-launch-tui")).unwrap();
     for (dir, text, mode) in [(broken, "#!/nonexistent-frn-interp\n", 0o755), (plain, "#!/bin/sh\n", 0o644)] {
-        write_exec(&dir.join("omacut"), text, mode);
+        write_exec(&dir.join("omarchy-launch-tui"), text, mode);
     }
     // The program that ran or the errno, and each program that frn tried.
     let open_with = |opener, dirs: &[&PathBuf]| {
@@ -996,14 +997,26 @@ fn xdg_open_runs_only_when_the_launcher_is_not_installed() {
         });
         (got.map_err(|e| e.raw_os_error()), tried.into_inner())
     };
-    let open = |dirs: &[&PathBuf]| open_with("omacut", dirs);
-    assert_eq!(open(&[good, xdg]), (Ok("omacut"), vec!["omacut"]));
-    assert_eq!(open(&[none, xdg]), (Ok("xdg-open"), vec!["omacut", "xdg-open"]), "not installed");
-    assert_eq!(open(&[broken, xdg]), (Err(Some(libc::ENOENT)), vec!["omacut"]), "its interpreter is missing");
-    assert_eq!(open(&[plain, xdg]), (Err(Some(libc::EACCES)), vec!["omacut"]), "not executable");
-    assert_eq!(open(&[dangling, xdg]), (Err(Some(libc::ENOENT)), vec!["omacut"]), "a dangling symlink");
-    assert_eq!(open(&[dangling, good, xdg]), (Ok("omacut"), vec!["omacut"]), "a later folder has it");
-    assert_eq!(open(&[none]), (Err(Some(libc::ENOENT)), vec!["omacut", "xdg-open"]), "neither is installed");
+    let open = |dirs: &[&PathBuf]| open_with("omarchy-launch-tui", dirs);
+    assert_eq!(open(&[good, xdg]), (Ok("omarchy-launch-tui"), vec!["omarchy-launch-tui"]));
+    assert_eq!(open(&[none, xdg]), (Ok("xdg-open"), vec!["omarchy-launch-tui", "xdg-open"]), "not installed");
+    assert_eq!(
+        open(&[broken, xdg]),
+        (Err(Some(libc::ENOENT)), vec!["omarchy-launch-tui"]),
+        "its interpreter is missing"
+    );
+    assert_eq!(open(&[plain, xdg]), (Err(Some(libc::EACCES)), vec!["omarchy-launch-tui"]), "not executable");
+    assert_eq!(open(&[dangling, xdg]), (Err(Some(libc::ENOENT)), vec!["omarchy-launch-tui"]), "a dangling symlink");
+    assert_eq!(
+        open(&[dangling, good, xdg]),
+        (Ok("omarchy-launch-tui"), vec!["omarchy-launch-tui"]),
+        "a later folder has it"
+    );
+    assert_eq!(
+        open(&[none]),
+        (Err(Some(libc::ENOENT)), vec!["omarchy-launch-tui", "xdg-open"]),
+        "neither is installed"
+    );
     assert_eq!(open_with("xdg-open", &[xdg]), (Ok("xdg-open"), vec!["xdg-open"]));
     assert_eq!(open_with("xdg-open", &[none]), (Err(Some(libc::ENOENT)), vec!["xdg-open"]), "no second try");
     fs::remove_dir_all(&root).unwrap();

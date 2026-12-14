@@ -3569,6 +3569,34 @@ mod size_tests {
     }
 
     #[test]
+    fn a_cut_between_keyboard_requests_still_owes_the_kitty_pop() {
+        let (_master, tty) = pty(80, 24);
+        let code = in_session(&tty, Duration::from_secs(10), |fd| {
+            // SAFETY: getpgrp takes no argument.
+            let shell = unsafe { libc::getpgrp() };
+            let Some(mut child) = job(fd, true, || {
+                // With TOSTOP off the third write (Kitty) succeeds after the handoff. The next write stops.
+                GIVE_SKIP.store(2, Ordering::SeqCst);
+                GIVE_AWAY.store(shell, Ordering::SeqCst);
+                if crate::term::show().is_ok() {
+                    return 4;
+                }
+                // SAFETY: getpgrp takes no argument.
+                hand_back(fd, unsafe { libc::getpgrp() });
+                let owed = || cleanup(Instant::now() + Duration::from_secs(1)).unwrap().modes.kitty_kbd;
+                if !owed() || crate::term::leave().is_err() || owed() {
+                    return 5;
+                }
+                0
+            }) else {
+                return 6;
+            };
+            child.exit_code(Duration::from_secs(5)).unwrap_or(7)
+        });
+        assert_eq!(code, Some(0));
+    }
+
+    #[test]
     fn pty_kitty_kbd_balanced_across_sigcont_and_sigtstp() {
         // Real PTY verification using LiveBackend + UnixInput + job_control:
         // (a) `SIGCONT` while already running + clean `Ctrl-Q` emits exactly 1 push (`\x1b[>3u`) and 1 pop (`\x1b[<u`).
@@ -3647,7 +3675,7 @@ mod size_tests {
                     }
                 };
                 let end = Instant::now() + step;
-                while count_seq(&out, crate::term::KITTY_PUSH) < 1 {
+                while count_seq(&out, crate::term::KEYS_PUSH) < 1 {
                     if Instant::now() > end {
                         return 21;
                     }
@@ -3662,7 +3690,7 @@ mod size_tests {
                     }
                     // Drain stop cleanup bytes so first pop is observed before resume.
                     let end = Instant::now() + step;
-                    while count_seq(&out, crate::term::KITTY_POP) < 1 {
+                    while count_seq(&out, crate::term::KEYS_POP) < 1 {
                         if Instant::now() > end {
                             return 24;
                         }
@@ -3672,7 +3700,7 @@ mod size_tests {
                         return 25;
                     }
                     let end = Instant::now() + step;
-                    while count_seq(&out, crate::term::KITTY_PUSH) < 2 {
+                    while count_seq(&out, crate::term::KEYS_PUSH) < 2 {
                         if Instant::now() > end {
                             return 26;
                         }
@@ -3702,12 +3730,12 @@ mod size_tests {
                 }
                 let drain_end = Instant::now() + Duration::from_millis(500);
                 while Instant::now() < drain_end {
-                    if !read_some(&mut out) && count_seq(&out, crate::term::KITTY_POP) >= want_pairs {
+                    if !read_some(&mut out) && count_seq(&out, crate::term::KEYS_POP) >= want_pairs {
                         break;
                     }
                 }
-                let pushes = count_seq(&out, crate::term::KITTY_PUSH);
-                let pops = count_seq(&out, crate::term::KITTY_POP);
+                let pushes = count_seq(&out, crate::term::KEYS_PUSH);
+                let pops = count_seq(&out, crate::term::KEYS_POP);
                 if pushes != want_pairs {
                     return 60 + pushes as i32;
                 }

@@ -339,12 +339,7 @@ impl App {
     pub(super) fn next_changed(&mut self) {
         let (rows, n) = (&self.tree.rows, self.tree.rows.len());
         let mut path = PathBuf::new();
-        let changed = |i: &usize| {
-            !rows[*i].dir && {
-                rows[*i].path_in(&mut path);
-                self.git.marks.contains_key(&path)
-            }
-        };
+        let changed = |i: &usize| !rows[*i].dir && self.git.marks.contains_key(rows[*i].path_in(&mut path));
         let start = self.tree.sel + usize::from(!self.tree.root_selected);
         let from_root = std::mem::take(&mut self.tree.root_selected);
         let Some(i) = (0..n).map(|d| (start + d) % n).find(changed) else {

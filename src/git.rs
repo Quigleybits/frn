@@ -2338,11 +2338,11 @@ pub fn parse(top: &Path, out: &[u8]) -> (Marks, Head, HashSet<PathBuf>) {
         if let Some(path) = path.map(|p| top.join(os_path(p))) {
             // Only the first record can add a deletion. Any live record rules it out for good.
             if missing {
-                if !marks.contains_key(&path) {
+                if !marks.contains_key(path.as_path()) {
                     dead.insert(path.clone());
                 }
             } else if !dead.is_empty() {
-                dead.remove(&path);
+                dead.remove(path.as_path());
             }
             marks.insert(path, mark);
         }

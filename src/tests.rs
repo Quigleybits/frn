@@ -34,6 +34,7 @@ mod git_proc;
 mod git_view;
 #[cfg(feature = "git-write")]
 mod git_write;
+mod keys;
 mod limits_identity;
 mod parity;
 mod project_search;
@@ -44,6 +45,7 @@ mod signals;
 mod slow_io;
 mod trash;
 mod tree_alias;
+mod tree_copy;
 mod tree_filter;
 mod tree_move;
 mod ui_misc;
