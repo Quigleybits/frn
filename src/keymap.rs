@@ -402,6 +402,16 @@ impl KeyMap {
         s.push(b'\n');
         String::from_utf8(s).unwrap_or_default()
     }
+
+    /// The first key of F1 help as F1 shows it: F1, else the first key of a `help` rule. None after `help = none`.
+    #[inline(never)]
+    pub(crate) fn help_key(&self) -> Option<String> {
+        // Only a help rule gives help a row with a target, and its first row is its first live key or `none`.
+        let c = self.binds.iter().find(|b| b.1 == Help as u8 && b.2 != 0).map_or(pack(f(1), 0), |b| b.0);
+        let mut s = Vec::new();
+        (c != NONE).then(|| show(c, &mut s))?;
+        String::from_utf8(s).ok()
+    }
 }
 
 const MOD_NAMES: &[(u8, &[u8])] = &[(C, b"Ctrl-"), (M, b"Alt-"), (S, b"Shift-")];

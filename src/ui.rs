@@ -641,6 +641,8 @@ const HELP_CORE_BOT: &str = concat!(
     "S, D, Esc\tunsaved edits: save, discard, cancel\n",
     "S, D, Esc\tchanged on disk: save over it, reload, cancel\n",
     "Enter, Esc\tdelete: move it, cancel\n",
+    "\n",
+    "~/.config/frn/keys\tcustom keys (edit directly or ask your agent — see README / llms.txt)\n",
 );
 #[cfg(feature = "extras")]
 const HELP_MOUSE: &str = concat!(
@@ -1613,7 +1615,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             }
         }
     }
-    if status.is_empty() && ask.is_none() {
+    let bare = status.is_empty();
+    if bare && ask.is_none() {
         push_lit(&mut status, "F1 keys · Ctrl-S save · Ctrl-Q quit", p.dim);
     }
     let mut sx = inner.x;
@@ -1621,7 +1624,17 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         sx = buf.put_str(sx, status_y, status_max, s, *style);
     }
     // A prompt takes the whole bottom row, and a long name is cut first, so its keys show.
-    let Some((before, name, after, color)) = ask else { return };
+    let Some((before, name, after, color)) = ask else {
+        // The help key goes at the right end, two cells clear of the status, and gives way to it.
+        if let Some(k) = app.keymap.help_key().filter(|_| !bare && app.help.is_none()) {
+            let label = format!("Keys: {k}");
+            let w = label.len() as u16;
+            if sx.saturating_add(2).saturating_add(w) <= status_max {
+                buf.put_str(status_max - w, status_y, status_max, &label, p.dim);
+            }
+        }
+        return;
+    };
     let py = area.height.saturating_sub(1);
     let name = fit(&name, usize::from(area.width).saturating_sub(before.len() + str_width(&after)));
     // In a very narrow window the start goes too, so the keys at the end still show.

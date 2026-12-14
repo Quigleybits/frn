@@ -617,3 +617,72 @@ fn tree_undo_and_duplicate_take_user_keys_and_ctrl_z_still_undoes_text() {
     assert_eq!(lines(&app)[0], "foo bar baz");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// The bottom row of an 8-row screen `w` columns wide.
+fn bottom(app: &mut App, w: u16) -> String {
+    screen_row(&draw_at(app, w, 8), 7)
+}
+
+#[test]
+fn the_help_key_shows_dim_at_the_right_end_and_gives_way_to_the_status() {
+    let (root, mut app) = editing("keys-hint");
+    let t = draw_at(&mut app, 80, 8);
+    let row = screen_row(&t, 7);
+    assert!(row.contains("a.rs  ln 1, col 5") && row.ends_with("  Keys: F1"), "{row:?}");
+    let b = t.backend().buffer();
+    let style = |x: u16, y: u16| (b[(x, y)].fg, b[(x, y)].modifier);
+    assert!((72..80).all(|x| style(x, 7) == style(79, 0)), "the hint has the style of the version");
+    // At each width the status row is the one with no hint, or that row with the hint two cells after its text.
+    let (mut shown, mut hidden) = (0, 0);
+    for w in 30..=80 {
+        app.keymap = KeyMap::parse(b"help = none\n");
+        let plain = bottom(&mut app, w);
+        app.keymap = KeyMap::default();
+        let row = bottom(&mut app, w);
+        assert!(plain.contains("a.rs") && !plain.contains("Keys:"), "{plain:?}");
+        if row == plain {
+            hidden += 1;
+        } else {
+            assert_eq!(row.strip_suffix("  Keys: F1"), plain.strip_suffix(&" ".repeat(10)), "{w}: {row:?}");
+            shown += 1;
+        }
+    }
+    assert!(shown > 0 && hidden > 0, "{shown} {hidden}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_hint_names_the_first_live_help_key_and_hides_under_help_find_prompts_and_no_file() {
+    let (root, mut app) = editing("keys-hint-rules");
+    let cases: [(&[u8], Option<&str>); 4] = [
+        (b"help = f2, alt+h\n", Some("  Keys: F2")),
+        (b"help = alt+h\n", Some("  Keys: Alt-H")),
+        (b"help = f2, f3\nsave = f2\n", Some("  Keys: F3")),
+        (b"help = none\n", None),
+    ];
+    for (rules, hint) in cases {
+        app.keymap = KeyMap::parse(rules);
+        let row = bottom(&mut app, 80);
+        assert!(hint.map_or(!row.contains("Keys:"), |h| row.ends_with(h)), "{row:?}");
+    }
+    app.keymap = KeyMap::default();
+    press(&mut app, KeyCode::F(1));
+    let t = draw_at(&mut app, 140, 200);
+    let screen: Vec<String> = (0..200).map(|y| screen_row(&t, y)).collect();
+    assert!(screen.iter().any(|r| r.contains("~/.config/frn/keys  custom keys (edit directly or ask your agent")));
+    assert!(!screen[199].contains("Keys:"), "{:?}", screen[199]);
+    press(&mut app, KeyCode::Esc);
+    ctrl(&mut app, 'f');
+    assert!(app.seek.is_some() && !bottom(&mut app, 80).contains("Keys:"));
+    press(&mut app, KeyCode::Esc);
+    type_text(&mut app, "x");
+    ctrl(&mut app, 'q');
+    assert!(app.prompt.is_some() && !bottom(&mut app, 80).contains("Keys:"));
+    // With no file, the row keeps its one start hint.
+    let mut app = App::new(root.clone());
+    assert!(until(&mut app, |a| !a.busy()));
+    let row = bottom(&mut app, 80);
+    assert!(row.contains("F1 keys · Ctrl-S save · Ctrl-Q quit") && row.matches("F1").count() == 1, "{row:?}");
+    assert!(!row.contains("Keys:"), "{row:?}");
+    let _ = fs::remove_dir_all(&root);
+}

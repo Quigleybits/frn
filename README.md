@@ -47,7 +47,7 @@ Kernel notes: `frn0` needs Linux `5.19+` (Landlock ABI 2) to save, create, renam
 **Pre-built Linux binary (GitHub Releases):**
 
 ```sh
-ver=0.1.4
+ver=0.1.5
 base="https://github.com/Quigleybits/frn/releases/download/v$ver"
 tgz="frn-v$ver-x86_64-linux-gnu.tar.gz"
 curl -fsSLO "$base/$tgz"
@@ -180,7 +180,7 @@ target/release/frn [PATH | FILE[:LINE[:COL]]]
   directPushUrl = ssh://git@github.com/owner/repo.git
 ```
 
-- **Your own keys (optional):** `frn` needs no config. To change keys, write rules to `~/.config/frn/keys` (or `$XDG_CONFIG_HOME/frn/keys`), one `action = key[, key]` per line, or `action = none` to take an action's keys away. A rule replaces the built-in shortcuts for its action. `Ctrl-Q` stays bound to quit, and help lists your keys first. This example gives the editor the `Ctrl-Left`/`Right` word motion of most editors and moves the pane focus to `Alt-T`/`E`:
+- **Your own keys (optional):** `frn` needs no config. To change keys, write rules to `~/.config/frn/keys` (or `$XDG_CONFIG_HOME/frn/keys`), one `action = key[, key]` per line, or `action = none` to take an action's keys away. A rule replaces the built-in shortcuts for its action. `Ctrl-Q` stays bound to quit, and help lists your keys first. Edit the file directly, or point your coding agent at this README or [`llms.txt`](llms.txt) and ask it to write the file for you. This example gives the editor the `Ctrl-Left`/`Right` word motion of most editors and moves the pane focus to `Alt-T`/`E`:
 
 ```ini
 word_left = ctrl+left

@@ -1249,10 +1249,10 @@ fn the_help_wraps_long_rows_in_a_narrow_pane() {
     let root = fixture("helpwrap");
     let mut app = App::new(root.clone());
     press(&mut app, KeyCode::F(1));
-    // Help, including F7/F8 and project search, takes more than 200 rows at this width.
-    let terminal = draw_at(&mut app, 80, 220);
+    // Help, including F7/F8 and project search, takes more than 220 rows at this width.
+    let terminal = draw_at(&mut app, 80, 240);
     let b = terminal.backend().buffer();
-    let text: String = (1..219).map(|y| (31..80).map(|x| b[(x, y)].symbol()).collect::<String>() + " ").collect();
+    let text: String = (1..239).map(|y| (31..80).map(|x| b[(x, y)].symbol()).collect::<String>() + " ").collect();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let new = [
         "the parent folder the root",
@@ -1261,6 +1261,7 @@ fn the_help_wraps_long_rows_in_a_narrow_pane() {
         "to line:column",
         "256",
         "Ctrl-Shift-F, Alt-/",
+        "~/.config/frn/keys custom keys (edit directly or ask your agent — see README / llms.txt)",
     ];
     for want in [
         "or a folder if the name ends in /",

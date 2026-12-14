@@ -36,6 +36,13 @@
 - `Enter` on a video or image opens it with `xdg-open`; on audio, in `mpv` in a terminal
 - `F1` / `Alt-H` — in-app keybindings; `Ctrl-Q` — quit
 
+## Custom keys (~/.config/frn/keys)
+- Zero config by default. Optional file: `$XDG_CONFIG_HOME/frn/keys` (absolute path), else `~/.config/frn/keys`. frn never creates it and never reads one from the working or opened folder. It must be a regular file the user owns with no group/other write permission, on a path with no symlinks.
+- One rule per line: `action = key[, key]`, or `action = none` to take an action's keys away. `#` starts a comment line. A rule replaces all built-in keys of its action. `Ctrl-Q` stays bound to quit. Limits: `16 KiB` and `128` rules. A bad line changes nothing, a bad file leaves all built-in keys, and frn shows one `keys: ...` notice.
+- Chord: optional `ctrl`, `alt`, `shift` joined with `+` or `-`, then a letter, digit or sign, `f1`–`f12`, or a named key: `left`, `right`, `up`, `down`, `home`, `end`, `pgup`/`pageup`, `pgdn`/`pagedown`, `tab`, `enter`/`return`, `delete`/`del`, `insert`/`ins`, `esc`/`escape`, `backspace`/`bs`, `space`, `plus`, `minus`, `comma` (any case). Printable keys need `ctrl` or `alt`; `super` and `alt+[` are refused. Example: `word_left = ctrl+left`, `focus_tree = alt+t`, `help = f2`.
+- `F1` help lists the user's keys first, and the bottom-right `Keys:` hint shows the first `help` key (hidden after `help = none`).
+- Actions (38, some only in builds with git, desktop or extras): `quit`, `help`, `save`, `path_bar`, `focus_tree`, `focus_editor`, `find`, `goto_line`, `prev_file`, `project_search`, `open_external`, `copy_ref`, `next_changed`, `follow`, `changed_only`, `diff`, `log`, `commit`, `stage`, `unstage`, `push`, `next_hunk`, `prev_hunk`, `tree_root_up`, `new_item`, `rename`, `trash`, `move_cut`, `move_paste`, `copy_path`, `tree_undo`, `duplicate`, `word_left`, `word_right`, `undo`, `redo`, `delete_word_back`, `delete_word_fwd`.
+
 ## Docs
 - README: https://github.com/Quigleybits/frn/blob/main/README.md
 - Security model: https://github.com/Quigleybits/frn/blob/main/docs/security.md
