@@ -522,7 +522,7 @@ fn scopes(name: &str) -> (PathBuf, App) {
         fs::create_dir(top.join(dir)).unwrap();
         chmod(&top.join(dir), 0o755);
     }
-    for file in ["root/a.rs", "root/d.md", "root/s.md", "ext/deep/t.md"] {
+    for file in ["root/a.rs", "root/d.md", "root/m.md", "root/s.md", "ext/deep/t.md"] {
         fs::write(top.join(file), "old\n").unwrap();
     }
     symlink(top.join("ext/deep/t.md"), top.join("root/link.md")).unwrap();
@@ -548,6 +548,12 @@ fn act(app: &mut App, what: &str) -> String {
             ctrl(app, 'a');
             type_text(app, "b.rs");
             press(app, KeyCode::Enter);
+        }
+        "move" => {
+            pick(app, "m.md");
+            ctrl(app, 'x');
+            pick(app, "A");
+            ctrl(app, 'v');
         }
         "delete" => {
             pick(app, "d.md");
@@ -577,14 +583,16 @@ type Scope = (&'static str, &'static str, &'static [&'static str], bool);
 #[test]
 fn each_action_writes_on_a_thread_that_can_change_only_its_folders() {
     let Ok(abi @ 2..) = abi() else { return eprintln!("no Landlock ABI 2: the test does not apply") };
+    eprintln!("Checking write scopes with Landlock ABI {abi}");
     let (top, mut app) = scopes("scopes");
     let bin = top.join("data/Trash");
     fs::create_dir(&bin).unwrap();
     chmod(&bin, 0o700);
     let all = ["", "root", "root/A", "data", "data/Trash", "ext", "ext/deep", "other"];
-    let cases: [(&str, &[Scope]); 5] = [
+    let cases: [(&str, &[Scope]); 6] = [
         ("create", &[("create", "root", &["root", "root/A"], false)]),
         ("rename", &[("rename", "root", &["root", "root/A"], true)]),
+        ("move", &[("rename", "root", &["root", "root/A"], true)]),
         (
             "delete",
             &[
@@ -624,6 +632,7 @@ fn each_action_writes_on_a_thread_that_can_change_only_its_folders() {
     }
     let root = top.join("root");
     assert!(root.join("new.md").is_file() && root.join("b.rs").is_file() && bin.join("files/d.md").is_file());
+    assert!(root.join("A/m.md").is_file() && !root.join("m.md").exists());
     assert_eq!((read(root.join("s.md")), read(top.join("ext/deep/t.md"))), ("Aold\n".into(), "Aold\n".into()));
 
     // The thread of the keys and the threads that frn uses again have no limit: the next root takes each action.
@@ -672,7 +681,7 @@ fn state(dir: &Path) -> Vec<(PathBuf, [i64; 5], String)> {
 
 #[test]
 fn an_old_kernel_writes_with_no_landlock_and_another_error_stops_each_write() {
-    let actions = ["create", "rename", "delete", "s.md", "link.md"];
+    let actions = ["create", "rename", "move", "delete", "s.md", "link.md"];
     // Linux 5.13 to 5.18, a kernel with no Landlock, and one that has it off.
     for (n, abi) in [Ok(1), Err(libc::ENOSYS), Err(libc::EOPNOTSUPP)].into_iter().enumerate() {
         let (top, mut app) = scopes(&format!("nolock{n}"));
@@ -690,9 +699,10 @@ fn an_old_kernel_writes_with_no_landlock_and_another_error_stops_each_write() {
         let said = actions.map(|what| act(&mut app, what));
         let root = top.join("root");
         assert!(root.join("new.md").is_file() && root.join("b.rs").is_file(), "{abi:?}: {said:?}");
+        assert!(root.join("A/m.md").is_file(), "{abi:?}: {said:?}");
         assert!(top.join("data/Trash/files/d.md").is_file() && !root.join("d.md").exists(), "{abi:?}: {said:?}");
         assert_eq!([read(root.join("s.md")), read(top.join("ext/deep/t.md"))], ["Aold\n"; 2], "{abi:?}: {said:?}");
-        assert_eq!(*seen.lock().unwrap(), [[None; 7]; 6], "{abi:?}: no thread has a limit");
+        assert_eq!(*seen.lock().unwrap(), [[None; 7]; 7], "{abi:?}: no thread has a limit");
     }
     if !locks() {
         return;

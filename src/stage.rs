@@ -4,11 +4,12 @@ use crate::git::{Gut, stdin_of};
 use crate::spawn::Output;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 use std::path::Path;
 #[cfg(feature = "git-write")]
 use std::path::PathBuf;
+use std::rc::Rc;
 
 /// A git run: its arguments, paths and stdin, and its output (the Read class) or none (the Write class).
 pub type Run<'a, T = Output> = &'a dyn Fn(&[&str], &[&OsStr], Option<File>) -> Result<T, String>;
@@ -19,7 +20,9 @@ pub type Key = (Vec<u8>, Vec<u8>);
 #[cfg(feature = "git-write")]
 pub type Act = (PathBuf, char, u8, usize, Option<Key>);
 /// A side of the diff when present: its mode and its text.
-type Side = Option<(String, Vec<u8>)>;
+/// A mode-only change has two modes but needs just one copy of the blob.
+type Blob = (String, Rc<Vec<u8>>);
+type Side = Option<Blob>;
 const EMPTY: [&str; 2] =
     ["e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"];
 
@@ -37,17 +40,24 @@ pub struct Snap {
 /// Opens `raw` beneath the pinned `top` directory handle without following symlinks or escaping `top`.
 fn open_beneath(top: &File, raw: &OsStr, flags: libc::c_int) -> std::io::Result<Option<File>> {
     let c = std::ffi::CString::new(raw.as_bytes()).map_err(std::io::Error::other)?;
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (flags | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
-    // SAFETY: `top` is a valid directory handle and `c` / `how` remain live for the syscall.
-    let fd = unsafe { libc::syscall(libc::SYS_openat2, top.as_raw_fd(), c.as_ptr(), &how, size_of_val(&how)) };
-    if fd >= 0 {
-        // SAFETY: `openat2` returned a newly opened descriptor owned exclusively here.
-        return Ok(Some(unsafe { File::from_raw_fd(fd as i32) }));
+    let resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    match crate::fsio::openat2_raw(top.as_raw_fd(), &c, (flags | libc::O_CLOEXEC) as u64, resolve) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    let err = std::io::Error::last_os_error();
-    if err.kind() == std::io::ErrorKind::NotFound { Ok(None) } else { Err(err) }
+}
+
+/// Complete a cached diff command with the exact revision (unless unborn) and
+/// an option terminator before any paths.
+pub fn diff_args<'a>(flags: &[&'a str], head: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(flags.len() + 3);
+    args.extend_from_slice(flags);
+    if let Some(oid) = head {
+        args.extend(["--end-of-options", oid]);
+    }
+    args.push("--");
+    args
 }
 
 /// The snapshot of `raw` in `mode` (0 index → disk, 1 HEAD → index, 2 HEAD → disk), with the side texts when `text`.
@@ -55,8 +65,7 @@ pub fn snap(run: Run, top: &Path, raw: &OsStr, mode: u8, text: bool) -> Result<S
     let failed = || "no diff: git failed or took over 10 seconds".to_string();
     let call = |a: &[&str], p: &[&OsStr], i| run(a, p, i).ok().filter(|o| o.status.success()).map(|o| o.stdout);
     let head = call(&["rev-parse", "--verify", "-q", "HEAD"], &[], None).unwrap_or_default();
-    let (head, end) = (String::from_utf8_lossy(head.trim_ascii_end()).into_owned(), "--end-of-options");
-    let rev = if head.is_empty() { vec![] } else { vec![end, head.as_str()] };
+    let (head, end) = (crate::git::text(head.trim_ascii_end()), "--end-of-options");
     let tree = if head.is_empty() {
         Some(vec![])
     } else {
@@ -64,20 +73,14 @@ pub fn snap(run: Run, top: &Path, raw: &OsStr, mode: u8, text: bool) -> Result<S
     };
     let index = call(&["ls-files", "--stage", "-v", "-z", "--"], &[raw], None).ok_or_else(failed)?;
     let tree = tree.ok_or_else(failed)?;
-    let (h, i) = (pick_record(&tree, raw, 0), pick_record(&index, raw, 1));
-    // Only a stage-0 record is staged content: a conflict or malformed index record has no view and no stage key.
-    let stage = pick_record(&index, raw, 3);
-    let stage_ok = match (&i, &stage) {
-        (None, None) => true,
-        (Some(_), Some((s, _))) => s == "0",
-        _ => false,
-    };
-    stage_ok.then_some(()).ok_or("frn does not stage a file with a conflict")?;
+    let h = pick_record(&tree, raw, false)?;
+    let i = pick_record(&index, raw, true)?;
     // Intent-to-add gives no exact record without a HEAD entry and `D` with one.
-    let intent = match &i {
-        Some(i) if EMPTY.contains(&&*i.1) => {
+    let intent = match i {
+        Some((_, oid)) if EMPTY.contains(&oid) => {
             let args = ["diff", "--cached", "--name-status", "-z", "--no-renames", "--ita-invisible-in-index"];
-            let out = call(&[&args[..], &rev, &["--"]].concat(), &[raw], None).ok_or_else(failed)?;
+            let args = diff_args(&args, (!head.is_empty()).then_some(head.as_str()));
+            let out = call(&args, &[raw], None).ok_or_else(failed)?;
             if h.is_some() { out.starts_with(b"D\0") } else { out.is_empty() }
         }
         _ => false,
@@ -119,27 +122,28 @@ pub fn snap(run: Run, top: &Path, raw: &OsStr, mode: u8, text: bool) -> Result<S
     let trust = call(&["config", "--get", "--type=bool", "--default=true", "core.fileMode"], &[], None);
     let mode_of = match trust.ok_or_else(failed)? == b"true\n" {
         true => ["100644", "100755"][usize::from(exec)],
-        false => i.as_ref().map_or("100644", |i| &i.0),
+        false => i.map_or("100644", |(mode, _)| mode),
     };
-    let blob = |(m, oid): &(String, String)| -> Result<(String, Vec<u8>), String> {
+    let blob = |(m, oid): (&str, &str)| -> Result<Blob, String> {
         let got = if text {
             call(&["cat-file", "--filters"], &[at.as_os_str(), end.as_ref(), oid.as_ref()], None)
         } else {
             Some(vec![])
         };
-        Ok((m.clone(), got.ok_or_else(failed)?))
+        Ok((m.to_owned(), Rc::new(got.ok_or_else(failed)?)))
     };
-    let on_disk = meta.as_ref().map(|_| (mode_of.to_string(), bytes.clone()));
+    let disk = crate::fsio::digest(&bytes);
+    let on_disk = meta.as_ref().map(|_| (mode_of.to_string(), Rc::new(bytes)));
     let sides = match mode {
-        0 => [i.as_ref().map(blob).transpose()?, on_disk],
-        1 => match (h.as_ref(), i.as_ref()) {
+        0 => [i.map(blob).transpose()?, on_disk],
+        1 => match (h, i) {
             (Some(ha), Some(ib)) if ha.1 == ib.1 => {
-                let b = blob(ha)?;
-                [Some(b.clone()), Some((ib.0.clone(), b.1))]
+                let (mode, bytes) = blob(ha)?;
+                [Some((mode, Rc::clone(&bytes))), Some((ib.0.to_owned(), bytes))]
             }
-            _ => [h.as_ref().map(blob).transpose()?, i.as_ref().map(blob).transpose()?],
+            _ => [h.map(blob).transpose()?, i.map(blob).transpose()?],
         },
-        _ => [h.as_ref().map(blob).transpose()?, on_disk],
+        _ => [h.map(blob).transpose()?, on_disk],
     };
     let key = (
         [head.as_bytes(), &tree, &index, &[u8::from(intent)]].join(&0),
@@ -147,20 +151,31 @@ pub fn snap(run: Run, top: &Path, raw: &OsStr, mode: u8, text: bool) -> Result<S
     );
     // with HEAD ≠ index, only the status of git decides index ≠ disk for two present files (Read class).
     // Status refreshes in memory only; a git diff would rewrite the index of a stat-dirty file under frn's reads.
-    let probe = ["-c", "core.filemode=false", "-c", "core.safecrlf=false", "status", "--porcelain=v2", "-z"];
-    let differs = || match run(&[&probe[..], &["--no-renames", "--untracked-files=no", "--"]].concat(), &[raw], None) {
+    let probe = [
+        "-c",
+        "core.filemode=false",
+        "-c",
+        "core.safecrlf=false",
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--no-renames",
+        "--untracked-files=no",
+        "--",
+    ];
+    let differs = || match run(&probe, &[raw], None) {
         Ok(o) if o.stderr.split(|&b| b == b'\n').any(|l| l.starts_with(b"error:")) => Err(String::new()),
         // The worktree letter of the `1` record: a `# stash` header can come first (status.showStash).
         Ok(o) if o.status.success() => {
-            Ok(o.stdout.split(|&b| b == 0).any(|r| r.starts_with(b"1 ") && r.get(3).is_some_and(|&b| b != b'.')))
+            Ok(crate::git::nul_fields(&o.stdout).any(|r| r.starts_with(b"1 ") && r.get(3).is_some_and(|&b| b != b'.')))
         }
         _ => Err(String::new()),
     };
-    let mixed = match (h.map(|h| h.1) != i.as_ref().map(|i| i.1.clone()), i.is_some(), meta.is_some()) {
+    let mixed = match (h.map(|h| h.1) != i.map(|i| i.1), i.is_some(), meta.is_some()) {
         (true, true, true) if !text => differs().map_err(|_| "git cannot compare the index and the disk".into()),
         (staged, index, disk) => Ok(staged && index != disk),
     };
-    Ok(Snap { key, sides, disk: crate::fsio::digest(&bytes[..]), unborn: head.is_empty(), mixed })
+    Ok(Snap { key, sides, disk, unborn: head.is_empty(), mixed })
 }
 
 /// The Alt-D rows of `raw` in `mode`: a header row for a presence or mode change, then the hunks. A file with no
@@ -181,14 +196,12 @@ pub fn view(run: Run, top: &Path, raw: &OsStr, mode: u8, cancelled: &dyn Fn() ->
         _ => None,
     };
     let (a, b) = (old.as_ref().map_or(&[][..], |s| &s.1[..]), new.as_ref().map_or(&[][..], |s| &s.1[..]));
-    let hunks = crate::diff::rows(a, b, cancelled);
-    let note = note.or_else(|| hunks.is_none().then(|| "no diff: a side is not text or passes the diff caps".into()));
-    let mut rows = Vec::new();
-    for h in head.into_iter().chain(note) {
-        rows.push(('#', None, None, h));
-    }
-    if let Some(hunks) = hunks {
-        rows.extend(hunks);
+    let (mut rows, note) = match crate::diff::rows(a, b, cancelled) {
+        Some(rows) => (rows, note),
+        None => (Vec::new(), note.or_else(|| Some("no diff: a side is not text or passes the diff caps".into()))),
+    };
+    for header in note.into_iter().chain(head) {
+        rows.insert(0, ('#', None, None, header));
     }
     (!cancelled()).then_some(Gut::Rows(rows, s.disk, s.key))
 }
@@ -215,41 +228,55 @@ pub fn job(run: Run, write: Run<()>, top: &Path, act: Act) -> Result<String, Str
             .map(|_| if key == 'S' { "staged the file" } else { "unstaged the file" }.into());
     }
     let [Some(old), Some(new)] = &now.sides else { return Err("the file is new or gone: use S or U".into()) };
-    let attrs = run(&["check-attr", "-z", "ident", "working-tree-encoding", "filter", "--"], &[raw], None)?;
-    let set = attrs.stdout.split(|&b| b == 0).skip(2).step_by(3).any(|v| v != b"unspecified" && v != b"unset");
-    if set || !attrs.status.success() || old.1.contains(&b'\r') || new.1.contains(&b'\r') {
+    let query = ["check-attr", "-z", "ident", "working-tree-encoding", "filter", "--"];
+    let attrs = run(&query, &[raw], None)?;
+    if !attrs.status.success() {
+        return Err(crate::commit::why(&attrs));
+    }
+    let set = crate::commit::attributes_set(&attrs.stdout, &[raw], &query[2..5])?;
+    if set || old.1.contains(&b'\r') || new.1.contains(&b'\r') {
         return Err("line endings convert here: stage the file".into());
     }
-    let edits = crate::diff::edits(&old.1, &new.1).unwrap_or_default();
-    let edit = *edits.get(act.3.wrapping_sub(1)).ok_or("changed: diff refreshed")?;
     let args = ["-c", "apply.ignoreWhitespace=no", "apply", "--cached", "--whitespace=nowarn", "--reverse"];
-    let input = stdin_of(&patch(raw.as_bytes(), &old.1, &new.1, edit, key == 's'))?;
+    let bytes = patch(raw.as_bytes(), &old.1, &new.1, act.3, key == 's').ok_or("changed: diff refreshed")?;
+    let input = stdin_of(&bytes)?;
+    drop(bytes);
     write(&args[..5 + usize::from(key == 'u')], &[], Some(input))?;
     Ok(if key == 's' { "staged the hunk" } else { "unstaged the hunk" }.into())
 }
 
-/// One unified patch of the hunk `edit` of `old` → `new` at `raw`, with a record of context on each side where
-/// there is one. Both starts are the index offset: the old start for `s` (`at_old`), else the new start.
+/// One unified patch of the 1-based hunk of `old` → `new`, with one record of context on each side where possible.
+/// Both starts are the index offset: the old start for `s` (`at_old`), else the new start.
 #[cfg(feature = "git-write")]
-pub fn patch(raw: &[u8], old: &[u8], new: &[u8], (a0, a1, b0, b1): crate::diff::Edit, at_old: bool) -> Vec<u8> {
-    let a: Vec<&[u8]> = old.split_inclusive(|&b| b == b'\n').collect();
-    let b: Vec<&[u8]> = new.split_inclusive(|&b| b == b'\n').collect();
+pub fn patch(raw: &[u8], old: &[u8], new: &[u8], hunk: usize, at_old: bool) -> Option<Vec<u8>> {
+    let crate::diff::Changes { old: a, new: b, edits } = crate::diff::align(old, new, &|| false)?;
+    let &(a0, a1, b0, b1) = edits.get(hunk.checked_sub(1)?)?;
     let (pre, post) = (usize::from(a0 > 0), usize::from(a1 < a.len()));
     let (oc, nc) = (a1 - a0 + pre + post, b1 - b0 + pre + post);
     let at = if at_old { a0 - pre + usize::from(oc > 0) } else { b0 - pre + usize::from(nc > 0) };
-    let quote = |&c: &u8| match c {
-        b'"' | b'\\' => format!("\\{}", c as char),
-        0x20..=0x7e => (c as char).to_string(),
-        _ => format!("\\{c:03o}"),
-    };
-    let name: String = raw.iter().map(quote).collect();
-    let mut p = format!("diff --git \"a/{name}\" \"b/{name}\"\n--- \"a/{name}\"\n+++ \"b/{name}\"\n").into_bytes();
-    p.extend(format!("@@ -{at},{oc} +{at},{nc} @@\n").bytes());
-    let mut emit = |sign: u8, slice: &[&[u8]]| {
+    let mut name = String::with_capacity(raw.len());
+    for &c in raw {
+        if matches!(c, b'"' | b'\\') {
+            name.push('\\');
+        }
+        if (0x20..=0x7e).contains(&c) {
+            name.push(char::from(c));
+        } else {
+            name.push('\\');
+            for shift in [6, 3, 0] {
+                name.push(char::from(b'0' + ((c >> shift) & 7)));
+            }
+        }
+    }
+    let mut p = format!(
+        "diff --git \"a/{name}\" \"b/{name}\"\n--- \"a/{name}\"\n+++ \"b/{name}\"\n@@ -{at},{oc} +{at},{nc} @@\n"
+    )
+    .into_bytes();
+    let mut emit = |sign: u8, slice: &[&str]| {
         for r in slice {
             p.push(sign);
-            p.extend_from_slice(r);
-            if !r.ends_with(b"\n") {
+            p.extend_from_slice(r.as_bytes());
+            if !r.ends_with('\n') {
                 p.extend(b"\n\\ No newline at end of file\n");
             }
         }
@@ -258,21 +285,34 @@ pub fn patch(raw: &[u8], old: &[u8], new: &[u8], (a0, a1, b0, b1): crate::diff::
     emit(b'-', &a[a0..a1]);
     emit(b'+', &b[b0..b1]);
     emit(b' ', &a[a1..a1 + post]);
-    p
+    Some(p)
 }
 
-/// The field at `m` and the OID (field 2) of the NUL-terminated `ls-tree` or `ls-files --stage -v` record for `raw`.
-/// Returns `None` without panicking if the record has fewer fields than needed.
-fn pick_record(out: &[u8], raw: &OsStr, m: usize) -> Option<(String, String)> {
-    out.split(|&b| b == 0).find_map(|r| {
-        let (meta, path) = r.split_at(r.iter().position(|&b| b == b'\t')?);
-        if path[1..] != *raw.as_bytes() {
-            return None;
+/// Borrow the mode and object ID of the exact path in `ls-tree` or `ls-files --stage -v`.
+/// An index entry is usable only at stage zero. Never pair fields from different records.
+fn pick_record<'a>(out: &'a [u8], raw: &OsStr, index: bool) -> Result<Option<(&'a str, &'a str)>, &'static str> {
+    const INVALID: &str = "git gave a file record that frn cannot read";
+    if out.is_empty() {
+        return Ok(None);
+    }
+    for record in crate::git::nul_fields(out.strip_suffix(b"\0").ok_or(INVALID)?) {
+        let (meta, path) = record.split_at(record.iter().position(|&b| b == b'\t').ok_or(INVALID)?);
+        if &path[1..] != raw.as_bytes() {
+            continue;
         }
-        let lossy = String::from_utf8_lossy(meta);
-        let f: Vec<&str> = lossy.split(' ').collect();
-        f.get(m).zip(f.get(2)).map(|(&field, &oid)| (field.to_owned(), oid.to_owned()))
-    })
+        let mut fields = std::str::from_utf8(meta).map_err(|_| INVALID)?.split(' ');
+        let first = fields.next().ok_or(INVALID)?;
+        let second = fields.next().ok_or(INVALID)?;
+        let oid = fields.next().ok_or(INVALID)?;
+        if index && fields.next() != Some("0") {
+            return Err("frn does not stage a file with a conflict");
+        }
+        if first.is_empty() || second.is_empty() || oid.is_empty() || fields.next().is_some() {
+            return Err(INVALID);
+        }
+        return Ok(Some((if index { second } else { first }, oid)));
+    }
+    Ok(None)
 }
 
 #[cfg(all(test, feature = "git-write"))]
@@ -283,9 +323,12 @@ mod tests {
     fn malformed_three_field_index_record_does_not_panic_and_fails_closed() {
         let raw = OsStr::new("a.rs");
         let malformed = b"H 100644 deadbeef\ta.rs\0";
-        assert_eq!(pick_record(malformed, raw, 1), Some(("100644".into(), "deadbeef".into())));
-        assert_eq!(pick_record(malformed, raw, 3), None);
-        assert_eq!(pick_record(b"H 100644\ta.rs\0", raw, 1), None);
+        assert!(pick_record(malformed, raw, true).is_err());
+        assert!(pick_record(b"H 100644\ta.rs\0", raw, true).is_err());
+        assert!(pick_record(b"H 100644 abcd 0\ta.rs", raw, true).is_err());
+        assert!(pick_record(b"H 100644 abcd 1\ta.rs\0", raw, true).is_err());
+        assert_eq!(pick_record(b"H 100644 abcd 0\ta.rs\0", raw, true), Ok(Some(("100644", "abcd"))));
+        assert_eq!(pick_record(b"100755 blob abcd\ta.rs\0", raw, false), Ok(Some(("100755", "abcd"))));
 
         let ok_out =
             |stdout: Vec<u8>| Ok(Output { status: crate::spawn::ExitStatus::from_raw(0), stdout, stderr: Vec::new() });

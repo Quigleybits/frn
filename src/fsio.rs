@@ -41,10 +41,6 @@ pub(crate) fn openat2_dir_beneath(dirfd: libc::c_int, rel: &Path) -> io::Result<
 
 pub(crate) type Stamp = (SystemTime, u64, i64);
 
-pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
-    stamp_of(&path.metadata().ok()?)
-}
-
 pub(crate) fn stamp_of(m: &fs::Metadata) -> Option<Stamp> {
     // On Linux the change time also moves on a chmod or a reset of the modified time.
     let changed =
@@ -91,8 +87,8 @@ pub(crate) fn os_err(code: i32) -> io::Error {
 
 /// The last name of `path` as text, and no text for a path with none.
 #[inline(never)]
-pub(crate) fn leaf_text(path: &Path) -> String {
-    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+pub(crate) fn leaf_text(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
 }
 
 #[inline(never)]
@@ -111,7 +107,7 @@ pub(crate) fn read_to_string(path: &Path) -> io::Result<String> {
     loop {
         match file.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Ok(n) => bytes.extend_from_slice(crate::text::slice_to(&chunk, n)),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
@@ -169,7 +165,7 @@ pub(crate) fn nameless(dir: libc::c_int) -> io::Result<Option<fs::File>> {
 
 /// Puts the names in the folder that `dir` holds on the disk. The handle can be `O_PATH`.
 pub(crate) fn sync_dir(dir: &fs::File) -> io::Result<()> {
-    // A test can mark the folder, and the sync then fails as one of an `O_PATH` handle does (C9 T19).
+    // Tests can make this sync fail as it would for an `O_PATH` handle.
     #[cfg(test)]
     if crate::tests::sync_off(&fs::read_link(fd_path(dir))?) {
         return dir.sync_all();
@@ -228,7 +224,7 @@ pub(crate) fn no_flag(e: io::Error, what: &str) -> io::Error {
 /// Removes the file `name` in the folder `dir`, with no link follow, or with `AT_REMOVEDIR` the empty folder `name`.
 pub(crate) fn unlink_at(dir: libc::c_int, name: &Path, flag: libc::c_int) -> io::Result<()> {
     let name = cstring(name)?;
-    // SAFETY: `name` is a C string that lives to the end of the call, and `dir` is an open descriptor.
+    // SAFETY: `name` is a C string that lives to the end of the call, and `dir` is an open descriptor or AT_FDCWD.
     if unsafe { libc::unlinkat(dir, name.as_ptr(), flag) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 

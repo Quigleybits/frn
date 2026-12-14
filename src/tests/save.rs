@@ -8,7 +8,7 @@ fn dir_link(to: &std::path::Path, link: &std::path::Path) -> bool {
 #[cfg(feature = "git")]
 #[test]
 fn the_git_status_of_frn_turns_off_the_filter_drivers_of_every_config() {
-    // S1: a repo config can make the Git LFS driver of the user's own config start a program, so that driver is off too.
+    // A repo config can make the Git LFS driver of the user's own config start a program, so that driver is off too.
     let args = git::safe_args("filter.lfs.clean\0filter.lfs.process\0filter.evil.smudge\0").unwrap().join(" ");
     let lfs = "-c filter.lfs.clean= -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false";
     assert!(args.contains(lfs) && args.contains("-c filter.evil.clean="), "{args}");
@@ -18,7 +18,7 @@ fn the_git_status_of_frn_turns_off_the_filter_drivers_of_every_config() {
 #[cfg(feature = "git")]
 #[test]
 fn a_repo_whose_work_tree_is_above_the_opened_folder_gets_no_colors() {
-    // S2: core.worktree in the.git of the opened folder cannot make the git status of frn read the folders above it.
+    // `core.worktree` in the .git of the opened folder cannot make the git status of frn read the folders above it.
     let up = fixture("worktreeup");
     let root = std::fs::canonicalize(up.join("b")).unwrap();
     if !git_sandbox_here(&root) {
@@ -41,7 +41,7 @@ fn a_repo_whose_work_tree_is_above_the_opened_folder_gets_no_colors() {
 
 #[test]
 fn a_save_over_a_file_that_became_a_link_asks_first_and_names_the_target() {
-    // S3 (a): the prompt names the file that the save would write, not the old name.
+    // The prompt names the file that the save would write, not the old name.
     let root = fixture("becamelink");
     let out = fixture("becamelink-out");
     let target = out.join("x.rs");
@@ -62,7 +62,7 @@ fn a_save_over_a_file_that_became_a_link_asks_first_and_names_the_target() {
 
 #[test]
 fn a_save_never_writes_into_a_folder_that_became_a_link() {
-    // S3 (b): the save checks the folder before it makes the temporary file, and S on the prompt does not write there.
+    // The save checks the folder before it makes the temporary file, and S on the prompt does not write there.
     let root = fixture("dirlink");
     let out = fixture("dirlink-out");
     let mut app = App::new(root.clone());
@@ -88,11 +88,10 @@ fn a_save_never_writes_into_a_folder_that_became_a_link() {
 
 #[test]
 fn a_save_makes_its_temporary_file_in_the_folder_that_it_checked() {
-    // R9: the folder becomes a link after its check, just before the temporary file is made. The text does not go into
-    // the other folder, and the temporary file is made and removed in the checked folder. First a plain save, then S on
-    // the prompt (`force`), then S again, where the file in the other folder has two names, so a save there would write
-    // in place. Each rename goes by the folder handle, so the text ends in the checked folder. The document path then
-    // opens the file in the other folder, so the save is not saved, and the error says where the text is (C9 T13).
+    // Replace the checked folder with a symlink just before the temporary file is created. Exercise a normal
+    // save, a confirmed overwrite and a confirmed overwrite with a hard link at the new destination.
+    // Creation, rename and cleanup must stay in the checked folder. Since the document path now points
+    // elsewhere, the save must report where the text was written.
     for (n, force, two) in [(0, false, false), (1, true, false), (2, true, true)] {
         let (root, out) = (fixture(&format!("tempat{n}")), fixture(&format!("tempat-out{n}")));
         let (dir, file) = (root.join("A"), root.join("A").join("f.md"));
@@ -149,7 +148,7 @@ fn an_in_place_save_opens_a_name_that_is_not_utf_8_as_it_is() {
 
 #[test]
 fn an_in_place_save_whose_file_is_replaced_says_so_and_keeps_the_new_text() {
-    // X1: no `saved` after another program put a new file in place during an in-place write. X2: the temporary file
+    // No `saved` after another program put a new file in place during an in-place write. The temporary file
     // with the new text stays.
     let root = fixture("inplace");
     let file = root.join("a.rs");
@@ -182,7 +181,7 @@ fn an_in_place_save_whose_file_is_replaced_says_so_and_keeps_the_new_text() {
 
 #[test]
 fn an_undo_during_a_slow_save_still_asks_before_another_file_opens() {
-    // X3: the save writes the text of its key, so the undo is not on the disk yet.
+    // Ctrl-S captured the text before the undo. The document still has unsaved changes.
     let root = fixture("undosave");
     let file = root.join("a.rs");
     let mut app = App::new(root.clone());
@@ -205,7 +204,7 @@ fn an_undo_during_a_slow_save_still_asks_before_another_file_opens() {
 
 #[test]
 fn an_overwrite_prompt_goes_when_another_file_opens() {
-    // X4: the prompt for a.rs does not stay for z.toml, so S cannot save z.toml with no check.
+    // The prompt for a.rs does not stay for z.toml, so S cannot save z.toml with no check.
     let root = fixture("promptgoes");
     let other = root.join("z.toml");
     let mut app = App::new(root.clone());
@@ -230,7 +229,7 @@ fn an_overwrite_prompt_goes_when_another_file_opens() {
 
 #[test]
 fn many_saves_while_a_save_hangs_keep_only_the_newest_and_need_little_stack() {
-    // X10: a held Ctrl-S during a stalled save keeps one waiting save per file, and the saves do not nest.
+    // A held Ctrl-S during a stalled save keeps one waiting save per file, and the saves do not nest.
     let root = fixture("manysaves");
     let file = root.join("a.rs");
     let run = std::thread::Builder::new().stack_size(1 << 20);
@@ -255,7 +254,7 @@ fn many_saves_while_a_save_hangs_keep_only_the_newest_and_need_little_stack() {
 
 #[test]
 fn ctrl_q_asks_again_while_a_save_runs() {
-    // X13: a save still runs after discarding on the quit prompt or switching to another clean file.
+    // A save still runs after discarding on the quit prompt or switching to another clean file.
     let root = fixture("quitsave");
     let file = root.join("a.rs");
     let mut app = App::new(root.clone());
@@ -300,7 +299,7 @@ fn ctrl_q_asks_again_while_a_save_runs() {
 
 #[test]
 fn undo_puts_back_a_lone_cr_and_the_ending_of_each_line() {
-    // X7: undo restores the CR flags of the lines that the change removed.
+    // Undo restores the CR flags of the lines that the change removed.
     let mut buf = Buffer::new("a\r");
     buf.cur = buf.end();
     buf.insert("\n", Kind::Other);
@@ -327,7 +326,7 @@ fn undo_puts_back_a_lone_cr_and_the_ending_of_each_line() {
 
 #[test]
 fn ctrl_v_with_empty_text_keeps_the_selection() {
-    // X8: an empty clipboard text, or an empty own copy, pastes nothing.
+    // An empty clipboard text, or an empty own copy, pastes nothing.
     use crate::clip::{Clip, TEST};
     let set = |clip: Clip| TEST.with(|t| *t.borrow_mut() = clip);
     let root = fixture("cliptextempty");
@@ -347,7 +346,7 @@ fn ctrl_v_with_empty_text_keeps_the_selection() {
 
 #[test]
 fn the_linux_trash_never_replaces_an_item_in_its_files_folder() {
-    // X11: the move to `files` is a rename that cannot replace, so an item that comes there first stays.
+    // The move to `files` is a rename that cannot replace, so an item that comes there first stays.
     let root = fixture("trashkeep");
     let trash = root.join("Trash");
     fs::create_dir_all(trash.join("files")).unwrap();
@@ -360,7 +359,7 @@ fn the_linux_trash_never_replaces_an_item_in_its_files_folder() {
 
 #[test]
 fn a_folder_that_holds_the_trash_stays_and_gets_a_clear_note() {
-    // M03: the kernel refuses this move with EINVAL, which frn must not report as a file system limit.
+    // The kernel refuses this move with EINVAL, which frn must not report as a file system limit.
     let root = fixture("trashholder");
     let trash = root.join("A/Trash");
     let err = crate::trash::put_in(&root.join("A"), &trash).unwrap_err();
@@ -372,7 +371,7 @@ fn a_folder_that_holds_the_trash_stays_and_gets_a_clear_note() {
 
 #[test]
 fn a_save_keeps_the_extended_attributes_and_the_acl_on_linux() {
-    // X12: the new file gets the extended attributes of the old one, its ACL among them. The folder is in the current
+    // The new file gets the extended attributes of the old one, its ACL among them. The folder is in the current
     // folder, because /tmp can be a tmpfs with no user attributes.
     use std::os::unix::ffi::OsStrExt;
     let dir = std::env::current_dir().unwrap().join(format!("frn-xattr-{}", std::process::id()));
@@ -404,7 +403,7 @@ fn a_save_keeps_the_extended_attributes_and_the_acl_on_linux() {
 
 #[test]
 fn a_file_action_whose_thread_cannot_start_says_so_and_frn_goes_on() {
-    // X25: frn shows an error and keeps running when the system starts no more threads.
+    // frn shows an error and keeps running when the system starts no more threads.
     let root = fixture("nothread");
     let file = root.join("a.rs");
     let mut app = App::new(root.clone());
@@ -597,7 +596,7 @@ pub(super) fn note_of(got: std::io::Result<app::Wrote>) -> Option<String> {
 
 #[test]
 fn s_asks_again_when_the_file_changes_after_the_prompt() {
-    // C9 T1: S on the overwrite prompt saves only over what the prompt saw, so a write after the prompt asks again.
+    // S on the overwrite prompt saves only over what the prompt saw, so a write after the prompt asks again.
     let root = fixture("sagain");
     let file = root.join("a.rs");
     let mut app = App::new(root.clone());
@@ -620,7 +619,7 @@ fn s_asks_again_when_the_file_changes_after_the_prompt() {
 
 #[test]
 fn s_after_a_delete_asks_again_when_a_file_comes_back() {
-    // C9 T2: the prompt saw no file, and S finds one, so frn asks again and does not replace it.
+    // The prompt saw no file, and S finds one, so frn asks again and does not replace it.
     let root = fixture("sback");
     let file = root.join("a.rs");
     let mut app = App::new(root.clone());
@@ -639,7 +638,7 @@ fn s_after_a_delete_asks_again_when_a_file_comes_back() {
 
 #[test]
 fn s_asks_again_when_the_folder_is_new_at_the_same_path() {
-    // C9 T3: S binds to the folder of the prompt, so a new folder at the same path asks again.
+    // S binds to the folder of the prompt, so a new folder at the same path asks again.
     let root = fixture("snewdir");
     let file = root.join("A/f.md");
     fs::write(&file, "f\n").unwrap();
@@ -661,10 +660,10 @@ fn s_asks_again_when_the_folder_is_new_at_the_same_path() {
 #[test]
 fn a_change_at_the_last_moment_is_kept_as_a_conflict_copy() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    // C9 T4: at the gate before the swap, (a) a write, (b) a write of the same size with the old time, (c) a new file
+    // At the gate before the swap, (a) a write, (b) a write of the same size with the old time, (c) a new file
     // with the same bytes and time, (d) a folder and (m) a chmod are each kept as `f.md.frn-conflict-1`. (e) No
     // change gives no copy. (f) A file past the preview limit is read whole, so a late write of the same size and time
-    // is M2.
+    // also produces a conflict copy.
     let set_time = |p: &std::path::Path, t: std::time::SystemTime| {
         fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
     };
@@ -727,7 +726,7 @@ fn a_change_at_the_last_moment_is_kept_as_a_conflict_copy() {
 
 #[test]
 fn a_file_whose_mtime_moved_at_the_last_moment_is_kept() {
-    // C9 T5: a reset of the modified time with no write is a change, so the old file is kept.
+    // A reset of the modified time with no write is a change, so the old file is kept.
     let root = fixture("latetime");
     let file = root.join("f.md");
     fs::write(&file, "old\n").unwrap();
@@ -744,7 +743,7 @@ fn a_file_whose_mtime_moved_at_the_last_moment_is_kept() {
 
 #[test]
 fn a_conflict_copy_never_replaces_another_and_stays_put_when_no_name_works() {
-    // C9 T6: (a) an older copy keeps its name, and the new copy takes the next number. (b) A leaf of 250 bytes leaves no
+    // (a) an older copy keeps its name, and the new copy takes the next number. (b) A leaf of 250 bytes leaves no
     // room for a copy name, so the old file stays in the temporary folder, and the note names it.
     let root = fixture("copyname");
     let file = root.join("f.md");
@@ -767,7 +766,7 @@ fn a_conflict_copy_never_replaces_another_and_stays_put_when_no_name_works() {
 
 #[test]
 fn a_file_deleted_at_the_last_moment_gives_a_new_prompt() {
-    // C9 T7: the swap finds no file, so frn asks again with what it sees now. S on that prompt then saves.
+    // The swap finds no file, so frn asks again with what it sees now. S on that prompt then saves.
     let root = fixture("lategone");
     let file = root.join("f.md");
     fs::write(&file, "old\n").unwrap();
@@ -784,7 +783,7 @@ fn a_file_deleted_at_the_last_moment_gives_a_new_prompt() {
 
 #[test]
 fn a_file_made_at_the_last_moment_is_not_replaced() {
-    // C9 T8: S for a missing file, and another program makes the file at the gate. The rename with no replace fails, so
+    // S for a missing file, and another program makes the file at the gate. The rename with no replace fails, so
     // frn asks again.
     let root = fixture("latemade");
     let file = root.join("n.md");
@@ -797,7 +796,7 @@ fn a_file_made_at_the_last_moment_is_not_replaced() {
 
 #[test]
 fn a_file_system_with_no_exchange_keeps_the_file_and_the_edits() {
-    // C9 T9: with no exchange, frn does not replace the file, and the edit stays.
+    // With no exchange, frn does not replace the file, and the edit stays.
     let root = fixture("noswap");
     let mut app = App::new(root.clone());
     open_file(&mut app, "a.rs");
@@ -816,7 +815,7 @@ fn a_file_system_with_no_exchange_keeps_the_file_and_the_edits() {
 
 #[test]
 fn an_in_place_save_asks_again_after_a_write_at_the_last_moment() {
-    // C9 T10: a file with two names is written in place. A write through the other name at the gate moves the stamp of
+    // A file with two names is written in place. A write through the other name at the gate moves the stamp of
     // the file, so frn asks again and writes nothing.
     use std::io::Write as _;
     let root = fixture("lateinplace");
@@ -834,7 +833,7 @@ fn an_in_place_save_asks_again_after_a_write_at_the_last_moment() {
 
 #[test]
 fn a_save_with_a_conflict_copy_does_not_quit_and_keeps_its_note() {
-    // C9 T11: S on the quit prompt saves, and another program writes at the gate, so the old file is kept. (a) frn does
+    // S on the quit prompt saves, and another program writes at the gate, so the old file is kept. (a) frn does
     // not quit, and the note stays. (b) A save that waits is dropped, so the note stays and the later edit is unsaved.
     for wait in [false, true] {
         let root = fixture(&format!("quitnote{}", u8::from(wait)));
@@ -869,9 +868,8 @@ fn a_save_with_a_conflict_copy_does_not_quit_and_keeps_its_note() {
 
 #[test]
 fn a_file_that_frn_cannot_compare_is_kept() {
-    // C9 T14: frn cannot hash a file that is not text, so after the swap it keeps the old file, also with no change
-    //. (a) Other bytes of the same size and time. (b) No change. (c) No free copy name, so the note starts with the
-    // temporary folder.
+    // Keep the old binary file after the swap even if its size and time are unchanged. Exercise different
+    // bytes, identical bytes and a full set of occupied recovery names. The last case needs the temporary folder.
     for case in ['a', 'b', 'c'] {
         let root = fixture(&format!("nohash{case}"));
         let file = root.join("f.bin");
@@ -905,7 +903,7 @@ fn a_file_that_frn_cannot_compare_is_kept() {
 
 #[test]
 fn an_unstable_read_never_fits() {
-    // C9 T15: a write between the read and the second look at the stamp makes the look unstable, and an unstable look
+    // A write between the read and the second look at the stamp makes the look unstable, and an unstable look
     // never fits, also when all that it compares is the same.
     use std::io::Write as _;
     let root = fixture("unstable");
@@ -929,7 +927,7 @@ fn an_unstable_read_never_fits() {
 
 #[test]
 fn a_save_through_a_link_that_moves_stays_unsaved() {
-    // C9 T16: the link of the open file points to another file during the save. The text is in A/f.md, but the path
+    // The link of the open file points to another file during the save. The text is in A/f.md, but the path
     // opens B/f.md, so the save is not saved, and the message names A/f.md. The first Ctrl-Q shows it again,
     // and the second asks about the edits. A file with two names is written in place, and gets the same check.
     for in_place in [false, true] {
@@ -1040,7 +1038,7 @@ fn a_later_save_keeps_the_quit_of_an_overwrite_prompt() {
 
 #[test]
 fn a_check_from_before_a_save_does_not_reload_after_it() {
-    // C9 T17: a check of the open file reads it before a save, and its result comes after the save. The check counts an
+    // A check of the open file reads it before a save, and its result comes after the save. The check counts an
     // older save, so it does not put the old disk text in the buffer.
     let root = fixture("latecheck");
     let file = root.join("a.rs");
@@ -1064,7 +1062,7 @@ fn a_check_from_before_a_save_does_not_reload_after_it() {
 
 #[test]
 fn a_recovery_note_stays_through_one_quit() {
-    // C9 T18: (a) after a save that kept the old file, the first Ctrl-Q shows the note again, and the second quits.
+    // (a) after a save that kept the old file, the first Ctrl-Q shows the note again, and the second quits.
     // (b) D on the quit prompt during that save shows the note again and does not quit.
     for discard in [false, true] {
         let root = fixture(&format!("onequit{}", u8::from(discard)));
@@ -1103,8 +1101,8 @@ fn a_recovery_note_stays_through_one_quit() {
 
 #[test]
 fn a_folder_sync_runs_and_its_failure_follows_the_copy_note() {
-    // C9 T19: (a) a folder sync that fails gives a note after the save, so the save makes the sync. (b) A folder
-    // that frn cannot open for the sync gives M4 after the note of the copy.
+    // (a) a folder sync that fails gives a note after the save, so the save makes the sync. (b) A folder
+    // that frn cannot open for the sync gives a sync warning after the copy note.
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;
     let root = fixture("dirsync");
@@ -1133,7 +1131,7 @@ fn a_folder_sync_runs_and_its_failure_follows_the_copy_note() {
 
 #[test]
 fn a_save_takes_the_mode_from_the_file_that_it_pinned() {
-    // C9 T20: the folder moves at the gate before the temporary file, and a new folder with a writable file comes in its
+    // The folder moves at the gate before the temporary file, and a new folder with a writable file comes in its
     // place. The save takes the mode from the read-only file in the folder that it pinned, so it refuses.
     use std::os::unix::fs::PermissionsExt;
     let root = fixture("pinmode");
@@ -1156,7 +1154,7 @@ fn a_save_takes_the_mode_from_the_file_that_it_pinned() {
 
 #[test]
 fn a_clean_save_that_fails_in_place_clears_the_quit_warning() {
-    // C9 T21: Ctrl-Q during a save of a clean file gives the save-running warning. The save then fails (E7), so the
+    // Ctrl-Q during a save of a clean file gives the save-running warning. The save then fails, so the
     // buffer is unsaved, and the next Ctrl-Q asks about it and does not quit.
     let root = fixture("cleanfail");
     let file = root.join("a.rs");

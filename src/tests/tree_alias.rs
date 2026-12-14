@@ -214,16 +214,18 @@ fn ctrl_n_immediate_enter_after_parent_alias_update() {
 #[test]
 fn click_and_keys_cancel_want_while_unrelated_reply_keeps_explicit_reveal() {
     let _w2a = w2a_hold_guard();
-    // Part A: Compact-chain split with pending reveal `want` — clicking `z.toml` before releasing `ca` cancels `want`.
+    // Part A: A pending reveal `want` while `ca` reads again — clicking `z.toml` before releasing `ca` cancels `want`.
     let root = fs::canonicalize(fixture("alias-inv5a")).unwrap();
     let (ca, cb) = (root.join("ca"), root.join("ca/cb"));
     fs::create_dir_all(&cb).unwrap();
     let file = cb.join("file.txt");
-    fs::write(&file, "chain\n").unwrap();
+    fs::write(&file, "nested\n").unwrap();
     let mut app = App::new(root.clone());
-    assert!(until(&mut app, |a| !a.tree.busy()));
-    app.tree.sel = app.tree.row_index(&cb).unwrap();
-    press(&mut app, KeyCode::Right);
+    for dir in [&ca, &cb] {
+        assert!(until(&mut app, |a| !a.tree.busy()));
+        app.tree.sel = app.tree.row_index(dir).unwrap();
+        press(&mut app, KeyCode::Right);
+    }
     assert!(until(&mut app, |a| !a.tree.busy() && a.tree.row_index(&file).is_some()));
     app.tree.sel = 1 + app.tree.row_index(&file).unwrap();
     press(&mut app, KeyCode::Up);
@@ -233,7 +235,7 @@ fn click_and_keys_cancel_want_while_unrelated_reply_keeps_explicit_reveal() {
     press(&mut app, KeyCode::Enter);
     assert!(doc_is(&app, "file.txt") && app.opening.is_none());
     assert!(until(&mut app, |a| a.tree.row_index(&ca).is_some() && waiting(&ca_gate) > 0));
-    assert!(app.tree.row_index(&file).is_none(), "file.txt hidden while ca loads with pending want");
+    assert!(app.tree.has_want(), "the reveal of file.txt waits while ca reads again");
     let z_idx = app.tree.row_index(&root.join("z.toml")).unwrap();
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 3, 1 + z_idx as u16);
     assert_eq!(app.tree.selected().map(|r| r.name.as_str()), Some("z.toml"), "click selected z.toml");
@@ -445,36 +447,6 @@ fn fast_open_skips_read_dir_and_preserves_filter_and_root_selected() {
 }
 
 #[test]
-fn busy_compact_child_returns_incomplete_never_unchanged() {
-    let _w2a = w2a_hold_guard();
-    let root = fs::canonicalize(fixture("alias-busy-compact")).unwrap();
-    let (ca, cb) = (root.join("ca"), root.join("ca/cb"));
-    fs::create_dir_all(&cb).unwrap();
-    let mut app = App::new(root.clone());
-    assert!(until(&mut app, |a| !a.tree.busy()));
-    assert!(app.tree.row_index(&cb).is_some(), "ca/cb compacted on one row");
-
-    // Park a worker on `ca` so `slow::now(&ca,...)` returns None while we add `ca/sib.txt` and fast-open `a.rs`.
-    let _h = (Unhold(ca.clone()), hold(&ca));
-    let ca_bg = ca.clone();
-    let busy_worker = std::thread::spawn(move || {
-        crate::slow::now(&ca_bg, || {});
-    });
-    wait_at(&ca);
-    fs::write(ca.join("sib.txt"), "split\n").unwrap();
-    pick(&mut app, "a.rs");
-    press(&mut app, KeyCode::Enter);
-    assert!(doc_is(&app, "a.rs") && app.opening.is_none());
-    assert!(app.tree.retry_waits(), "busy compact child returned Incomplete -> root stays dirty/stale for retry");
-    release(&ca);
-    busy_worker.join().unwrap();
-    app.tree.refresh_async();
-    assert!(until(&mut app, |a| !a.tree.busy() && a.tree.row_index(&ca).is_some() && !a.tree.retry_waits()));
-    assert!(app.tree.rows.exact_index(&ca).is_some(), "obsolete ca/cb row split once ca became readable");
-    let _ = (app.git.quit(), fs::remove_dir_all(&root));
-}
-
-#[test]
 fn second_refusal_and_timeout_refuse_f2_right_ctrl_n_delete() {
     let _w2a = w2a_hold_guard();
     struct Unrefuse(PathBuf);
@@ -634,37 +606,40 @@ fn ctrl_n_on_vanished_folder_refuses_instead_of_neighbor() {
 }
 
 #[test]
-fn timed_out_reveal_keeps_want_across_split_and_keys_right_cancel() {
+fn timed_out_reveal_keeps_want_across_a_late_listing_and_keys_right_cancel() {
     let _w2a = w2a_hold_guard();
-    // Part A: Timed-out fast open (`root/.frn-list` held while compact chain `ca/cb` splits) retains `want` so the
-    // opened file `ca/cb/file.txt` is re-selected after `root` and `ca` finish, instead of drifting to neighbor.
+    // Part A: Timed-out fast open (`ca/.frn-list` held while a new item comes into `ca`) retains `want` so the
+    // opened file `ca/cb/file.txt` is re-selected after `ca` finishes, instead of drifting to neighbor.
     let root = fs::canonicalize(fixture("alias-reveal-split")).unwrap();
     let (ca, cb) = (root.join("ca"), root.join("ca/cb"));
     fs::create_dir_all(&cb).unwrap();
     let file = cb.join("file.txt");
-    fs::write(&file, "chain\n").unwrap();
+    fs::write(&file, "nested\n").unwrap();
     let mut app = App::new(root.clone());
-    assert!(until(&mut app, |a| !a.tree.busy()));
-    app.tree.sel = app.tree.row_index(&cb).unwrap();
-    press(&mut app, KeyCode::Right);
+    for dir in [&ca, &cb] {
+        assert!(until(&mut app, |a| !a.tree.busy()));
+        app.tree.sel = app.tree.row_index(dir).unwrap();
+        press(&mut app, KeyCode::Right);
+    }
     assert!(until(&mut app, |a| !a.tree.busy() && a.tree.row_index(&file).is_some()));
     app.tree.sel = 1 + app.tree.row_index(&file).unwrap();
     press(&mut app, KeyCode::Up);
 
-    let root_gate = root.join(".frn-list");
-    let _ur = (Unhold(root_gate.clone()), hold(&root_gate));
-    fs::write(ca.join("sib.txt"), "split\n").unwrap();
+    let ca_gate = ca.join(".frn-list");
+    let _uc = (Unhold(ca_gate.clone()), hold(&ca_gate));
+    fs::write(ca.join("sib.txt"), "new\n").unwrap();
     press(&mut app, KeyCode::Enter);
     assert!(doc_is(&app, "file.txt") && app.opening.is_none());
-    assert!(waiting(&root_gate) > 0, "root check saw compact stamp change and hit list_gate (timed out)");
-    drop(_ur);
+    assert!(waiting(&ca_gate) > 0, "ca check saw its stamp change and hit list_gate (timed out)");
+    assert!(app.tree.has_want(), "timed-out reveal_opened kept want");
+    drop(_uc);
     assert!(until(&mut app, |a| !a.tree.busy()
-        && a.tree.row_index(&ca).is_some()
+        && a.tree.row_index(&ca.join("sib.txt")).is_some()
         && a.tree.row_index(&file).is_some()));
     assert_eq!(
         app.tree.selected().map(|r| r.path()),
         Some(file.clone()),
-        "timed-out reveal_opened preserved want across late compact split"
+        "timed-out reveal_opened preserved want across the late listing of ca"
     );
 
     // Part B: Explicit Right-on-file while a reveal is pending cancels `want` directly (without `pick()`'s Up key!).
@@ -785,28 +760,36 @@ fn set_root_carries_watch_rebind_and_rebinds_retained_doc_alias() {
 }
 
 #[test]
-fn fast_open_inside_displayed_compact_chain_skips_read_dir() {
+fn fast_open_inside_nested_open_folders_skips_read_dir() {
     let _w2a = w2a_hold_guard();
-    let root = fs::canonicalize(fixture("alias-compact-fast")).unwrap();
-    let cb = root.join("ca/cb");
+    let root = fs::canonicalize(fixture("alias-nested-fast")).unwrap();
+    let (ca, cb) = (root.join("ca"), root.join("ca/cb"));
     fs::create_dir_all(&cb).unwrap();
     let file = cb.join("inside.rs");
     fs::write(&file, "fn inside() {}\n").unwrap();
     let mut app = App::new(root.clone());
-    assert!(until(&mut app, |a| !a.tree.busy()));
-    // Open displayed compact chain `ca/cb` (interior `ca` is NOT separately in `open`).
-    app.tree.sel = app.tree.row_index(&cb).unwrap();
-    press(&mut app, KeyCode::Right);
+    // Open `ca`, which holds only `cb`, and then `cb`: each is its own row and is in `open`.
+    for dir in [&ca, &cb] {
+        assert!(until(&mut app, |a| !a.tree.busy()));
+        app.tree.sel = app.tree.row_index(dir).unwrap();
+        press(&mut app, KeyCode::Right);
+    }
     assert!(until(&mut app, |a| !a.tree.busy() && a.tree.row_index(&file).is_some()));
 
-    // Opening already-visible `ca/cb/inside.rs` must hit the fast path without calling `read_dir` on `root` or `cb`!
-    let (root_gate, cb_gate) = (root.join(".frn-list"), cb.join(".frn-list"));
+    // Opening already-visible `ca/cb/inside.rs` must hit the fast path without calling `read_dir` on `root`, `ca` or
+    // `cb`!
+    let (root_gate, ca_gate, cb_gate) = (root.join(".frn-list"), ca.join(".frn-list"), cb.join(".frn-list"));
     let _ur = (Unhold(root_gate.clone()), hold(&root_gate));
+    let _ua = (Unhold(ca_gate.clone()), hold(&ca_gate));
     let _uc = (Unhold(cb_gate.clone()), hold(&cb_gate));
     pick(&mut app, "inside.rs");
     press(&mut app, KeyCode::Enter);
     assert!(doc_is(&app, "inside.rs") && app.opening.is_none() && !app.tree.busy());
-    assert_eq!((waiting(&root_gate), waiting(&cb_gate)), (0, 0), "fast path skipped read_dir inside compact chain");
+    assert_eq!(
+        (waiting(&root_gate), waiting(&ca_gate), waiting(&cb_gate)),
+        (0, 0, 0),
+        "fast path skipped read_dir inside nested open folders"
+    );
     let _ = (app.git.quit(), fs::remove_dir_all(&root));
 }
 
@@ -961,42 +944,44 @@ fn filtered_ctrl_n_refuses_vanished_folder() {
 }
 
 #[test]
-fn unrelated_layout_preserves_want_until_pending_ancestor_splits() {
+fn unrelated_layout_preserves_want_until_pending_ancestor_settles() {
     let _w2a = w2a_hold_guard();
     let root = fs::canonicalize(fixture("alias-pending-split")).unwrap();
     let (ca, cb, dir_b) = (root.join("ca"), root.join("ca/cb"), root.join("b"));
     fs::create_dir_all(&cb).unwrap();
     let file = cb.join("file.txt");
-    fs::write(&file, "chain\n").unwrap();
+    fs::write(&file, "nested\n").unwrap();
     let mut app = App::new(root.clone());
-    assert!(until(&mut app, |a| !a.tree.busy()));
-    app.tree.sel = app.tree.row_index(&cb).unwrap();
-    press(&mut app, KeyCode::Right);
+    for dir in [&ca, &cb] {
+        assert!(until(&mut app, |a| !a.tree.busy()));
+        app.tree.sel = app.tree.row_index(dir).unwrap();
+        press(&mut app, KeyCode::Right);
+    }
     assert!(until(&mut app, |a| !a.tree.busy() && a.tree.row_index(&file).is_some()));
     pick(&mut app, "b");
     press(&mut app, KeyCode::Right);
     assert!(until(&mut app, |a| !a.tree.busy()));
 
-    // Select `ca/cb/file.txt` (updating preview), hold `root/.frn-list`, add `ca/sib.txt`, and press Enter so
-    // `reveal_opened` times out with `root` still pending and `want = Some(file)`.
+    // Select `ca/cb/file.txt` (updating preview), hold `ca/.frn-list`, add `ca/sib.txt`, and press Enter so
+    // `reveal_opened` times out with `ca` still pending and `want = Some(file)`.
     app.tree.sel = 1 + app.tree.row_index(&file).unwrap();
     press(&mut app, KeyCode::Up);
-    let root_gate = root.join(".frn-list");
-    let _ur = (Unhold(root_gate.clone()), hold(&root_gate));
-    fs::write(ca.join("sib.txt"), "split\n").unwrap();
+    let ca_gate = ca.join(".frn-list");
+    let _uc = (Unhold(ca_gate.clone()), hold(&ca_gate));
+    fs::write(ca.join("sib.txt"), "new\n").unwrap();
     press(&mut app, KeyCode::Enter);
-    assert!(doc_is(&app, "file.txt") && app.tree.has_want() && waiting(&root_gate) > 0);
+    assert!(doc_is(&app, "file.txt") && app.tree.has_want() && waiting(&ca_gate) > 0);
 
-    // Trigger an UNRELATED folder (`b`) refresh + layout while `root` is still pending and old layout still shows `file`.
+    // Trigger an UNRELATED folder (`b`) refresh + layout while `ca` is still pending and old layout still shows `file`.
     fs::write(dir_b.join("unrelated.txt"), "u\n").unwrap();
     assert!(app.tree.refresh_dirs(std::slice::from_ref(&dir_b)));
     assert!(app.tree.row_index(&dir_b.join("unrelated.txt")).is_some(), "unrelated b laid out");
-    assert!(app.tree.has_want(), "unrelated layout did NOT consume want while pending ancestor root has not settled");
+    assert!(app.tree.has_want(), "unrelated layout did NOT consume want while pending ancestor ca has not settled");
 
-    // Release `root` -> compact split arrives -> `file.txt` stays selected!
-    drop(_ur);
+    // Release `ca` -> its listing arrives -> `file.txt` stays selected!
+    drop(_uc);
     assert!(until(&mut app, |a| !a.tree.busy()
-        && a.tree.row_index(&ca).is_some()
+        && a.tree.row_index(&ca.join("sib.txt")).is_some()
         && a.tree.row_index(&file).is_some()));
     assert_eq!(app.tree.selected().map(|r| r.path()), Some(file));
     let _ = (app.git.quit(), fs::remove_dir_all(&root));
@@ -1110,16 +1095,16 @@ fn file_replaced_by_dir_same_name_refuses_rename_and_delete() {
 }
 
 #[test]
-fn filtered_ctrl_n_on_compact_interior_uses_fresh_parent_key() {
+fn filtered_ctrl_n_on_a_replaced_folder_uses_fresh_parent_key() {
     let _w2a = w2a_hold_guard();
-    let root = fs::canonicalize(fixture("alias-compact-create")).unwrap();
+    let root = fs::canonicalize(fixture("alias-replaced-create")).unwrap();
     let (ca, cb) = (root.join("ca"), root.join("ca/cb"));
     fs::create_dir_all(&cb).unwrap();
     fs::write(cb.join("leaf.txt"), "x\n").unwrap();
     let mut app = App::new(root.clone());
     assert!(until(&mut app, |a| !a.tree.busy()));
 
-    // Enter recursive filter selecting interior folder `ca` (which normal `root` compacts as `ca/cb`).
+    // Enter recursive filter selecting folder `ca`, which holds only `cb` and is a row of the normal `root` listing.
     app.tree.select_root();
     type_text(&mut app, "ca");
     wait_filter(&mut app.tree);
@@ -1137,13 +1122,13 @@ fn filtered_ctrl_n_on_compact_interior_uses_fresh_parent_key() {
     app.tree.build();
     assert!(until(&mut app, |a| !a.tree.busy()));
     let new_key = app.tree.creation_key(&ca).flatten().unwrap();
-    assert_ne!(new_key, old_key, "settled parent warm.children must supply fresh key for compact interior ca");
+    assert_ne!(new_key, old_key, "the settled root listing must supply the fresh key of ca");
 
     // Ctrl-N on filtered `ca` MUST capture `new_key` and create `created.txt` cleanly on Enter (not stale-key error!).
     ctrl(&mut app, 'n');
     assert!(
         matches!(app.naming.as_ref(), Some((app::Naming::New(d, k), _)) if *d == ca && *k == Some(new_key)),
-        "Ctrl-N captured fresh compact-interior folder key"
+        "Ctrl-N captured the fresh folder key of ca"
     );
     type_text(&mut app, "created.txt");
     press(&mut app, KeyCode::Enter);
@@ -1154,8 +1139,8 @@ fn filtered_ctrl_n_on_compact_interior_uses_fresh_parent_key() {
 }
 
 #[test]
-fn file_replaced_by_compact_dir_row_refuses_right_and_delete() {
-    let root = fs::canonicalize(fixture("alias-compact-replace")).unwrap();
+fn file_replaced_by_a_dir_in_an_open_folder_refuses_right_f2_and_delete() {
+    let root = fs::canonicalize(fixture("alias-file-replace")).unwrap();
     let etc = root.join("etc");
     let profile = etc.join("profile");
     fs::create_dir_all(&etc).unwrap();
@@ -1163,19 +1148,22 @@ fn file_replaced_by_compact_dir_row_refuses_right_and_delete() {
     let mut app = App::new(root.clone());
     assert!(until(&mut app, |a| !a.tree.busy()));
 
-    // Enter recursive filter selecting file `etc/profile` (`etc` is collapsed, not in normal `self.lists`).
+    // `etc` is open, so the settled listing of `etc` decides. Select file `etc/profile` in the filter.
+    pick(&mut app, "etc");
+    press(&mut app, KeyCode::Right);
+    assert!(until(&mut app, |a| !a.tree.busy() && a.tree.row_index(&profile).is_some()));
     app.tree.select_root();
     type_text(&mut app, "profile");
     wait_filter(&mut app.tree);
     assert_eq!(app.tree.selected().map(|r| (r.path(), r.dir)), Some((profile.clone(), false)));
 
-    // Replace file `etc/profile` with directory `etc/profile` -> normal `root` compacts `etc/profile` as ONE dir row!
+    // Replace file `etc/profile` with directory `etc/profile` -> the settled `etc` listing has a dir row there!
     fs::remove_file(&profile).unwrap();
     fs::create_dir(&profile).unwrap();
-    app.tree.refresh_dirs(std::slice::from_ref(&root));
+    app.tree.refresh_dirs(std::slice::from_ref(&etc));
     assert!(until(&mut app, |a| !a.tree.busy()));
 
-    // Right, F2, and Delete MUST all see the settled compact dir row kind and refuse with "that item is gone"!
+    // Right, F2, and Delete MUST all see the settled dir row kind and refuse with "that item is gone"!
     press(&mut app, KeyCode::Right);
     assert!(app.naming.is_none() && msg(&app) == "that item is gone");
     press(&mut app, KeyCode::F(2));
@@ -1186,8 +1174,8 @@ fn file_replaced_by_compact_dir_row_refuses_right_and_delete() {
 }
 
 #[test]
-fn vanished_file_whose_parent_compacts_to_other_dir_refuses_actions() {
-    let root = fs::canonicalize(fixture("alias-vanish-compact")).unwrap();
+fn vanished_file_in_an_open_folder_refuses_actions() {
+    let root = fs::canonicalize(fixture("alias-vanish-open")).unwrap();
     let tests_dir = root.join("tests");
     let other_dir = tests_dir.join("other");
     let target = tests_dir.join("helper.py");
@@ -1196,24 +1184,160 @@ fn vanished_file_whose_parent_compacts_to_other_dir_refuses_actions() {
     let mut app = App::new(root.clone());
     assert!(until(&mut app, |a| !a.tree.busy()));
 
-    // Enter recursive filter selecting file `tests/helper.py` (`tests` is collapsed, not in normal `self.lists`).
+    // Open `tests`, so its settled listing decides, then select file `tests/helper.py` in the filter.
+    pick(&mut app, "tests");
+    press(&mut app, KeyCode::Right);
+    assert!(until(&mut app, |a| !a.tree.busy() && a.tree.row_index(&target).is_some()));
     app.tree.select_root();
     type_text(&mut app, "helper.py");
     wait_filter(&mut app.tree);
     assert_eq!(app.tree.selected().map(|r| (r.path(), r.dir)), Some((target.clone(), false)));
 
-    // Delete `tests/helper.py` -> `tests` now has ONLY differently named dir `other/`, so normal `root`
-    // compacts `tests` into `tests/other` while filtered `rows` still holds the stale file row!
+    // Delete `tests/helper.py` -> `tests` now holds only the folder `other/` (still on its own row), while the
+    // filtered `rows` still hold the stale file row!
     fs::remove_file(&target).unwrap();
-    app.tree.refresh_dirs(std::slice::from_ref(&root));
+    app.tree.refresh_dirs(std::slice::from_ref(&tests_dir));
     assert!(until(&mut app, |a| !a.tree.busy()));
 
-    // Right, F2, and Delete MUST consult the settled compact ancestor `tests/other` and refuse with "that item is gone"!
+    // Right, F2, and Delete MUST consult the settled listing of `tests` and refuse with "that item is gone"!
     press(&mut app, KeyCode::Right);
     assert!(app.naming.is_none() && msg(&app) == "that item is gone");
     press(&mut app, KeyCode::F(2));
     assert!(app.naming.is_none() && msg(&app) == "that item is gone");
     press(&mut app, KeyCode::Delete);
     assert!(app.prompt.is_none() && msg(&app) == "that item is gone");
+    let _ = (app.git.quit(), fs::remove_dir_all(&root));
+}
+
+/// Selects the file `leaf` of the closed folder `dir` with the filter `query` from the root, and checks that the tree
+/// neither lists nor watches `dir`: only the preview of the file watches it.
+fn filter_to_closed_file(app: &mut App, query: &str, dir: &Path, leaf: &Path) {
+    app.tree.select_root();
+    type_text(app, query);
+    wait_filter(&mut app.tree);
+    // Up to the folder row and Down to the file, as a user moves, so the preview shows the file.
+    press(app, KeyCode::Up);
+    press(app, KeyCode::Down);
+    assert_eq!(app.tree.selected().map(|r| (r.path(), r.dir)), Some((leaf.to_path_buf(), false)));
+    assert!(!app.tree.watch_dirs().any(|d| d == dir), "a closed folder takes no tree watch");
+    assert!(until(app, |a| a.watch_dirs().iter().any(|d| d == dir)), "the preview watches the folder of its file");
+}
+
+/// The watch of the closed folder `dir` sees a change, and the scan that it starts waits at `gate`.
+fn watch_hit_with_scan_held(app: &mut App, dir: &Path, gate: &Path) {
+    hold(gate);
+    app.refresh_watched(&[dir.to_path_buf()], &|| false);
+    app.poll(&|| false);
+    wait_at(gate);
+    assert!(app.tree.scanning(), "the change in the closed folder starts a scan");
+}
+
+/// Up and Down until the row of `path` is selected.
+fn select_row(app: &mut App, path: &Path) {
+    let i = app.tree.row_index(path).expect("the row shows");
+    for _ in 0..8 {
+        if app.tree.selected().is_some_and(|r| r.path_eq(path)) {
+            return;
+        }
+        press(app, if app.tree.sel < i || app.tree.root_selected { KeyCode::Down } else { KeyCode::Up });
+    }
+    panic!("{} is not selected", path.display());
+}
+
+/// While the scan waits, the stale file row `leaf` still shows and gives no item to Right, F2 or Delete.
+fn stale_row_refuses_keys(app: &mut App, leaf: &Path) {
+    select_row(app, leaf);
+    assert!(!app.tree.selected().unwrap().dir, "the row is the old file row");
+    for code in [KeyCode::Right, KeyCode::F(2), KeyCode::Delete] {
+        app.msg = None;
+        press(app, code);
+        assert!(app.naming.is_none() && app.prompt.is_none(), "{code:?} opens nothing");
+        assert_eq!(msg(app), "folder is still refreshing; try again", "{code:?}");
+    }
+}
+
+#[test]
+fn file_replaced_by_a_dir_in_a_closed_folder_rescans_the_filter_and_refuses_stale_actions() {
+    let root = fs::canonicalize(fixture("alias-replace-closed")).unwrap();
+    let (etc, gate) = (root.join("etc"), root.join(".frn-filter"));
+    let profile = etc.join("profile");
+    fs::create_dir_all(&etc).unwrap();
+    fs::write(&profile, "export PATH\n").unwrap();
+    let mut app = App::new(root.clone());
+    assert!(until(&mut app, |a| !a.tree.busy()));
+    filter_to_closed_file(&mut app, "profile", &etc, &profile);
+    // A change outside the filter scope starts no scan.
+    app.refresh_watched(&[root.with_file_name("alias-replace-closed-elsewhere")], &|| false);
+    app.poll(&|| false);
+    assert!(!app.tree.scanning());
+
+    // Ctrl-X marks `etc/profile` while it is a file. The file becomes a folder, and the watch of `etc` sees it.
+    ctrl(&mut app, 'x');
+    assert_eq!(app.cut.as_ref().map(|c| c.0.clone()), Some(profile.clone()));
+    fs::remove_file(&profile).unwrap();
+    fs::create_dir(&profile).unwrap();
+    let _unhold = Unhold(gate.clone());
+    watch_hit_with_scan_held(&mut app, &etc, &gate);
+    stale_row_refuses_keys(&mut app, &profile);
+    // Ctrl-V of the old mark into the root moves nothing.
+    app.tree.select_root();
+    ctrl(&mut app, 'v');
+    assert!(until(&mut app, |a| !a.busy()));
+    assert!(profile.is_dir() && !root.join("profile").exists(), "the folder stays: {}", msg(&app));
+    assert_eq!(msg(&app), "frn did not move profile: it changed after frn listed it");
+
+    // The scan ends: the row is the folder `profile`, and F2 renames that folder.
+    release_and_wait(&gate);
+    wait_filter(&mut app.tree);
+    select_row(&mut app, &profile);
+    assert!(app.tree.selected().unwrap().dir, "the row is the folder");
+    assert_eq!(screen_row(&draw_at(&mut app, 80, 8), 2).split('│').next().unwrap().trim(), "▸ profile");
+    press(&mut app, KeyCode::F(2));
+    assert!(matches!(app.naming.as_ref(), Some((app::Naming::Rename(p, _), _)) if *p == profile));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.naming.is_none() && profile.is_dir() && fs::read_dir(&etc).unwrap().count() == 1);
+    let _ = (app.git.quit(), fs::remove_dir_all(&root));
+}
+
+#[test]
+fn vanished_file_in_a_closed_folder_leaves_the_filter_and_refuses_stale_actions() {
+    let root = fs::canonicalize(fixture("alias-vanish-closed")).unwrap();
+    let (tests_dir, gate) = (root.join("tests"), root.join(".frn-filter"));
+    let (other_dir, target, renamed) =
+        (tests_dir.join("other"), tests_dir.join("helper.py"), tests_dir.join("renamed"));
+    fs::create_dir_all(&other_dir).unwrap();
+    fs::write(&target, "print('probe')\n").unwrap();
+    let mut app = App::new(root.clone());
+    assert!(until(&mut app, |a| !a.tree.busy()));
+    filter_to_closed_file(&mut app, "helper.py", &tests_dir, &target);
+
+    // F2 opens the name field while `tests/helper.py` is there. The file goes before Enter, and the watch of `tests`
+    // sees it. The rename that the old field asks for makes nothing.
+    press(&mut app, KeyCode::F(2));
+    assert!(matches!(app.naming.as_ref(), Some((app::Naming::Rename(p, _), _)) if *p == target));
+    fs::remove_file(&target).unwrap();
+    let _unhold = Unhold(gate.clone());
+    watch_hit_with_scan_held(&mut app, &tests_dir, &gate);
+    ctrl(&mut app, 'a');
+    type_text(&mut app, "renamed");
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert!(app.naming.is_none() && !renamed.exists() && !target.exists() && other_dir.is_dir());
+    assert_eq!(msg(&app), "frn did not rename helper.py: it changed after frn listed it");
+    stale_row_refuses_keys(&mut app, &target);
+    app.msg = None;
+    ctrl(&mut app, 'x');
+    assert!(app.cut.is_none() && msg(&app) == "folder is still refreshing; try again", "Ctrl-X marks nothing");
+
+    // The scan ends: no row matches, and the keys act on nothing.
+    release_and_wait(&gate);
+    wait_filter(&mut app.tree);
+    assert!(app.tree.row_index(&target).is_none());
+    assert!(screen_row(&draw_at(&mut app, 80, 8), 1).starts_with("no matches"));
+    for code in [KeyCode::Right, KeyCode::F(2), KeyCode::Delete] {
+        press(&mut app, code);
+        assert!(app.naming.is_none() && app.prompt.is_none(), "{code:?} opens nothing");
+    }
+    assert_eq!(fs::read_dir(&tests_dir).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>(), ["other"]);
     let _ = (app.git.quit(), fs::remove_dir_all(&root));
 }

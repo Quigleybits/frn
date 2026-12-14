@@ -1,4 +1,4 @@
-//! Hardened, zero-dependency Linux `fork` + `execve` subprocess launcher (`A6`).
+//! Linux subprocess launcher using `fork` and `execve`.
 //!
 //! Pre-builds every `CString`, `argv`, `envp`, resolved executable path, and `cwd` BEFORE `fork()` so the child
 //! performs strictly async-signal-safe syscalls only between `fork()` and `execve()` / `_exit(127)`.
@@ -142,7 +142,7 @@ impl Child {
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         match self.reaped {
             ReapState::Exited(status) => return Ok(Some(status)),
-            ReapState::Gone => return Err(io::Error::from_raw_os_error(libc::ECHILD)),
+            ReapState::Gone => return Err(crate::fsio::os_err(libc::ECHILD)),
             ReapState::Running => {}
         }
         let mut raw: libc::c_int = 0;
@@ -173,7 +173,7 @@ impl Child {
         drop(self.stdin.take());
         match self.reaped {
             ReapState::Exited(status) => return Ok(status),
-            ReapState::Gone => return Err(io::Error::from_raw_os_error(libc::ECHILD)),
+            ReapState::Gone => return Err(crate::fsio::os_err(libc::ECHILD)),
             ReapState::Running => {}
         }
         let mut raw: libc::c_int = 0;
@@ -380,7 +380,7 @@ impl Command {
 
     /// Spawns the configured command. A bare program name that no `PATH` folder has gives `ENOENT`.
     pub fn spawn(&mut self) -> io::Result<Child> {
-        self.spawn_found()?.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
+        self.spawn_found()?.ok_or_else(|| crate::fsio::os_err(libc::ENOENT))
     }
 
     /// Spawns the configured command using `fork` + `execve` with zero post-fork allocation. `None` means only that no
@@ -390,7 +390,7 @@ impl Command {
     pub fn spawn_found(&mut self) -> io::Result<Option<Child>> {
         let prog_bytes = self.program.as_bytes();
         if prog_bytes.is_empty() {
-            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            return Err(crate::fsio::os_err(libc::ENOENT));
         }
         let prog_cstr = cstring_os(&self.program)?;
 
@@ -523,7 +523,7 @@ impl Command {
         let failed = if let Some(err) = read_err {
             Some(err)
         } else if got == 4 {
-            Some(io::Error::from_raw_os_error(i32::from_ne_bytes(buf)))
+            Some(crate::fsio::os_err(i32::from_ne_bytes(buf)))
         } else if got > 0 {
             Some(io::Error::other("child exec error pipe truncated"))
         } else {
@@ -547,7 +547,7 @@ impl Command {
         for (k, v) in &self.envs {
             let kb = k.as_bytes();
             if kb.is_empty() || kb.contains(&b'=') || kb.contains(&0) || v.as_bytes().contains(&0) {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                return Err(crate::fsio::os_err(libc::EINVAL));
             }
         }
         let mut path_val: Option<Vec<u8>> = None;
@@ -563,7 +563,7 @@ impl Command {
             entry.extend_from_slice(kb);
             entry.push(b'=');
             entry.extend_from_slice(vb);
-            out.push(CString::new(entry).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?);
+            out.push(CString::new(entry).map_err(|_| crate::fsio::os_err(libc::EINVAL))?);
             Ok(())
         };
         if !self.env_cleared {
@@ -581,7 +581,7 @@ impl Command {
 }
 
 fn cstring_os(s: &OsStr) -> io::Result<CString> {
-    CString::new(s.as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+    CString::new(s.as_bytes()).map_err(|_| crate::fsio::os_err(libc::EINVAL))
 }
 
 fn parse_fd_name(name: &[u8]) -> Option<RawFd> {
@@ -702,10 +702,10 @@ unsafe fn cloexec_above_stdio_via_proc() -> Result<(), i32> {
 /// or `ENOENT` for a dangling symlink, unless a later folder has a program that can run.
 fn resolve_program(program: &[u8], path: Option<&[u8]>, cwd: Option<&Path>) -> io::Result<Option<CString>> {
     if program.contains(&0) {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        return Err(crate::fsio::os_err(libc::EINVAL));
     }
     if program.contains(&b'/') {
-        return CString::new(program).map(Some).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL));
+        return CString::new(program).map(Some).map_err(|_| crate::fsio::os_err(libc::EINVAL));
     }
     let search = path.unwrap_or(b"/bin:/usr/bin");
     let mut rel_base: Option<PathBuf> = None;
@@ -758,7 +758,7 @@ fn resolve_program(program: &[u8], path: Option<&[u8]>, cwd: Option<&Path>) -> i
         let e = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES);
         saved_err = saved_err.or_else(|| entry_err(&cstr, e));
     }
-    saved_err.map_or(Ok(None), |e| Err(io::Error::from_raw_os_error(e)))
+    saved_err.map_or(Ok(None), |e| Err(crate::fsio::os_err(e)))
 }
 
 /// The errno to keep after a check of `path` failed with `e`, or `None` when its folder has no such entry. A symlink that

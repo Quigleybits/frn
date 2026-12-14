@@ -171,7 +171,7 @@ type GoFound = (PathBuf, bool, Option<RootPin>);
 
 type Going = (String, OneRx<Result<GoFound, StartErr>>, bool, Option<Pos>);
 
-/// The end of a file action, which runs on the UI thread when the result comes (R-F5-1 of fix 5).
+/// The end of a file action, which runs on the UI thread when the result comes.
 type Done = Box<dyn FnOnce(&mut App) + Send>;
 
 /// The stamps of the renamed open file from before and after the rename.
@@ -193,6 +193,27 @@ pub type Wrote = Result<(Disk, Option<(String, bool)>, Option<Key>, PathBuf), (P
 /// The open file at the key of a tree action, when it is the item or inside it: the number of its open, its path and
 /// its key.
 type Cap = (u64, PathBuf, Key);
+
+/// The item that Ctrl-X marked to move, with the keys of its folder and of the item as frn listed them.
+type Cut = (PathBuf, Option<(Key, Key)>);
+
+/// The open file after a move: its `Cap`, its stamps before and after, the ids of its folder before and after, and its
+/// real path.
+type Follow = Option<(Cap, Moved, (Id, Id), Option<PathBuf>)>;
+
+/// A press on a tree row: the item and what frn listed of it, the screen row and side of the pointer, and whether the
+/// release opens or closes the folder. A drag to another row makes it a move into the folder `dst`, which had the key
+/// `dst_key` when the drag showed it.
+#[cfg(feature = "extras")]
+pub struct TreeDrag {
+    pub src: PathBuf,
+    listed: Option<(Key, Key)>,
+    at: (u16, bool),
+    toggle: bool,
+    pub active: bool,
+    pub dst: Option<PathBuf>,
+    dst_key: Option<Key>,
+}
 
 /// Ends the state of a file action that gave no result.
 enum Lost {
@@ -220,7 +241,7 @@ pub struct Doc {
     seen: Option<Stamp>,
     /// The file on disk is not the text: it changed while the text had unsaved edits, or it cannot be read again.
     pub changed: bool,
-    /// True after a save failure until a subsequent save succeeds, driving a lasting red `not saved` status span (U1).
+    /// True after a save failure until a subsequent save succeeds, driving a lasting red `not saved` status span.
     pub save_failed: bool,
     pub syntax: Syntax,
     /// The number of the open that read the file, so a late result for an earlier open of it is dropped.
@@ -243,7 +264,7 @@ pub struct Doc {
     boundary_retry: Option<Instant>,
     /// Canonical resolved target path of this file on disk (used to recompute containment on root changes).
     pub real_target: Option<PathBuf>,
-    /// True when kernel `beneath()` rejected containment even if string prefixes matched (B1 cross-mount/ns).
+    /// True when kernel `beneath()` rejected containment even if string prefixes matched across mounts or namespaces.
     kernel_outside: bool,
     /// Canonical target when this path resolves outside its containment boundary via a leaf or parent symlink.
     pub out_link: Option<PathBuf>,
@@ -440,10 +461,10 @@ pub struct App {
     #[cfg(feature = "git")]
     git_debounce: Option<Instant>,
     pub msg: Option<(String, Tone)>,
-    /// When the notice of a mouse copy goes away (F11).
+    /// When the notice of a mouse copy goes away.
     pub msg_until: Option<Instant>,
     pub tree_width: u16,
-    /// True once the user has manually dragged the tree/editor divider, locking `tree_width` across resizes (U8).
+    /// True once the user has manually dragged the tree/editor divider, locking `tree_width` across resizes.
     tree_width_custom: bool,
     /// The terminal size at the last draw. Mouse input uses it to find the panes.
     pub size: (u16, u16),
@@ -460,7 +481,7 @@ pub struct App {
     pub going: Option<Going>,
     /// The end of the wait of the last path bar Enter, for both reads of a `path:line`.
     go_until: Instant,
-    /// The file that opens when its read ends (R-F5-1 of fix 5). A newer open takes its place.
+    /// The file that opens when its read ends. A newer open takes its place.
     pub opening: Option<PathBuf>,
     /// The number of the last open, and that of the last open from Alt-G.
     opens: u64,
@@ -501,7 +522,7 @@ pub struct App {
     select_drag: bool,
     bar_drag: Option<FieldKind>,
     #[cfg_attr(not(feature = "extras"), allow(dead_code))]
-    last_click: Option<(Instant, PathBuf)>,
+    pub(crate) last_click: Option<(Instant, PathBuf)>,
     #[cfg_attr(not(feature = "extras"), allow(dead_code))]
     last_text_click: Option<(Instant, Pos)>,
     last_bar_click: Option<(Instant, FieldKind, u16, u8)>,
@@ -526,6 +547,10 @@ pub struct App {
     latch: Option<Latch>,
     /// Ctrl-L opened the root field, and no other key or click came after it: Alt-C takes the root.
     chord: bool,
+    /// The item that Ctrl-X marked, until Ctrl-V moves it, Esc drops it or the root changes.
+    pub cut: Option<Cut>,
+    #[cfg(feature = "extras")]
+    pub tree_drag: Option<TreeDrag>,
 }
 
 /// The tree width: at least 12 columns and at most 60% of the screen.
@@ -642,6 +667,9 @@ impl App {
             #[cfg(feature = "git-write")]
             latch: None,
             chord: false,
+            cut: None,
+            #[cfg(feature = "extras")]
+            tree_drag: None,
         };
         if let Some(pin) = pin.filter(|p| p.real == app.tree.root) {
             app.tree.set_root_pin(Some(Arc::clone(&pin.fd)));
@@ -666,7 +694,7 @@ impl App {
 
     /// How long the main loop may sleep before a state that sends no wake needs a look: the `loading` note of a late
     /// preview, a Ctrl-N step whose tree reads have ended, and the git watchdog. The end of a background call wakes the
-    /// loop through `slow::wake_fd` instead (O01).
+    /// loop through `slow::wake_fd` instead.
     pub fn wake_in(&self, now: Instant) -> Option<Duration> {
         let step = (self.pending_create_step.is_some() && !self.tree.busy()).then_some(Duration::ZERO);
         let loading = self.pending_view.as_ref().map(|p| (p.started + LOADING_DELAY).saturating_duration_since(now));
@@ -807,14 +835,14 @@ impl App {
             match pending.rx.try_recv() {
                 Ok(Some((stamp, content))) => {
                     self.view = Some(View::from_loaded(pending.path, 0, stamp, content));
-                    self.preview_title_at = Some(Instant::now() + TITLE_DEBOUNCE);
+                    self.preview_title_at = Some(crate::slow::deadline(TITLE_DEBOUNCE));
                     draw = true;
                 }
                 Ok(None) | Err(TryRecvError::Disconnected) => {}
                 Err(TryRecvError::Empty) => {
                     if pending.started.elapsed() >= LOADING_DELAY {
                         self.view = Some(View::loading(pending.path, 0, Some(pending.rx)));
-                        self.preview_title_at = Some(Instant::now() + TITLE_DEBOUNCE);
+                        self.preview_title_at = Some(crate::slow::deadline(TITLE_DEBOUNCE));
                         draw = true;
                     } else {
                         self.pending_view = Some(pending);
@@ -834,7 +862,7 @@ impl App {
                 Err(TryRecvError::Empty) => self.root_job = Some((gen_id, rx)),
                 Err(TryRecvError::Disconnected) if gen_id == self.root_gen => {
                     if self.root_pin.is_none() && !self.root_rejected {
-                        self.root_retry = Some(Instant::now() + Duration::from_millis(50));
+                        self.root_retry = Some(crate::slow::deadline(Duration::from_millis(50)));
                     }
                 }
                 Err(TryRecvError::Disconnected) => {}
@@ -884,7 +912,7 @@ impl App {
                         && doc.boundary_pin.is_none()
                         && !doc.boundary_rejected
                     {
-                        doc.boundary_retry = Some(Instant::now() + Duration::from_millis(50));
+                        doc.boundary_retry = Some(crate::slow::deadline(Duration::from_millis(50)));
                     }
                 }
             }
@@ -908,7 +936,7 @@ impl App {
         draw | self.retry()
     }
 
-    /// The tests wait on this. The main loop needs no busy state: the end of each call wakes it (O01).
+    /// Tests wait for the view to settle. The main loop wakes as each call finishes.
     #[cfg(all(test, feature = "watch", any(feature = "git", feature = "extras")))]
     pub fn view_busy(&self) -> bool {
         self.pending_view.is_some() || self.view.as_ref().is_some_and(|v| v.job.is_some())
@@ -932,7 +960,7 @@ impl App {
             || !self.acts.is_empty()
     }
 
-    /// Starts a file action on its own thread (R-F5-1 of fix 5), and gives the channel of its result.
+    /// Starts a file action on its own thread and returns the result channel.
     /// Uses a boxed closure so callers share one non-generic spawn/channel path instead of monomorphizing per closure.
     #[inline(never)]
     fn start_boxed(key: &Path, f: Box<dyn FnOnce() -> Done + Send>, bg: bool) -> OneRx<Done> {
@@ -1090,7 +1118,7 @@ impl App {
         true
     }
 
-    /// Clears the notice of a mouse copy when its time is over. True when frn must draw again (F11).
+    /// Clears the notice of a mouse copy when its time is over. True when frn must draw again.
     pub fn expire(&mut self, now: Instant) -> bool {
         let due = self.msg_until.take_if(|t| *t <= now).is_some();
         // A later notice, for example a busy clipboard, stays.

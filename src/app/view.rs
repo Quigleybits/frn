@@ -195,7 +195,7 @@ impl App {
             Ok(Some((stamp, content))) => {
                 self.view = Some(View::from_loaded(path, 0, stamp, content));
                 self.pending_view = None;
-                self.preview_title_at = Some(Instant::now() + TITLE_DEBOUNCE);
+                self.preview_title_at = Some(crate::slow::deadline(TITLE_DEBOUNCE));
             }
             Ok(None) | Err(RecvTimeoutError::Disconnected) => {
                 self.view = Some(View::loading(path, 0, None));
@@ -208,7 +208,7 @@ impl App {
                 } else {
                     self.pending_view = Some(PendingView { path, rx, started });
                 }
-                self.preview_title_at = Some(Instant::now() + TITLE_DEBOUNCE);
+                self.preview_title_at = Some(crate::slow::deadline(TITLE_DEBOUNCE));
             }
         }
     }

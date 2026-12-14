@@ -426,7 +426,7 @@ impl Git {
     /// wait ends at the one deadline, so a pause between them cannot make the total longer.
     pub fn quit(&mut self) -> Option<String> {
         self.stop.store(true, Ordering::Relaxed);
-        let end = Instant::now() + Duration::from_millis(500);
+        let end = crate::slow::deadline(Duration::from_millis(500));
         if let Some((receive, ..)) = self.running.take() {
             let _ = receive.recv_until(end);
         }
@@ -439,7 +439,7 @@ impl Git {
         // A commit write is not stopped, and frn waits for its reap.
         #[cfg(feature = "git-write")]
         if let Some((receive, _, _, write)) = self.gutter.commit.take() {
-            let _ = receive.recv_until(if write { Instant::now() + Duration::from_secs(1 << 30) } else { end });
+            let _ = receive.recv_until(if write { crate::slow::deadline(Duration::from_secs(1 << 30)) } else { end });
         }
         #[cfg(feature = "git-write")]
         if let Some((link, run)) = self.gutter.push.take() {
@@ -553,7 +553,7 @@ impl Git {
     /// K waits `GIT_RETRY` before its next ahead attempt.
     fn wait(&mut self, key: Key) {
         self.ahead_wait.retain(|(k, _)| *k != key);
-        self.ahead_wait.push((key, Instant::now() + self.run_ahead_retry()));
+        self.ahead_wait.push((key, crate::slow::deadline(self.run_ahead_retry())));
     }
 
     /// Starts an ahead run for the current K when K has no shown state and does not wait, the slot is empty, and no
@@ -809,41 +809,50 @@ impl Git {
     /// The color of a row: its own mark, and for a closed folder the joined mark in and on it, with a conflict as
     /// Changed: purple if all its changes are staged, green if all are new, else yellow.
     pub fn mark(&self, path: &Path, closed_dir: bool) -> Option<Mark> {
-        let own = self.marks.get(path).copied();
-        if !closed_dir {
-            return own;
-        }
-        own.into_iter().chain(self.dirs.get(path).copied()).reduce(Mark::join).map(|m| m.min(Mark::Changed))
+        if closed_dir { self.shown(path, true, false).0 } else { self.marks.get(path).copied() }
     }
 
-    /// The color and the letter of a tree row. A file shows its own letter, else a dim `↑` (D3). A closed
-    /// folder keeps its color, with a red `!` when it holds a conflict (D4), else a dim `↑` when it holds an `↑` file
+    /// The color and the letter of a tree row. A file shows its own letter, else a dim `↑`. A closed
+    /// folder keeps its color, with a red `!` when it holds a conflict, else a dim `↑` when it holds an `↑` file
     /// and has no color. An open folder shows no letter.
     pub fn shown(&self, path: &Path, dir: bool, open: bool) -> (Option<Mark>, Option<Mark>) {
-        let color = self.mark(path, dir && !open);
-        let up = self.ahead.as_ref().filter(|a| a.paths.contains_key(path) || a.dirs.contains_key(path));
-        let up = up.map(|_| Mark::Ahead);
-        let letter = match (dir, open) {
-            (false, _) => self.marks.get(path).copied().or(up),
-            (true, true) => None,
-            _ if self.dirs.get(path).max(self.marks.get(path)) == Some(&Mark::Conflict) => Some(Mark::Conflict),
-            _ => up.filter(|_| color.is_none()),
+        let own = self.marks.get(path).copied();
+        if dir && open {
+            return (own, None);
+        }
+        let ahead = || {
+            let a = self.ahead.as_ref()?;
+            (a.paths.contains_key(path) || a.dirs.contains_key(path)).then_some(Mark::Ahead)
         };
-        (color, letter)
+        if !dir {
+            return (own, own.or_else(ahead));
+        }
+        let joined = own.into_iter().chain(self.dirs.get(path).copied()).reduce(Mark::join);
+        match joined {
+            Some(m) => (Some(m.min(Mark::Changed)), joined.filter(|&m| m == Mark::Conflict)),
+            None => (None, ahead()),
+        }
     }
 }
 
-/// The joined mark of each folder under `root` that holds a mark: New when all marks in it are New, Staged when all are
-/// Staged, Conflict when one is (D4), else Changed. `mark` adds the mark of the folder itself. A folder that has a mark as high already holds
-/// that mark in the folders above it, so the walk up stops there.
+/// A folder with a conflict shows Conflict. Otherwise it shows New or Staged if every mark agrees, and Changed
+/// for a mix. `mark` adds the folder's own mark. If the combined mark stays the same, its ancestors already
+/// account for it and the walk can stop.
 pub fn folders(root: &Path, marks: &Marks) -> Marks {
-    let mut dirs = Marks::new();
+    let mut dirs: Marks = crate::new_map();
     for (path, &mark) in marks {
         // The folders above the mark only: a mark on a folder itself stays in `marks`.
-        for dir in path.ancestors().skip(1).take_while(|d| d.starts_with(root) && *d != root) {
+        for dir in path.ancestors().skip(1) {
             match dirs.get_mut(dir) {
-                Some(old) if old.join(mark) == *old => break,
-                Some(old) => *old = old.join(mark),
+                Some(old) => {
+                    let joined = old.join(mark);
+                    if joined == *old {
+                        break;
+                    }
+                    *old = joined;
+                }
+                // Only strict descendants can enter the map. An existing entry already passed this check.
+                None if dir == root || !dir.starts_with(root) => break,
                 None => drop(dirs.insert(dir.to_path_buf(), mark)),
             }
         }
@@ -864,24 +873,24 @@ pub fn safe_args(filters: &str) -> Option<Vec<String>> {
         "-c".to_string(),
         "protocol.allow=never".to_string(),
     ];
-    let mut seen: Vec<&[u8]> = Vec::new();
     if !filters.is_empty() {
+        let mut seen = crate::new_set();
         for key in filters.strip_suffix('\0')?.split('\0') {
             if key.is_empty() || key.contains(char::is_control) {
                 return None;
             }
-            let (name, var) = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.'))?;
+            let (driver, var) = key.rsplit_once('.')?;
+            let name = driver.strip_prefix("filter.")?;
             let var_ok = matches!(var.bytes().next(), Some(b) if b.is_ascii_alphabetic())
                 && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
             if name.is_empty() || name.as_bytes().contains(&b'=') || !var_ok {
                 return None;
             }
-            let nb = name.as_bytes();
-            if !seen.contains(&nb) {
-                seen.push(nb);
+            if seen.insert(name) {
+                args.reserve(8);
                 for v in ["clean=", "smudge=", "process=", "required=false"] {
                     args.push("-c".to_string());
-                    args.push(format!("filter.{name}.{v}"));
+                    args.push([driver, ".", v].concat());
                 }
             }
         }
@@ -943,14 +952,14 @@ impl Deadline {
     pub fn after_with(limit: Duration, clock: fn() -> std::io::Result<u64>) -> std::io::Result<Deadline> {
         let limit_ns = limit.as_secs().saturating_mul(1_000_000_000).saturating_add(u64::from(limit.subsec_nanos()));
         let ns = clock()?.saturating_add(limit_ns);
-        Ok(Deadline { ns, wake: Instant::now() + limit })
+        Ok(Deadline { ns, wake: crate::slow::deadline(limit) })
     }
 
     /// The deadline at `ns` on the clock.
     #[cfg(test)]
     pub fn at(ns: u64) -> Deadline {
         let left = ns.saturating_sub(monotonic().unwrap_or(0));
-        Deadline { ns, wake: Instant::now() + Duration::from_nanos(left) }
+        Deadline { ns, wake: crate::slow::deadline(Duration::from_nanos(left)) }
     }
 
     /// True when the deadline and the time `grace` after it have passed. A failed read of the clock counts as passed,
@@ -1007,7 +1016,7 @@ pub unsafe fn arm_with(
                 return Err(std::io::Error::last_os_error());
             }
             if libc::getppid() != parent {
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                return Err(crate::fsio::os_err(libc::ESRCH));
             }
             let mut act: libc::sigaction = std::mem::zeroed();
             act.sa_sigaction = libc::SIG_DFL;
@@ -1019,7 +1028,7 @@ pub unsafe fn arm_with(
             libc::sigaddset(&mut set, libc::SIGALRM);
             let rc = libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
             if rc != 0 {
-                return Err(std::io::Error::from_raw_os_error(rc));
+                return Err(crate::fsio::os_err(rc));
             }
             // The timer of the deadline comes before the first read of the clock.
             let mut event: libc::sigevent = std::mem::zeroed();
@@ -1037,14 +1046,14 @@ pub unsafe fn arm_with(
                 return Err(std::io::Error::last_os_error());
             }
             if clock()? >= end.ns {
-                return Err(std::io::Error::from_raw_os_error(libc::ETIME));
+                return Err(crate::fsio::os_err(libc::ETIME));
             }
         }
         setup()?;
         // The setup can end after the deadline, before the signal of the timer comes.
         let now = clock()?;
         if now >= end.ns {
-            return Err(std::io::Error::from_raw_os_error(libc::ETIME));
+            return Err(crate::fsio::os_err(libc::ETIME));
         }
         // Linux deletes the timer at exec, so the alarm holds for git itself. It rounds up to a whole second.
         let secs = (end.ns - now) / 1_000_000_000 + 1;
@@ -1095,6 +1104,17 @@ pub fn left_with(
         run_stop.store(true, Ordering::Relaxed);
     }
     left
+}
+
+/// The fields of NUL-separated git output, as `split` gives them: a final NUL leaves an empty last field.
+#[inline(never)]
+pub fn nul_fields(out: &[u8]) -> impl Iterator<Item = &[u8]> {
+    out.split(|&b| b == 0)
+}
+
+#[inline(never)]
+pub fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// The marks of the repo at `root`, or why git did not start or did not give its whole output, so that the tree keeps
@@ -1162,14 +1182,8 @@ fn marks(
         let out = run(pre, args, args[0] == "rev-parse")?;
         answer(out, args[0], quiet).map_err(|e| failed.set(Some(e))).ok()
     };
-    let to_os = |args: Vec<String>| {
-        let mut out = Vec::with_capacity(args.len());
-        for a in args {
-            out.push(OsString::from(a));
-        }
-        out
-    };
-    let Some(safe) = safe_args("").map(to_os) else { return Base::default() };
+    let to_os = |args: Vec<String>| args.into_iter().map(OsString::from).collect::<Vec<_>>();
+    let Some(mut pre) = safe_args("").map(to_os) else { return Base::default() };
     // The status paths start at the top folder of the repo. git gives the folders from the top folder down to `root`,
     // so the top folder has the form of `root` and the marks have the paths of the tree rows. frn reads no path for
     // this, so a mount that does not answer cannot hold it. Status 128 is an answer of git only with its message
@@ -1179,7 +1193,7 @@ fn marks(
     // repo where the last run found one whose `.git` is still there (`no_repo_now`).
     // In a shallow repo, U is unknown, as history that ends at the boundary can give wrong counts and paths.
     let rev_parse = ["rev-parse", "--show-prefix", "--show-toplevel", "--absolute-git-dir", "--is-shallow-repository"];
-    let Some(Some(out)) = call(&safe, &rev_parse, &|code, errors| no_repo_now(code, errors, known)) else {
+    let Some(Some(out)) = call(&pre, &rev_parse, &|code, errors| no_repo_now(code, errors, known)) else {
         return Base::default();
     };
     // Fail closed if a Linux path contains a literal newline (which shifts the four rev-parse lines).
@@ -1198,8 +1212,8 @@ fn marks(
     // `core.worktree`) and that `git_dir` is not inside the opened folder when `up > 0`.
     let up = prefix.components().count();
     let k_root = crate::slow::key(root);
-    let k_work = crate::slow::key(&top.join(&prefix));
-    let k_git = crate::slow::key(&git_dir);
+    let k_work = crate::slow::key(&top.join(prefix));
+    let k_git = crate::slow::key(git_dir);
     let inside = k_git.starts_with(&k_work);
     let reported = top;
     let Some(top) = root.ancestors().nth(up).filter(|_| k_work == k_root && (up == 0 || !inside)) else {
@@ -1224,8 +1238,8 @@ fn marks(
         arg.push(path);
         arg
     };
-    let bound = [bind("--git-dir=", &git_dir), bind("--work-tree=", top)];
-    let mut pre: Vec<OsString> = safe.iter().cloned().chain(bound.iter().cloned()).collect();
+    let bound = [bind("--git-dir=", git_dir), bind("--work-tree=", top)];
+    pre.extend(bound.iter().cloned());
     // Exit 1 means no filter drivers. Any other failure, or a name that is not UTF-8 or that frn cannot turn off, is a
     // failure: git status is not safe then, and the old colors stay. `-z` prevents
     // newline-splitting tricks in driver names.
@@ -1237,7 +1251,8 @@ fn marks(
                 failed.set(Some("git config gave a filter name that frn cannot turn off".into()));
                 return Base::default();
             };
-            pre = to_os(args).into_iter().chain(bound).collect();
+            pre = to_os(args);
+            pre.extend(bound);
         }
         Some(None) => {}
         None => return Base::default(),
@@ -1252,7 +1267,7 @@ fn marks(
     let mut base = Base { dirs, marks, gone, top: Some(top.into()), timely, ..Base::default() };
     // The bound source, before the call for U: frn's top folder is the one that git gave, and HEAD is an oid or unborn.
     let id = if head.unborn { Some(None) } else { head.oid.clone().map(Some) }.filter(|_| reported == top);
-    (base.source, base.bind) = (id.map(|head| Source { id: (top.into(), git_dir.clone(), head) }), pre.clone());
+    (base.source, base.bind) = (id.map(|head| Source { id: (top.into(), git_dir.to_path_buf(), head) }), pre);
     let Some(oid) = head.oid.filter(|_| timely && head.upstream && shallow != Path::new("true")) else { return base };
     // `+0 -0`: U is HEAD. `+? -?`: the same binding and deadline resolve U, also when the marks then publish alone.
     // `@{upstream}` goes through the branch config to the full ref, so a tag or a branch with the same short name
@@ -1260,11 +1275,11 @@ fn marks(
     let up = match head.ab.as_slice() {
         b"+0 -0" => Some(oid.clone()),
         b"+? -?" => {
-            let mut spec = os_path(&head.name).into_os_string();
+            let mut spec = OsString::from(OsStr::from_bytes(&head.name));
             spec.push("@{upstream}^{commit}");
             let mut git = command(sandbox, root, end);
             git.arg("--no-optional-locks")
-                .args(&pre)
+                .args(&base.bind)
                 .args(["rev-parse", "--verify", "-q", "--end-of-options"])
                 .arg(spec);
             let out = finish_with(git, end, stop, Some(run_stop), cap, monotonic).ok().flatten();
@@ -1277,7 +1292,7 @@ fn marks(
 }
 
 /// The work of an ahead run for K, with `-C top` and the binding of the base run: the paths from the top
-/// folder whose net change against the merge base is not on the upstream (D3), and their folders under `root`. It
+/// folder whose net change against the merge base is not on the upstream, and their folders under `root`. It
 /// names the oids of K, never a ref. None when the diff fails or comes late.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -1310,7 +1325,7 @@ fn ahead(
     let mut got = Ahead::default();
     if !out.is_empty() {
         // Each change gives its status, then its path. `D` is a path that the commits delete.
-        let (mut paths, mut gone, mut items) = (Marks::new(), HashSet::new(), out.split(|&b| b == 0));
+        let (mut paths, mut gone, mut items) = (crate::new_map(), crate::new_set(), nul_fields(&out));
         while let (Some(status), Some(path)) = (items.next(), items.next().map(|p| top.join(os_path(p)))) {
             gone.extend((status == b"D").then(|| path.clone()));
             paths.insert(path, Mark::Ahead);
@@ -1359,7 +1374,7 @@ fn gutter(
         |args: &[&str], tail: &[&OsStr]| run(args, tail, None).ok().filter(|o| o.status.success()).map(|o| o.stdout);
     // Each item ends with a NUL, and they come in threes: the path, an attribute and its value.
     let (attrs, mut off) = (call(&["check-attr", "-z", "--all", "--"], &[raw])?, false);
-    let mut items = attrs.split(|&b| b == 0);
+    let mut items = nul_fields(&attrs);
     loop {
         match (items.next(), items.next(), items.next()) {
             (Some(b""), None, None) => break,
@@ -1441,7 +1456,7 @@ pub fn peek_rows(got: Result<Option<Output>, String>, list: bool) -> Option<Gut>
     let (mut rows, mut oids) = (Vec::new(), Vec::new());
     let malformed = || Gut::Note("no log: git gave a list that frn does not take".into());
     if let Some(o) = out.strip_suffix(b"\0") {
-        let mut items = o.split(|&b| b == 0);
+        let mut items = nul_fields(o);
         while let Some(id) = items.next() {
             let Some((oid, subject)) = hex(id).zip(items.next()) else { return Some(malformed()) };
             rows.push((' ', None, None, format!("{} {}", &oid[..7], String::from_utf8_lossy(subject))));
@@ -1817,7 +1832,6 @@ fn wait_for(
     };
     // The error output, for a call that asks for it, is read in the same loop (`Errors`).
     let mut errors = Errors::of(child.stderr.take());
-    let limit = if cap >= 1 << 20 { format!("{} MiB", cap >> 20) } else { format!("{cap} bytes") };
     let unread = |e: std::io::Error| Err(format!("frn could not read the output of git: {e}"));
     let mut stdout = Vec::new();
     let mut chunk = vec![0u8; 64 << 10];
@@ -1838,9 +1852,10 @@ fn wait_for(
                 break exit_of(bound, owned, &mut reap, std::mem::take(&mut stdout), &stopped, &mut || errors.drain());
             }
             Ok(n) if (stdout.len() + n) as u64 > cap => {
+                let limit = if cap >= 1 << 20 { format!("{} MiB", cap >> 20) } else { format!("{cap} bytes") };
                 break Err(format!("git gave more output than frn takes ({limit})"));
             }
-            Ok(n) => stdout.extend_from_slice(&chunk[..n]),
+            Ok(n) => stdout.extend_from_slice(crate::text::slice_to(&chunk, n)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => break unread(e),
         }
@@ -1900,7 +1915,7 @@ impl Bound {
     /// The pidfd of the child `id`, which frn takes right after the spawn. frn is the only reaper of its children
     /// (`kill::Ticket`), so the id is still that of git then, also when git ended.
     pub fn of(id: u32) -> std::io::Result<Bound> {
-        let pid = libc::pid_t::try_from(id).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let pid = libc::pid_t::try_from(id).map_err(|_| crate::fsio::os_err(libc::EINVAL))?;
         // SAFETY: pidfd_open takes integers only.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if fd < 0 {
@@ -1999,7 +2014,7 @@ fn fdinfo(fd: std::os::fd::RawFd) -> Option<String> {
         if rc >= 0 { Ok(rc as usize) } else { Err(std::io::Error::last_os_error()) }
     };
     let got = read_capped(read, &mut buf, INFO_TRIES, pid_line)?;
-    whole_lines(&buf[..got])
+    whole_lines(crate::text::slice_to(&buf, got))
 }
 
 /// The whole lines of `bytes`, each with its newline, as text, or None when they are not UTF-8. A last line with no
@@ -2027,7 +2042,7 @@ pub fn read_capped(
             Ok(0) => return Some(got),
             Ok(n) => {
                 got += n;
-                if done(&buf[..got]) {
+                if done(crate::text::slice_to(buf, got)) {
                     return Some(got);
                 }
             }
@@ -2255,8 +2270,8 @@ pub fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
 }
 
 /// A path from the bytes of git. On Linux a name need not be UTF-8.
-fn os_path(bytes: &[u8]) -> PathBuf {
-    <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes).into()
+fn os_path(bytes: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(bytes))
 }
 
 /// The branch headers of `git status --porcelain=v2 --branch`.
@@ -2284,25 +2299,28 @@ fn hex(bytes: &[u8]) -> Option<String> {
 /// or `2` record with only its index letter X set is staged, else new when X is `A`. The path is the rest of the item after a fixed count of
 /// fields, so it can hold spaces. The set holds each path whose records all have the work tree mode 000000.
 pub fn parse(top: &Path, out: &[u8]) -> (Marks, Head, HashSet<PathBuf>) {
-    let (mut marks, mut head, mut dead, mut live) = (Marks::new(), Head::default(), HashSet::new(), HashSet::new());
-    let mut items = out.split(|&b| b == 0);
+    let (mut marks, mut head, mut dead) = (crate::new_map(), Head::default(), crate::new_set());
+    let mut items = nul_fields(out);
     while let Some(item) = items.next() {
-        let field = |n: usize| item.splitn(n + 1, |&b| b == b' ').nth(n);
-        let mode = |n: usize| item.split(|&b| b == b' ').nth(n);
+        let entry = |mark, path: usize, mode: usize| {
+            let mut fields = status_fields(item, path + 1);
+            let missing = fields.nth(mode) == Some(&b"000000"[..]);
+            (mark, fields.nth(path - mode - 1), missing)
+        };
         let xy = |x: u8, y: u8| match (x, y) {
             (b'.', _) => Mark::Changed,
             (_, b'.') => Mark::Staged,
             (b'A', _) => Mark::New,
             _ => Mark::Changed,
         };
-        let (mark, path, mode) = match item {
-            [b'1', b' ', x, y, ..] => (xy(*x, *y), field(8), mode(5)),
+        let (mark, path, missing) = match item {
+            [b'1', b' ', x, y, ..] => entry(xy(*x, *y), 8, 5),
             [b'2', b' ', x, y, ..] => {
                 items.next();
-                (xy(*x, *y), field(9), mode(5))
+                entry(xy(*x, *y), 9, 5)
             }
-            [b'u', b' ', ..] => (Mark::Conflict, field(10), mode(6)),
-            [b'?', b' ', path @ ..] => (Mark::New, Some(path), None),
+            [b'u', b' ', ..] => entry(Mark::Conflict, 10, 6),
+            [b'?', b' ', path @ ..] => (Mark::New, Some(path), false),
             [b'#', b' ', ..] => {
                 let mut kv = item[2..].splitn(2, |&b| b == b' ');
                 let (key, value) = (kv.next().unwrap_or_default(), kv.next().unwrap_or_default());
@@ -2318,9 +2336,21 @@ pub fn parse(top: &Path, out: &[u8]) -> (Marks, Head, HashSet<PathBuf>) {
             _ => continue,
         };
         if let Some(path) = path.map(|p| top.join(os_path(p))) {
-            (if mode == Some(&b"000000"[..]) { &mut dead } else { &mut live }).insert(path.clone());
+            // Only the first record can add a deletion. Any live record rules it out for good.
+            if missing {
+                if !marks.contains_key(&path) {
+                    dead.insert(path.clone());
+                }
+            } else if !dead.is_empty() {
+                dead.remove(&path);
+            }
             marks.insert(path, mark);
         }
     }
-    (marks, head, &dead - &live)
+    (marks, head, dead)
+}
+
+/// The last field of a porcelain record is the path, which can contain spaces.
+pub fn status_fields(item: &[u8], n: usize) -> impl Iterator<Item = &[u8]> {
+    item.splitn(n, |&b| b == b' ')
 }

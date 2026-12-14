@@ -72,7 +72,7 @@ impl App {
             }
             ResolveDir::Transient => {
                 if self.root_pin.is_none() && !self.root_rejected {
-                    self.root_retry = Some(Instant::now() + crate::TICK);
+                    self.root_retry = Some(crate::slow::deadline(crate::TICK));
                 }
                 if recompute {
                     self.recompute_doc_containment();
@@ -128,7 +128,7 @@ impl App {
             Some(Ok(outcome)) => {
                 let _ = self.apply_root_resolve(outcome, false);
             }
-            Some(Err(())) => self.root_retry = Some(Instant::now() + Duration::from_millis(50)),
+            Some(Err(())) => self.root_retry = Some(crate::slow::deadline(Duration::from_millis(50))),
             None => self.root_job = Some((gen_id, rx)),
         }
     }
@@ -215,7 +215,7 @@ impl App {
                     && doc.boundary_pin.is_none()
                     && !doc.boundary_rejected
                 {
-                    doc.boundary_retry = Some(Instant::now() + crate::TICK);
+                    doc.boundary_retry = Some(crate::slow::deadline(crate::TICK));
                 }
                 false
             }
@@ -260,7 +260,7 @@ impl App {
             Ok(outcome) => self.apply_doc_boundary(outcome),
             Err(TryRecvError::Disconnected) => {
                 if let Some(doc) = &mut self.doc {
-                    doc.boundary_retry = Some(Instant::now() + Duration::from_millis(50));
+                    doc.boundary_retry = Some(crate::slow::deadline(Duration::from_millis(50)));
                 }
                 false
             }
@@ -273,8 +273,8 @@ impl App {
         }
     }
 
-    /// Recomputes `doc.out_link` purely in memory (zero filesystem syscalls, fail-closed on missing target or
-    /// boundary per B2) and invalidates stale approvals/prompts.
+    /// Recomputes `doc.out_link` in memory and clears stale approvals and prompts.
+    /// A missing target or boundary fails closed.
     pub(super) fn recompute_doc_containment(&mut self) {
         if let Some(doc) = &mut self.doc {
             if doc.path.starts_with(&self.tree.root) {
@@ -323,8 +323,13 @@ impl App {
             rebind.insert(p.to_path_buf());
         }
         self.tree.cancel_scan();
-        (self.tree, self.going, self.pending_create_step, self.pending_view, self.preview_title_at) =
-            (Tree::new(root), None, None, None, None);
+        // A mark from another root moves nothing.
+        (self.tree, self.going, self.pending_create_step, self.pending_view, self.preview_title_at, self.cut) =
+            (Tree::new(root), None, None, None, None, None);
+        #[cfg(feature = "extras")]
+        {
+            self.tree_drag = None;
+        }
         self.tree.watch_gen = watch_gen;
         self.tree.extend_watch_rebind(rebind);
         self.root_ver = self.next_ver();

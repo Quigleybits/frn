@@ -127,9 +127,11 @@ fn tree_filter_includes_closed_leaves_and_keeps_ancestors_of_matches() {
     fs::create_dir_all(root.join("closed_dir")).unwrap();
     fs::write(root.join("closed_dir/needle_hidden.txt"), "no").unwrap();
     let mut tree = Tree::new(root.clone());
-    // Open `parent/nested` (compact chain row).
-    let idx = tree.rows.iter().position(|r| r.name == "parent/nested").unwrap();
-    tree.open(idx);
+    // Open `parent`, then `nested`: each folder has its own row.
+    for name in ["parent", "nested"] {
+        let idx = tree.rows.iter().position(|r| r.name == name).unwrap();
+        tree.open(idx);
+    }
     tree.select_root();
     tree.set_filter("NEEDLE".into());
     wait_filter(&mut tree);
@@ -767,7 +769,7 @@ fn linux_inotify_watcher_and_trash_symlink_rejection() {
 
 #[test]
 fn a_trash_that_other_users_can_reach_is_made_private_before_the_move() {
-    // M10: Trash folders that the user owns and that group or other users can open, read or write become mode 700
+    // Trash folders that the user owns and that group or other users can open, read or write become mode 700
     // before the item moves, so an item from a private folder stays private.
     use std::os::unix::fs::PermissionsExt;
     let root = fixture("trashopen");

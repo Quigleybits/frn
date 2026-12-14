@@ -141,11 +141,11 @@ mod imp {
         unsafe {
             cmd.pre_exec(move || {
                 if stat_no_symlinks(&c_boundary).ok() != Some(boundary_id) {
-                    return Err(io::Error::from_raw_os_error(libc::ESTALE));
+                    return Err(crate::fsio::os_err(libc::ESTALE));
                 }
                 match stat_no_symlinks(&c_path) {
                     Ok((d, i)) if d == dev && i == ino => Ok(()),
-                    _ => Err(io::Error::from_raw_os_error(libc::ESTALE)),
+                    _ => Err(crate::fsio::os_err(libc::ESTALE)),
                 }
             });
         }
@@ -357,7 +357,7 @@ mod imp {
         match command(opener)?.spawn_found()? {
             Some(child) => Ok((child, opener.0)),
             None if opener.0 != "xdg-open" => Ok((command(("xdg-open", &[]))?.spawn()?, "xdg-open")),
-            None => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+            None => Err(crate::fsio::os_err(libc::ENOENT)),
         }
     }
 

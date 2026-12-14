@@ -108,9 +108,15 @@ fn diff_fast_path_and_stage_snap_single_cat_file() {
     assert_eq!(crate::diff::rows(b"\xff", b"\xff", no), None, "invalid UTF-8 rejected on equal sides");
     let over_rec = "\n".repeat(crate::diff::RECORDS + 1);
     assert_eq!(crate::diff::hunks(over_rec.as_bytes(), over_rec.as_bytes(), no), None, "record cap on equal sides");
-    let p = crate::stage::patch(b"f.rs", b"a\nb", b"a\nB", (1, 2, 1, 2), true);
+    let p = crate::stage::patch(b"f.rs", b"a\nb", b"a\nB", 1, true).unwrap();
     let ps = String::from_utf8(p).unwrap();
     assert!(ps.contains("-b\n\\ No newline at end of file\n+B\n\\ No newline at end of file\n"), "{ps}");
+    assert!(crate::stage::patch(b"f", b"a", b"b", 0, true).is_none());
+    assert!(crate::stage::patch(b"f", b"a", b"b", 2, true).is_none());
+    let second = crate::stage::patch(b"dir/a\t\"\\\xff", b"a\nb\nc\n", b"x\ny\nb\nz\n", 2, false).unwrap();
+    let second = String::from_utf8(second).unwrap();
+    assert!(second.starts_with("diff --git \"a/dir/a\\011\\\"\\\\\\377\" "), "{second}");
+    assert!(second.ends_with("@@ -3,2 +3,2 @@\n b\n-c\n+z\n"), "{second}");
     // Mock stage::snap mode 1 with equal blob OID but changed mode: cat-file runs once, both modes kept.
     let root = fixture("w4snap");
     let oid = "a".repeat(40);
@@ -128,10 +134,11 @@ fn diff_fast_path_and_stage_snap_single_cat_file() {
     };
     let snap = crate::stage::snap(&run, &root, "a.rs".as_ref(), 1, true).unwrap();
     assert_eq!(cats.get(), 1, "mode 1 reuses single cat-file when HEAD and index share blob OID");
-    assert_eq!(
-        snap.sides,
-        [Some(("100644".into(), b"hello\n".to_vec())), Some(("100755".into(), b"hello\n".to_vec()))]
-    );
+    let [Some((old_mode, old)), Some((new_mode, new))] = snap.sides else { panic!("missing side") };
+    assert_eq!((old_mode.as_str(), new_mode.as_str()), ("100644", "100755"));
+    assert_eq!(old.as_slice(), b"hello\n");
+    assert_eq!(new.as_slice(), b"hello\n");
+    assert!(std::rc::Rc::ptr_eq(&old, &new));
 }
 
 #[test]
@@ -141,6 +148,8 @@ fn buffer_find_ascii_case_insensitive_parity() {
     assert_eq!(b.find("AA"), [Pos::new(1, 0), Pos::new(1, 2)]);
     assert_eq!(b.find("a"), [Pos::new(1, 0), Pos::new(1, 1), Pos::new(1, 2), Pos::new(1, 3), Pos::new(3, 1)]);
     assert_eq!(b.find("foo_1"), [Pos::new(2, 0), Pos::new(2, 6)]);
+    // The last byte of the query is punctuation, even though '[' and '{' also differ by bit 5.
+    assert_eq!(Buffer::new("x[X{").find("x{"), [Pos::new(0, 2)]);
     assert!(Buffer::new("pure ascii line").find("é").is_empty());
     assert!(b.find("").is_empty());
     // Long ASCII queries (> 64 B) use KMP with ASCII folding and leftmost non-overlapping matches.
@@ -193,7 +202,7 @@ fn g2a_w5_editor_head_base_cache_reuses_on_edits_and_invalidates() {
         let Some(root) = g1_repo(root) else { return };
         git::STARTED.lock().unwrap().push((root.clone(), Vec::new()));
         let mut app = App::new_at(root.clone(), Some((root.join("z.toml"), None)));
-        // S9: opening and editing before pressing F6 starts ZERO hidden HEAD gutter jobs.
+        // Opening and editing before pressing F6 starts no hidden HEAD gutter jobs.
         g2a_until(&mut app, |app| app.doc.is_some() && app.git.settled && !app.git.busy());
         let count = || {
             let log = git::STARTED.lock().unwrap();
@@ -216,7 +225,7 @@ fn g2a_w5_editor_head_base_cache_reuses_on_edits_and_invalidates() {
         g2a_until(&mut app, |app| app.git.gutter.starts.len() > s && app.git.gutter_free());
         assert_eq!(count(), before, "edits reuse cached HEAD base with zero git spawns");
         assert_eq!(g2a_gut(&app), g2a_marks(&[0]));
-        // S9: an unchanged idle base poll keeps `pubs` and `gutter.base` intact and backs off poll interval to 60s.
+        // An unchanged idle base poll keeps `pubs` and `gutter.base` intact and backs off poll interval to 60s.
         let (pubs, s) = (app.git.pubs, app.git.gutter.starts.len());
         app.git.start(&root);
         g2a_until(&mut app, |app| !app.git.busy());
@@ -342,7 +351,7 @@ fn watch_sync_gating_and_invalidation() {
     let root = fs::canonicalize(fixture("w2a-n10")).unwrap();
     let dir_a = root.join("dir_a");
     let dir_b = root.join("dir_b");
-    let sub = root.join("A/sub");
+    let (dir_upper_a, sub) = (root.join("A"), root.join("A/sub"));
     fs::create_dir_all(&dir_a).unwrap();
     fs::create_dir_all(&dir_b).unwrap();
     fs::create_dir_all(&sub).unwrap();
@@ -355,7 +364,8 @@ fn watch_sync_gating_and_invalidation() {
     let (mut resync, mut stamp) = (true, None);
     // Initial sync runs; subsequent redraws with unchanged targets skip sync.
     assert!(crate::sync_watches(&mut w, &mut app, &mut resync, &mut stamp), "initial sync runs");
-    assert!(!resync && w.fully_watched() && !w.watching(&sub));
+    // A closed folder takes no watch: the tree shows none of its items.
+    assert!(!resync && w.fully_watched() && !w.watching(&dir_upper_a) && !w.watching(&sub));
     assert!(!crate::sync_watches(&mut w, &mut app, &mut resync, &mut stamp), "unchanged redraw skips sync");
     // Timestamp-only file write in root does not bump watch_gen or trigger resync.
     let gen0 = app.tree.watch_gen;
@@ -364,21 +374,21 @@ fn watch_sync_gating_and_invalidation() {
     assert!(until(&mut app, |a| !a.tree.busy()));
     assert_eq!(app.tree.watch_gen, gen0, "same stamp paths keep watch_gen");
     assert!(!crate::sync_watches(&mut w, &mut app, &mut resync, &mut stamp));
-    // Opening a folder adds its listing -> bumps watch_gen -> sync runs and watches A/sub.
+    // Opening a folder adds its listing -> bumps watch_gen -> sync runs and watches A, not its closed child A/sub.
     pick(&mut app, "A");
     press(&mut app, KeyCode::Right);
     assert!(until(&mut app, |a| !a.tree.busy()));
     assert_ne!(app.tree.watch_gen, gen0);
     assert!(crate::sync_watches(&mut w, &mut app, &mut resync, &mut stamp), "added listing triggers sync");
-    assert!(w.watching(&sub));
+    assert!(w.watching(&dir_upper_a) && !w.watching(&sub));
     assert!(!crate::sync_watches(&mut w, &mut app, &mut resync, &mut stamp));
-    // Closing A prunes its listing -> bumps watch_gen -> sync runs and unwatches A/sub.
+    // Closing A prunes its listing -> bumps watch_gen -> sync runs and unwatches A.
     let gen1 = app.tree.watch_gen;
     pick(&mut app, "A");
     press(&mut app, KeyCode::Left);
     assert_ne!(app.tree.watch_gen, gen1);
     assert!(crate::sync_watches(&mut w, &mut app, &mut resync, &mut stamp), "pruned listing triggers sync");
-    assert!(!w.watching(&sub));
+    assert!(!w.watching(&dir_upper_a));
     // Open `link` first and sync to baseline, then isolate ordered doc/pending_view/view parent changes with fixed watch_gen.
     pick(&mut app, "link");
     press(&mut app, KeyCode::Right);

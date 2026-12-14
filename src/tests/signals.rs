@@ -552,7 +552,7 @@ fn a_link_that_another_call_uses_shows_as_a_folder_and_is_read_again() {
 #[cfg(feature = "git")]
 #[test]
 fn a_root_below_the_repo_top_gets_its_marks_from_the_git_prefix() {
-    // X23: the top folder comes from `rev-parse --show-prefix`, with no read of a path.
+    // The top folder comes from `rev-parse --show-prefix`, with no read of a path.
     let root = std::fs::canonicalize(fixture("gitprefix")).unwrap();
     if !git_sandbox_here(&root) {
         return;

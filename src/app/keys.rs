@@ -75,15 +75,12 @@ impl App {
         if self.focus == Focus::Edit && self.doc_shown() && self.prompt.is_none() {
             // The paste puts `breaks + 1` lines in place of the lines of the selection, so the check counts the
             // document that the paste would make, before any copy of the text.
-            let over = self.doc.as_ref().is_some_and(|doc| {
-                let (a, b) = doc.buf.selection().unwrap_or((doc.buf.cur, doc.buf.cur));
-                doc.buf.lines.len() - (b.line - a.line) + crate::buffer::breaks(text) > MAX_LINES
-            });
-            if over {
-                let note = format!("cannot paste: the document would have more than {MAX_LINES} lines");
-                return self.bad_s(note);
-            }
             if let Some(doc) = &mut self.doc {
+                let (a, b) = doc.buf.selection().unwrap_or((doc.buf.cur, doc.buf.cur));
+                if doc.buf.lines.len() - (b.line - a.line) + crate::buffer::breaks(text) > MAX_LINES {
+                    let note = format!("cannot paste: the document would have more than {MAX_LINES} lines");
+                    return self.bad_s(note);
+                }
                 doc.buf.insert(&norm_eol(text, '\n'), Kind::Other);
                 doc.follow = false;
             }
@@ -103,9 +100,13 @@ impl App {
         {
             *c = c.to_ascii_lowercase();
         }
-        // A key while the button is down ends a text drag, so the release copies nothing.
+        // A key while the button is down ends a text drag or a tree move, so the release copies or moves nothing.
         (self.msg, self.msg_until, self.select_drag, self.bar_drag, self.last_bar_click) =
             (None, None, false, None, None);
+        #[cfg(feature = "extras")]
+        {
+            self.tree_drag = None;
+        }
         self.cancel_pending();
         let (quitting, chord) = (std::mem::take(&mut self.quitting), std::mem::take(&mut self.chord));
         // On laptops the F keys often control media/brightness, so each F-key action also has an Alt letter.
@@ -465,7 +466,7 @@ impl App {
         if let Some(going) = self.going.as_mut().filter(|g| g.0 == text) {
             return going.2 = true;
         }
-        (self.going, self.go_until) = (None, Instant::now() + slow::WAIT);
+        (self.going, self.go_until) = (None, slow::deadline(slow::WAIT));
         self.go_path(text.clone(), &text, None);
     }
 
@@ -636,7 +637,7 @@ impl App {
     }
 
     /// Puts `text` on frn's clip and the system clipboard, then shows `done`, or a note if the system clipboard is busy.
-    /// Ctrl-C, the end of a mouse drag and a double click copy the selection, if there is one (F10).
+    /// Ctrl-C, the end of a mouse drag and a double click copy the selection, if there is one.
     pub(super) fn copy_selection(&mut self) {
         let doc = self.doc.as_ref();
         if let Some(text) = doc.and_then(|d| d.buf.selection().map(|(a, z)| d.buf.slice(a, z))) {
@@ -721,10 +722,43 @@ impl App {
         true
     }
 
+    /// True when Ctrl-V and Esc reach the tree: it has the focus, and no field, overlay, prompt or Alt-G list takes them.
+    pub(crate) fn tree_has_keys(&self) -> bool {
+        self.can_follow_name(self.opens) && !self.tree.picking()
+    }
+
+    /// The folder that Ctrl-V or a drop on `row` moves an item into: a folder, or the folder of a file. The root path
+    /// row (no row) gives the root, and a note row gives none.
+    pub(super) fn drop_dir(&self, row: Option<&tree::Row>) -> Option<PathBuf> {
+        let Some(row) = row else { return Some(self.tree.root.clone()) };
+        match row {
+            _ if row.note => None,
+            _ if row.dir => Some(row.path()),
+            _ => Some(row.parent_dir()?.to_path_buf()),
+        }
+    }
+
+    /// The item `path` as frn lists it once its folders read again, or none with a notice.
+    #[inline(never)]
+    fn settled(&mut self, path: &Path, is_dir: bool) -> Option<Option<(Key, Key)>> {
+        if !self.sync_tree_target(path) {
+            return None;
+        }
+        let listed = self.tree.settled_item(path, is_dir);
+        if listed.is_none() {
+            self.bad("that item is gone");
+        }
+        listed
+    }
+
+    /// The path of the selected item and whether it is a folder. Only the keys that act on the item make the path.
+    fn selected_item(&self) -> Option<(PathBuf, bool)> {
+        self.tree.selected().filter(|r| !r.note).map(|r| (r.path(), r.dir))
+    }
+
     #[inline(never)]
     pub(super) fn tree_key(&mut self, code: KeyCode, ctrl: bool, alt: bool) {
         let page = self.page() as isize;
-        let selected = self.tree.selected().filter(|r| !r.note).map(|r| (r.path(), r.dir));
         // New, rename, trash and the filter stay in the full tree.
         let pick = self.tree.picking();
         match code {
@@ -748,31 +782,45 @@ impl App {
                 return (self.bar, self.replay, self.field_rect) = (Some(self.root_bar()), None, None);
             }
             // F2, or Right on a file: rename in place.
-            KeyCode::F(2) | KeyCode::Right if code == KeyCode::F(2) || selected.as_ref().is_some_and(|s| !s.1) => {
-                let Some((path, is_dir)) = selected.filter(|_| !pick) else { return };
-                if !self.sync_tree_target(&path) {
-                    return;
-                }
-                let Some(listed) = self.tree.settled_item(&path, is_dir) else {
-                    self.bad("that item is gone");
-                    return;
-                };
-                let name = crate::fsio::leaf_text(&path);
+            KeyCode::F(2) | KeyCode::Right
+                if code == KeyCode::F(2) || self.tree.selected().is_some_and(|r| !r.note && !r.dir) =>
+            {
+                let Some((path, is_dir)) = self.selected_item().filter(|_| !pick) else { return };
+                let Some(listed) = self.settled(&path, is_dir) else { return };
+                let name = crate::fsio::leaf_text(&path).into_owned();
                 return (self.naming, self.replay, self.field_rect) =
                     (Some((Naming::Rename(path, listed), Bar::new(name))), None, None);
             }
             KeyCode::Delete if !pick => {
-                let Some((path, is_dir)) = selected else { return };
-                if !self.sync_tree_target(&path) {
-                    return;
-                }
-                let Some(listed) = self.tree.settled_item(&path, is_dir) else {
-                    self.bad("that item is gone");
-                    return;
-                };
+                let Some((path, is_dir)) = self.selected_item() else { return };
+                let Some(listed) = self.settled(&path, is_dir) else { return };
                 return self.set_prompt(Prompt::Delete(path, listed));
             }
+            // Ctrl-X marks the item to move, or drops the mark on the marked item. Ctrl-V moves it into the selected
+            // folder, beside the selected file, or into the root from the root path row.
+            KeyCode::Char('x') if ctrl && !pick => {
+                let Some((path, is_dir)) = self.selected_item() else { return };
+                if self.cut.take_if(|c| c.0.as_os_str() == path.as_os_str()).is_none()
+                    && let Some(listed) = self.settled(&path, is_dir)
+                {
+                    self.cut = Some((path, listed));
+                }
+                return;
+            }
+            KeyCode::Char('v') if ctrl && !pick => {
+                let dir = match self.tree.root_selected {
+                    true => self.drop_dir(None),
+                    false => self.tree.selected().and_then(|r| self.drop_dir(Some(r))),
+                };
+                if let Some(dir) = dir
+                    && let Some(cut) = self.cut.take()
+                {
+                    self.cut = self.move_into(cut, dir, None);
+                }
+                return;
+            }
             KeyCode::Char('c') if ctrl => {
+                let selected = self.selected_item();
                 if let Some(path) =
                     selected.as_ref().map(|s| &s.0).or(self.tree.root_selected.then_some(&self.tree.root))
                 {
@@ -800,6 +848,7 @@ impl App {
                 }
                 self.tree.set_filter(query);
             }
+            KeyCode::Esc if self.cut.is_some() => return self.cut = None,
             KeyCode::Up => self.tree.move_by(-1),
             KeyCode::Down => self.tree.move_by(1),
             KeyCode::PageUp => self.tree.move_by(-page),
@@ -962,7 +1011,8 @@ impl App {
             }
             KeyCode::Enter => {
                 let Some(hit) = ps.hits.get(ps.sel) else { return };
-                let (rel, line, col, ps_gen, ps_ver) = (hit.rel.clone(), hit.line, hit.col, ps.root_gen, ps.root_ver);
+                let (rel, line, col, ps_gen, ps_ver) =
+                    (hit.rel().to_path_buf(), hit.line, hit.col, ps.root_gen, ps.root_ver);
                 let pos = Pos::new(line.saturating_sub(1) as usize, col as usize);
                 self.psearch = None;
                 self.field_rect = None;
@@ -1007,8 +1057,11 @@ impl App {
 }
 
 #[inline(never)]
-fn norm_eol(text: &str, to: char) -> String {
+fn norm_eol(text: &str, to: char) -> std::borrow::Cow<'_, str> {
     let b = text.as_bytes();
+    if crate::simd::find_byte(b, b'\r').is_none() && (to == '\n' || crate::simd::find_byte(b, b'\n').is_none()) {
+        return text.into();
+    }
     let mut out = String::with_capacity(b.len());
     let (mut start, mut i) = (0, 0);
     while i < b.len() {
@@ -1023,5 +1076,5 @@ fn norm_eol(text: &str, to: char) -> String {
         i += 1;
     }
     out.push_str(&text[start..]);
-    out
+    out.into()
 }

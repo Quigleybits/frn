@@ -5,12 +5,13 @@
 use crate::buffer::{Fail, find_ci_bytes};
 use crate::fsio::openat2_raw;
 use crate::pathbar::Bar;
+use crate::simd::find_byte;
 use std::ffi::{CStr, OsStr};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -28,10 +29,16 @@ const BATCH_INTERVAL: Duration = Duration::from_millis(15);
 pub(crate) const RESOLVE_CONTAINED: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct HitPath {
+    display: String,
+    /// Only needed if UTF-8 replacement, tab expansion or sanitization changed the bytes.
+    native: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
-    pub rel: PathBuf,
-    /// Sanitized relative path ready for rendering (zero control/escape/bidi chars).
-    pub display_path: String,
+    /// All matches from a file share its path.
+    path: Arc<HitPath>,
     /// 1-based line number.
     pub line: u32,
     /// 0-based Unicode scalar column of the match start on that line.
@@ -42,6 +49,17 @@ pub struct Hit {
     pub match_start: u16,
     /// Byte length of the matched text within `snippet`.
     pub match_len: u16,
+}
+
+impl Hit {
+    /// Exact native bytes for opening the file, even when two names display the same way.
+    pub fn rel(&self) -> &Path {
+        self.path.native.as_deref().unwrap_or_else(|| Path::new(&self.path.display))
+    }
+
+    pub fn display_path(&self) -> &str {
+        &self.path.display
+    }
 }
 
 #[derive(Default)]
@@ -668,21 +686,11 @@ fn walk_root(
     }
 }
 
-#[inline]
-fn find_byte(hay: &[u8], byte: u8) -> Option<usize> {
-    if hay.is_empty() {
-        return None;
-    }
-    // SAFETY: `hay` is valid for `hay.len()` bytes; `memchr` returns null or a pointer within `hay`.
-    let p = unsafe { libc::memchr(hay.as_ptr().cast(), libc::c_int::from(byte), hay.len()) };
-    (!p.is_null()).then(|| p as usize - hay.as_ptr() as usize)
-}
-
 struct FileCtx<'a> {
     rel_bytes: &'a [u8],
     needle: &'a [u8],
     kmp: &'a mut Option<Fail>,
-    cached: Option<(PathBuf, String)>,
+    cached: Option<Arc<HitPath>>,
     line_no: u32,
     line_char_off: usize,
     line_matched: bool,
@@ -696,18 +704,16 @@ impl FileCtx<'_> {
         }
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         let Some(m) = find_ci_bytes(raw, self.needle, self.kmp) else { return true };
-        let (rel, display_path) = self
-            .cached
-            .get_or_insert_with(|| {
-                let p = PathBuf::from(OsStr::from_bytes(self.rel_bytes));
-                let disp = crate::text::clean(&p.to_string_lossy());
-                (p, disp)
-            })
-            .clone();
+        let path = self.cached.get_or_insert_with(|| {
+            let rel = OsStr::from_bytes(self.rel_bytes);
+            let display = crate::text::clean(&rel.to_string_lossy());
+            let native = (display.as_bytes() != self.rel_bytes).then(|| PathBuf::from(rel));
+            Arc::new(HitPath { display, native })
+        });
         let col = (self.line_char_off + utf8_chars(&raw[..m])).min(u32::MAX as usize) as u32;
         let (snippet, match_start, match_len) = make_snippet(raw, m, self.needle.len(), self.line_char_off > 0);
         self.line_matched = true;
-        sink.push(Hit { rel, display_path, line: self.line_no, col, snippet, match_start, match_len })
+        sink.push(Hit { path: Arc::clone(path), line: self.line_no, col, snippet, match_start, match_len })
     }
 }
 
@@ -805,7 +811,7 @@ fn ignorable_walk_err(e: &io::Error) -> bool {
 
 #[inline(never)]
 fn push_clean(out: &mut String, raw: &[u8]) {
-    out.push_str(&crate::text::clean(&String::from_utf8_lossy(raw)));
+    crate::text::push_clean(out, &String::from_utf8_lossy(raw));
 }
 
 fn utf8_chars(bytes: &[u8]) -> usize {
@@ -829,8 +835,10 @@ pub(crate) fn make_snippet(raw: &[u8], match_off: usize, needle_len: usize, has_
         }
     }
     let m_clip = m_end.min(we);
-    let mut out = String::new();
-    if has_prefix || ws > lead {
+    let prefix = has_prefix || ws > lead;
+    let ellipses = usize::from(prefix) + usize::from(we < raw.len());
+    let mut out = String::with_capacity(we - ws + ellipses * '…'.len_utf8());
+    if prefix {
         out.push('…');
     }
     push_clean(&mut out, &raw[ws..match_off]);

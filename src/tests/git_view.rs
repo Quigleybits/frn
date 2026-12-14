@@ -264,7 +264,7 @@ fn g2a_the_gutter_follows_its_head_and_saves_starts_after_the_last_reap_and_refu
         assert_eq!(app.git.gutter.got.clone(), old, "the old result comes whole and is dropped");
         release(&fresh);
         g2a_until(&mut app, |app| g2a_gut(app) == a_marks && app.git.gutter_free());
-        // Replacing an open file by a symlink is refused even while its W5 HEAD base cache is warm.
+        // Replacing an open file by a symlink is refused even while its HEAD base cache is warm.
         assert!(app.git.gutter.base.is_some(), "z.toml HEAD base cache is warm");
         fs::remove_file(root.join("z.toml")).unwrap();
         std::os::unix::fs::symlink("a.rs", root.join("z.toml")).unwrap();

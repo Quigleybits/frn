@@ -927,7 +927,7 @@ fn boundary_root_move_ancestor_rename_parent_swap_and_alt_o() {
         ));
         assert!(crate::app::canon_start_target(&p2b_file).is_err());
 
-        // Delayed nested open through symlink parent refuses symlink parent on B32 switch.
+        // A delayed open must detect a change to the symlink parent.
         let r_sym = base.join("delayed-sym");
         fs::create_dir(&r_sym).unwrap();
         let out_file = outside.join("secret.txt");
@@ -972,7 +972,7 @@ fn preview_cross_mount_prefix_spoof_refused() {
             _ => panic!("initial pin_dir failed"),
         };
 
-        // Case 1 (B1 exact exploit): Child unshares a second mount namespace and bind-mounts `outside` over `root`.
+        // In the first case, the child unshares a second mount namespace and bind-mounts `outside` over `root`.
         // A symlink inside `root` pointing to `/proc/<child>/root/<root>/secret.txt` resolves in the parent's procfs
         // `readlink(/proc/self/fd/<fd>)` to `<root>/secret.txt` (IDENTICAL string prefix to `root.real`!), yet
         // belongs to the child's mount namespace. `beneath()` + `preview::load_in_pin` MUST refuse it!
@@ -1035,7 +1035,7 @@ fn preview_cross_mount_prefix_spoof_refused() {
         let spoof_target = PathBuf::from(format!("/proc/{pid}/root{}/secret.txt", root.display()));
         let spoof_link = root.join("spoof.txt");
         std::os::unix::fs::symlink(&spoof_target, &spoof_link).unwrap();
-        // Verify precondition: `/proc/self/fd` string literally starts with `root.real` (the exact B1 trap!).
+        // Check that the `/proc/self/fd` path begins with `root.real`.
         let opath = crate::app::open_at(libc::AT_FDCWD, &spoof_link, libc::O_PATH).unwrap();
         let fd_str = fs::read_link(crate::app::fd_path(&opath)).unwrap();
         assert!(
@@ -1127,7 +1127,7 @@ fn preview_cross_mount_prefix_spoof_refused() {
 fn out_link_fail_closed_openat2_permanent_and_depth_65() {
     let base = fs::canonicalize(fixture("outlink-depth65")).unwrap();
 
-    // B2: `out_link_for` MUST fail closed whenever `real_target` is `None` OR `boundary` is `None`.
+    // `out_link_for` fails closed if either `real_target` or `boundary` is missing.
     let pin = match crate::app::pin_dir(&base, None, false, None) {
         crate::app::ResolveDir::Ok(p) => p,
         _ => panic!("pin_dir failed"),
@@ -1145,8 +1145,8 @@ fn out_link_fail_closed_openat2_permanent_and_depth_65() {
         "B2: None boundary must fail closed"
     );
 
-    // B3: Permanent `openat2` errors (`ENOSYS`, `EPERM`, `EACCES`, `ENOENT`, `ENOTDIR`, `ELOOP`) MUST NOT spin in a
-    //     1-second retry loop; `ENOSYS` carries a clear Linux 5.8+ message.
+    // Permanent `openat2` errors must stop the one-second retry loop. For `ENOSYS` the message also explains
+    // the minimum kernel version.
     assert!(
         matches!(
             crate::app::classify_openat2_err(libc::ENOSYS),

@@ -116,13 +116,13 @@ const NON_TRANS_ZW_DELTA: &[u8] = &[
 const KHMER_COENG_MASK: u64 = 0x0000_9885_39EF_DEF7;
 
 #[inline]
-fn read_varint(table: &[u8], i: &mut usize) -> u32 {
+const fn read_varint(table: &[u8], i: &mut usize) -> u32 {
     let mut val = 0u32;
     let mut shift = 0u32;
     while *i < table.len() {
         let b = table[*i];
         *i += 1;
-        val |= u32::from(b & 0x7F) << shift;
+        val |= ((b & 0x7F) as u32) << shift;
         if (b & 0x80) == 0 {
             break;
         }
@@ -131,45 +131,89 @@ fn read_varint(table: &[u8], i: &mut usize) -> u32 {
     val
 }
 
-#[inline(never)]
-fn contains_delta(cp: u32, table: &[u8]) -> bool {
-    let mut i = 0usize;
-    let mut prev = 0u32;
-    while i < table.len() {
-        let head = read_varint(table, &mut i);
-        let start = prev + (head >> 3);
-        if cp < start {
-            return false;
+const fn range(table: &[u8], i: &mut usize, prev: u32) -> (u32, u32) {
+    let head = read_varint(table, i);
+    let start = prev + (head >> 3);
+    let tag = head & 7;
+    let end = start + if tag == 7 { 7 + read_varint(table, i) } else { tag };
+    (start, end)
+}
+
+/// Save the decoder state at evenly spaced range boundaries at compile time.
+/// Each entry holds the first possible code point and the byte offset of its range.
+const fn checkpoints<const N: usize>(table: &[u8]) -> [(u32, u32); N] {
+    assert!(N > 0 && table.len() <= u32::MAX as usize);
+    let mut jumps = [(0, 0); N];
+    let (mut prev, mut i, mut n) = (0, 0, 1);
+    while n < N {
+        while i < n * table.len() / N {
+            prev = range(table, &mut i, prev).1 + 1;
         }
-        let tag = head & 7;
-        let end = start + if tag == 7 { 7 + read_varint(table, &mut i) } else { tag };
-        if cp <= end {
-            return true;
-        }
-        prev = end + 1;
+        jumps[n] = (prev, i as u32);
+        n += 1;
     }
-    false
+    jumps
+}
+
+struct Table {
+    bytes: &'static [u8],
+    jumps: &'static [(u32, u32)],
+}
+
+impl Table {
+    #[inline(never)]
+    fn contains(&self, cp: u32) -> bool {
+        // Low code points are cheaper to read from the start of the table.
+        let (mut prev, offset) = if cp < 0x400 {
+            (0, 0)
+        } else {
+            // The first checkpoint is (0, 0), so there is always a predecessor.
+            let n = self.jumps.partition_point(|&(first, _)| first <= cp);
+            self.jumps[n - 1]
+        };
+        let mut i = offset as usize;
+        while i < self.bytes.len() {
+            let (start, end) = range(self.bytes, &mut i, prev);
+            if cp <= end {
+                return cp >= start;
+            }
+            prev = end + 1;
+        }
+        false
+    }
+}
+
+const ZERO_WIDTH: Table = Table { bytes: ZERO_WIDTH_DELTA, jumps: &checkpoints::<16>(ZERO_WIDTH_DELTA) };
+const WIDE_WIDTH: Table = Table { bytes: WIDE_WIDTH_DELTA, jumps: &checkpoints::<8>(WIDE_WIDTH_DELTA) };
+const EMOJI_PRES: Table = Table { bytes: EMOJI_PRES_DELTA, jumps: &checkpoints::<5>(EMOJI_PRES_DELTA) };
+const VS16_START: Table = Table { bytes: VS16_START_DELTA, jumps: &checkpoints::<6>(VS16_START_DELTA) };
+const MOD_BASE: Table = Table { bytes: MOD_BASE_DELTA, jumps: &checkpoints::<2>(MOD_BASE_DELTA) };
+const NON_TRANS_ZW: Table = Table { bytes: NON_TRANS_ZW_DELTA, jumps: &checkpoints::<3>(NON_TRANS_ZW_DELTA) };
+
+/// Common ranges with no contextual state. Below U+0483 the only non-spacing
+/// entries from U+00A0 onward are soft hyphen and the combining diacritics.
+fn simple_width(cp: u32) -> Option<u8> {
+    match cp {
+        0x00A0..=0x0482 => Some(u8::from(!matches!(cp, 0x00AD | 0x0300..=0x036F))),
+        0x3400..=0x9FFF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0x20000..=0x2FFFD => Some(2),
+        0x17D8 => Some(3),
+        _ => None,
+    }
 }
 
 /// Returns the single-scalar terminal display width (`0`, `1`, `2`, or `3`) across all 1,112,064 scalars.
 #[inline(never)]
 pub fn char_width(ch: char) -> usize {
     let cp = ch as u32;
-    if (0x20..0x7F).contains(&cp) || (0x00AE..=0x02FF).contains(&cp) {
-        return 1;
-    }
     if cp < 0xA0 {
-        return 0;
+        return usize::from((0x20..0x7F).contains(&cp));
     }
-    if matches!(cp, 0x3400..=0x9FFF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0x20000..=0x2FFFD) {
-        return 2;
+    if let Some(w) = simple_width(cp) {
+        return usize::from(w);
     }
-    if cp == 0x17D8 {
-        return 3;
-    }
-    if contains_delta(cp, ZERO_WIDTH_DELTA) {
+    if ZERO_WIDTH.contains(cp) {
         0
-    } else if contains_delta(cp, WIDE_WIDTH_DELTA) {
+    } else if WIDE_WIDTH.contains(cp) {
         2
     } else {
         1
@@ -308,25 +352,25 @@ fn is_joining_group_lam(c: char) -> bool {
 
 #[inline]
 fn starts_vs16(cp: u32) -> bool {
-    contains_delta(cp, VS16_START_DELTA)
+    VS16_START.contains(cp)
 }
 
 #[inline]
 fn starts_vs15_text(cp: u32) -> bool {
-    !matches!(cp, 0x1F21A | 0x1F22F) && contains_delta(cp, VS16_START_DELTA) && contains_delta(cp, EMOJI_PRES_DELTA)
+    !matches!(cp, 0x1F21A | 0x1F22F) && VS16_START.contains(cp) && EMOJI_PRES.contains(cp)
 }
 
 fn lookup_non_ascii(c: char) -> (i8, State) {
     let cp = c as u32;
+    if let Some(w) = simple_width(cp) {
+        return (w as i8, State::DEFAULT);
+    }
     match cp {
-        0x00AE..=0x02FF => return (1, State::DEFAULT),
-        0x3400..=0x9FFF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0x20000..=0x2FFFD => return (2, State::DEFAULT),
         0x05DC => return (1, State::HEBREW_LAMED),
         0x0622..=0x0623 | 0x0625 | 0x0627 | 0x0671..=0x0673 | 0x0675 | 0x0773..=0x0774 | 0x0870..=0x0882 => {
             return (1, State::JOIN_ALEF);
         }
         0x1780..=0x17AF if ((KHMER_COENG_MASK >> (cp - 0x1780)) & 1) != 0 => return (1, State::KHMER_COENG),
-        0x17D8 => return (3, State::DEFAULT),
         0x1A10 => return (1, State::BUGINESE_YA),
         0x2D31..=0x2D65 | 0x2D6F => return (1, State::TIFINAGH),
         0xA4FC..=0xA4FD => return (1, State::LISU_TONE),
@@ -340,10 +384,10 @@ fn lookup_non_ascii(c: char) -> (i8, State) {
         0x1F3FB..=0x1F3FF => return (2, State::EMOJI_MODIFIER),
         _ => {}
     }
-    if contains_delta(cp, ZERO_WIDTH_DELTA) {
+    if ZERO_WIDTH.contains(cp) {
         (0, State::DEFAULT)
-    } else if contains_delta(cp, WIDE_WIDTH_DELTA) {
-        if contains_delta(cp, EMOJI_PRES_DELTA) { (2, State::EMOJI_PRES) } else { (2, State::DEFAULT) }
+    } else if WIDE_WIDTH.contains(cp) {
+        if EMOJI_PRES.contains(cp) { (2, State::EMOJI_PRES) } else { (2, State::DEFAULT) }
     } else {
         (1, State::DEFAULT)
     }
@@ -399,9 +443,7 @@ fn width_in_str(c: char, mut next: State) -> (i8, State) {
 
         match (next, c) {
             (State::JOIN_ALEF, _) if is_joining_group_lam(c) => return (0, State::DEFAULT),
-            (State::JOIN_ALEF, _)
-                if contains_delta(cp, ZERO_WIDTH_DELTA) && !contains_delta(cp, NON_TRANS_ZW_DELTA) =>
-            {
+            (State::JOIN_ALEF, _) if ZERO_WIDTH.contains(cp) && !NON_TRANS_ZW.contains(cp) => {
                 return (0, State::JOIN_ALEF);
             }
 
@@ -418,7 +460,7 @@ fn width_in_str(c: char, mut next: State) -> (i8, State) {
             (State::LISU_TONE, '\u{A4F8}'..='\u{A4FB}') => return (0, State::DEFAULT),
             (State::ZWJ_OLD_TURKIC_I, '\u{10C32}') => return (0, State::DEFAULT),
 
-            (State::EMOJI_MODIFIER, _) if contains_delta(cp, MOD_BASE_DELTA) => return (0, State::EMOJI_PRES),
+            (State::EMOJI_MODIFIER, _) if MOD_BASE.contains(cp) => return (0, State::EMOJI_PRES),
 
             (State::REGIONAL_INDICATOR | State::SEVERAL_RI, '\u{1F1E6}'..='\u{1F1FF}') => {
                 return (1, State::SEVERAL_RI);
@@ -451,7 +493,7 @@ fn width_in_str(c: char, mut next: State) -> (i8, State) {
             (State::TAG_A3 | State::TAG_A4 | State::TAG_A5 | State::TAG_A6 | State::TAG_D3, '\u{1F3F4}') => {
                 return (0, State::EMOJI_PRES);
             }
-            (State::ZWJ_EMOJI, _) if contains_delta(cp, EMOJI_PRES_DELTA) => return (0, State::EMOJI_PRES),
+            (State::ZWJ_EMOJI, _) if EMOJI_PRES.contains(cp) => return (0, State::EMOJI_PRES),
 
             (State::KIRAT_E, '\u{16D63}' | '\u{16D69}') | (State::KIRAT_AI, '\u{16D63}') => {
                 return (0, State::DEFAULT);
@@ -483,6 +525,34 @@ pub fn str_width(s: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{char_width, str_width};
+
+    #[test]
+    fn low_scalar_widths_match_the_packed_ranges() {
+        for cp in 0xA0..=0x482 {
+            let width = if super::ZERO_WIDTH.contains(cp) { 0 } else { 1 };
+            assert!(!super::WIDE_WIDTH.contains(cp));
+            assert_eq!(super::simple_width(cp), Some(width));
+        }
+    }
+
+    #[test]
+    fn lookup_agrees_with_all_range_edges_and_gaps() {
+        use super::{EMOJI_PRES, MOD_BASE, NON_TRANS_ZW, VS16_START, WIDE_WIDTH, ZERO_WIDTH, range};
+        for table in [&ZERO_WIDTH, &WIDE_WIDTH, &EMOJI_PRES, &VS16_START, &MOD_BASE, &NON_TRANS_ZW] {
+            let (mut i, mut prev) = (0, 0);
+            while i < table.bytes.len() {
+                let (start, end) = range(table.bytes, &mut i, prev);
+                if prev < start {
+                    assert!(!table.contains(prev));
+                    assert!(!table.contains(start - 1));
+                }
+                assert!(table.contains(start));
+                assert!(table.contains(end));
+                prev = end + 1;
+            }
+            assert!(!table.contains(prev));
+        }
+    }
 
     #[test]
     fn scalar_and_grapheme_widths_match_unicode_rules() {

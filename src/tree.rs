@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+#[cfg(test)]
+use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 #[cfg(feature = "git")]
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     data: Arc<RowData>,
-    /// 32 bits, so that a row is 16 B: a listing and each view of it hold one `Row` for each item.
+    /// 32 bits keep a row at 16 B, including in expanded layouts.
     pub depth: u32,
     pub open: bool,
 }
@@ -46,7 +48,7 @@ pub struct RowData {
 
 #[derive(Clone, Debug, Default)]
 struct Rare {
-    /// Native leaf filename when it differs from `name` (non-UTF-8 entries or compacted folder chains).
+    /// Native leaf filename when it differs from `name` (non-UTF-8 entries).
     raw_leaf: Option<Box<OsStr>>,
     /// Cached `text::clean(&name)` when `name` contains tabs, control, bidi, or invisible characters; `None` when
     /// `name` is already display-clean.
@@ -133,17 +135,24 @@ impl RowData {
         (!self.note && !leaf.is_empty()).then_some(leaf)
     }
 
-    /// Zero-allocation equality check against a full `Path`.
+    /// Split the target once for a scan, preserving native leaf bytes and Path component equality.
+    fn matches_path(path: &Path) -> impl Fn(&RowData) -> bool {
+        let (name, parent) = (path.file_name(), path.parent());
+        move |row| {
+            if row.note {
+                return path.as_os_str().is_empty();
+            }
+            let leaf = row.leaf();
+            if leaf.is_empty() {
+                return path == row.parent.path;
+            }
+            name == Some(leaf) && parent == Some(row.parent.path.as_path())
+        }
+    }
+
     #[inline(never)]
     pub fn path_eq(&self, other: &Path) -> bool {
-        if self.note {
-            return other.as_os_str().is_empty();
-        }
-        let leaf = self.leaf();
-        if leaf.is_empty() {
-            return other == self.parent.path.as_path();
-        }
-        other.file_name() == Some(leaf) && other.parent() == Some(self.parent.path.as_path())
+        Self::matches_path(other)(self)
     }
 
     /// Zero-allocation `row.path().starts_with(prefix)`.
@@ -243,15 +252,16 @@ impl Row {
         }
     }
 
+    #[cfg(any(feature = "git", test))]
     #[inline(never)]
-    fn new(path: PathBuf, name: String, dir: bool, ident: Option<Ident>) -> Self {
+    fn named(path: &Path, name: String, dir: bool) -> Self {
         let (parent_path, leaf_os) = match (path.parent(), path.file_name()) {
             (Some(p), Some(l)) => (p.to_path_buf(), l),
-            _ => (path.clone(), OsStr::new("")),
+            _ => (path.to_path_buf(), OsStr::new("")),
         };
         let raw_leaf = (leaf_os != OsStr::new(name.as_str())).then(|| Box::<OsStr>::from(leaf_os));
-        let parent = Arc::new(DirMeta { path: parent_path, key: ident.map(|id| id.parent) });
-        Self::in_dir(parent, raw_leaf, name, dir, ident.map(|id| id.key), ident.and_then(|id| id.target))
+        let parent = Arc::new(DirMeta { path: parent_path, key: None });
+        Self::in_dir(parent, raw_leaf, name, dir, None, None)
     }
 
     fn note_row(name: String, depth: usize) -> Self {
@@ -389,7 +399,7 @@ fn verify_cached(scope: &Path, cancel: &AtomicBool, check: &CapCheck) -> HashMap
     let CapCheck { view, limit, live } = check;
     #[cfg(test)]
     crate::tests::wait_if_held(&scope.join(".frn-cap"));
-    let mut lists = HashMap::new();
+    let mut lists = crate::new_map();
     if !view.hits.iter().any(|hit| hit.cached) {
         return lists;
     }
@@ -449,20 +459,28 @@ fn verify_cached(scope: &Path, cancel: &AtomicBool, check: &CapCheck) -> HashMap
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rows {
-    Normal(Vec<Row>),
+    Normal(Arc<Vec<Row>>),
     Filtered(SearchRows),
 }
 
 impl Default for Rows {
     fn default() -> Self {
-        Self::Normal(Vec::new())
+        Self::Normal(Arc::default())
     }
 }
 
 impl std::ops::Index<usize> for Rows {
     type Output = Row;
-    #[inline(never)]
+    #[inline]
     fn index(&self, i: usize) -> &Row {
+        self.row_at(i)
+    }
+}
+
+impl Rows {
+    /// The row at `i` in either view. `Index` comes here, so its many callers share one checked lookup.
+    #[inline(never)]
+    fn row_at(&self, i: usize) -> &Row {
         match self {
             Self::Normal(rows) => &rows[i],
             Self::Filtered(view) => {
@@ -471,9 +489,7 @@ impl std::ops::Index<usize> for Rows {
             }
         }
     }
-}
 
-impl Rows {
     #[inline(never)]
     pub fn len(&self) -> usize {
         match self {
@@ -508,11 +524,15 @@ impl Rows {
 
     #[inline(never)]
     pub fn exact_index(&self, path: &Path) -> Option<usize> {
+        let matches = RowData::matches_path(path);
+        let exact = |row: &Row| !row.note && matches(row);
         match self {
-            Self::Normal(rows) => rows.iter().position(|r| !r.note && r.path_eq(path)),
-            Self::Filtered(view) => view.hits.iter().enumerate().find_map(|(i, hit)| {
-                Some(hit.at + view.run_rows(i, hit).iter().position(|r| !r.note && r.path_eq(path))?)
-            }),
+            Self::Normal(rows) => rows.iter().position(exact),
+            Self::Filtered(view) => view
+                .hits
+                .iter()
+                .enumerate()
+                .find_map(|(i, hit)| Some(hit.at + view.run_rows(i, hit).iter().position(exact)?)),
         }
     }
 
@@ -706,9 +726,9 @@ fn open_dir_confined(
         return crate::fsio::here(dir, true);
     }
     let base = anchor.unwrap_or(root);
-    let rel = dir.strip_prefix(base).map_err(|_| std::io::Error::from_raw_os_error(libc::EXDEV))?;
+    let rel = dir.strip_prefix(base).map_err(|_| crate::fsio::os_err(libc::EXDEV))?;
     if rel.as_os_str().is_empty() {
-        return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+        return Err(crate::fsio::os_err(libc::EXDEV));
     }
     let owned;
     let base_fd = if anchor.is_none()
@@ -809,17 +829,13 @@ fn entry_kind(mode: Option<u32>, file_type: impl FnOnce() -> io::Result<fs::File
 
 /// Fast on one mount. Across mounts, inspect each component through an O_PATH handle before taking another step.
 fn scan_open(base: &fs::File, path: &Path, links: &mut u8) -> Result<fs::File, i32> {
-    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| libc::EINVAL)?;
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS;
-    // SAFETY: the path and open_how buffers are live for the call. A nonnegative result is a new descriptor.
-    let fd = unsafe { libc::syscall(libc::SYS_openat2, base.as_raw_fd(), c.as_ptr(), &how, size_of_val(&how)) };
-    if fd >= 0 {
-        // SAFETY: openat2 returned a new descriptor.
-        return Ok(unsafe { fs::File::from_raw_fd(fd as RawFd) });
-    }
-    let err = errno(io::Error::last_os_error());
+    let c = crate::fsio::cstring(path).map_err(errno)?;
+    let flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    let resolve = libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS;
+    let err = match crate::fsio::openat2_raw(base.as_raw_fd(), &c, flags, resolve) {
+        Ok(fd) => return Ok(fd),
+        Err(e) => errno(e),
+    };
     if !matches!(err, libc::EXDEV | libc::ENOSYS) {
         return Err(err);
     }
@@ -935,7 +951,7 @@ fn scan_folders(scope: PathBuf, cancel: &AtomicBool, mut send: impl FnMut(ScanBa
     let mut checked = Vec::new();
     let mut current = None;
     let mut end = ScanEnd::Complete;
-    let mut owners = HashMap::new();
+    let mut owners = crate::new_map();
     let mut dirs = VecDeque::from([(scope.clone(), 0, None::<(Key, bool)>)]);
     let (mut count, mut batch, mut since, mut level) = (0, Vec::new(), Instant::now(), 0);
     while let Some((dir, depth, want)) = dirs.pop_front() {
@@ -1087,8 +1103,8 @@ struct Search {
     end: ScanEnd,
 }
 
-// A compact chain's interior is a one-row range into the same kind of snapshot.
-type SearchSource<'a> = (&'a Arc<Vec<Row>>, std::ops::Range<usize>, &'a [u128]);
+// A range of a listing snapshot, with the byte membership of each of its rows.
+type SearchSource<'a> = (&'a Arc<Vec<Row>>, std::ops::Range<usize>, &'a [u64]);
 
 // A folder row to search below, with its path and its scanned listing, which the caller already looked up.
 type SearchFolder<'a> = (&'a Row, &'a Path, Option<&'a Listing>);
@@ -1152,20 +1168,7 @@ impl Search {
             if let Some(new) =
                 self.staged.get(dir.as_path()).or_else(|| normal.get(dir.as_path())).filter(|list| list.searchable)
             {
-                refresh_previous(&mut self.previous, dir, new.key.as_ref(), new.children());
-                if let Some(warm) = &new.warm {
-                    for row in warm.branches.iter() {
-                        let parent = row.parent_dir().unwrap();
-                        if !self.updated.contains(parent) {
-                            refresh_previous(
-                                &mut self.previous,
-                                parent,
-                                row.parent_key().as_ref(),
-                                std::slice::from_ref(row),
-                            );
-                        }
-                    }
-                }
+                refresh_previous(&mut self.previous, dir, new.key.as_ref(), &new.rows);
             }
         }
         self.updated.clear();
@@ -1233,6 +1236,12 @@ fn listing<'a>(lists: &'a mut HashMap<PathBuf, Listing>, dir: &Path) -> &'a mut 
 /// worst-case without pulling in std's 4 KB `ipnsort` / `smallsort` machinery for a single call site.
 #[inline(never)]
 fn sort_rows(rows: &mut [Row], order: fn(&Row, &Row) -> std::cmp::Ordering) {
+    /// One checked swap serves each step of the sort.
+    #[inline(never)]
+    fn swap(s: &mut [Row], a: usize, b: usize) {
+        s.swap(a, b);
+    }
+
     fn sift_down(s: &mut [Row], mut i: usize, order: fn(&Row, &Row) -> std::cmp::Ordering) {
         let len = s.len();
         loop {
@@ -1248,7 +1257,7 @@ fn sort_rows(rows: &mut [Row], order: fn(&Row, &Row) -> std::cmp::Ordering) {
             if best == i {
                 break;
             }
-            s.swap(i, best);
+            swap(s, i, best);
             i = best;
         }
     }
@@ -1257,7 +1266,7 @@ fn sort_rows(rows: &mut [Row], order: fn(&Row, &Row) -> std::cmp::Ordering) {
             sift_down(s, i, order);
         }
         for end in (1..s.len()).rev() {
-            s.swap(0, end);
+            swap(s, 0, end);
             sift_down(&mut s[..end], 0, order);
         }
     }
@@ -1271,13 +1280,13 @@ fn sort_rows(rows: &mut [Row], order: fn(&Row, &Row) -> std::cmp::Ordering) {
             let n = s.len();
             let mid = n / 2;
             if order(&s[mid], &s[0]) == std::cmp::Ordering::Less {
-                s.swap(0, mid);
+                swap(s, 0, mid);
             }
             if order(&s[n - 1], &s[0]) == std::cmp::Ordering::Less {
-                s.swap(0, n - 1);
+                swap(s, 0, n - 1);
             }
             if order(&s[mid], &s[n - 1]) == std::cmp::Ordering::Less {
-                s.swap(mid, n - 1);
+                swap(s, mid, n - 1);
             }
             // Pivot is at s[n - 1]. Hoare/Lomuto partition with equal-key progress:
             let mut i = 0;
@@ -1292,11 +1301,11 @@ fn sort_rows(rows: &mut [Row], order: fn(&Row, &Row) -> std::cmp::Ordering) {
                 if i >= j {
                     break;
                 }
-                s.swap(i, j - 1);
+                swap(s, i, j - 1);
                 i += 1;
                 j -= 1;
             }
-            s.swap(i, n - 1);
+            swap(s, i, n - 1);
             let (left, right_all) = s.split_at_mut(i);
             let right = &mut right_all[1..];
             if left.len() < right.len() {
@@ -1310,7 +1319,7 @@ fn sort_rows(rows: &mut [Row], order: fn(&Row, &Row) -> std::cmp::Ordering) {
         for i in 1..s.len() {
             let mut j = i;
             while j > 0 && order(&s[j], &s[j - 1]) == std::cmp::Ordering::Less {
-                s.swap(j, j - 1);
+                swap(s, j, j - 1);
                 j -= 1;
             }
         }
@@ -1338,7 +1347,9 @@ fn row_order(a: &Row, b: &Row) -> std::cmp::Ordering {
 }
 
 pub(crate) fn sorted_names(names: impl Iterator<Item = String>) -> Vec<String> {
-    let mut rows: Vec<_> = names.map(|name| Row::new(PathBuf::new(), name, false, None)).collect();
+    // Completion names belong to one directory. There is no separate native leaf to store.
+    let parent = Arc::new(DirMeta { path: PathBuf::new(), key: None });
+    let mut rows: Vec<_> = names.map(|name| Row::in_dir(Arc::clone(&parent), None, name, false, None, None)).collect();
     sort_rows(&mut rows, name_order);
     rows.into_iter().map(|row| Arc::unwrap_or_clone(row.data).name).collect()
 }
@@ -1435,7 +1446,7 @@ struct Filter<'a> {
     relative: bool,
     single_ascii: bool,
     checking: bool,
-    mask: u128,
+    mask: u64,
     /// For a query with `/`: the folder of the last row, its folded path below the scope (with the `/` after it),
     /// and the buffer for the text that the query is matched against. The rows of one folder come together.
     rel: std::cell::Cell<(Option<Arc<DirMeta>>, String, String)>,
@@ -1443,7 +1454,6 @@ struct Filter<'a> {
 
 struct SearchWalk<'a> {
     search: &'a Search,
-    branch: Option<&'a Listing>,
     filter: &'a Filter<'a>,
     boundary: Option<&'a Path>,
 }
@@ -1457,26 +1467,9 @@ impl<'a> Filter<'a> {
             }
         }
         let relative = text.as_bytes().contains(&b'/');
-        let mut mask = 0u128;
-        let mut single_ascii = false;
-        if !relative {
-            if let [part] = parts.as_slice()
-                && let &[byte @ 1..=127] = part.as_bytes()
-            {
-                mask = 1u128 << byte;
-                single_ascii = true;
-            } else {
-                // Build necessary byte-membership mask across all parts: bit 0 marks any non-ASCII byte,
-                // matching `name_bits` so Unicode case-folding results stay 100% identical.
-                for &part in &parts {
-                    for b in part.bytes() {
-                        if b != 0 {
-                            mask |= 1u128 << if b.is_ascii() { b } else { 0 };
-                        }
-                    }
-                }
-            }
-        }
+        let mask = if relative { 0 } else { parts.iter().fold(0, |mask, p| mask | name_bits(p)) };
+        // An exact byte has its own bit. Shared bits can only reject a name, never confirm it.
+        let single_ascii = matches!(parts.as_slice(), [part] if part.len() == 1 && mask != OTHER_ASCII);
         Self { parts, relative, single_ascii, checking: false, mask, rel: Default::default() }
     }
 
@@ -1530,30 +1523,6 @@ pub(crate) fn matches_filter(name: &str, filter: &str) -> bool {
     Filter::new(q.as_deref().unwrap_or(filter)).matches(fold(name).as_deref().unwrap_or(name))
 }
 
-/// The only child of the folder `cur` when that child is a folder, else `None`. The child opens through `cur`.
-fn only_folder(cur: &fs::File) -> Option<(std::ffi::OsString, fs::File, Ident)> {
-    let mut found = None;
-    for entry in fs::read_dir(crate::fsio::fd_path(cur)).ok()? {
-        let Ok(e) = entry else { continue };
-        if e.file_name() == ".git" {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        found = Some(e);
-    }
-    let child = found?;
-    // A link to a folder ends the chain, so a link loop cannot make an endless row.
-    if !child.file_type().is_ok_and(|t| t.is_dir()) {
-        return None;
-    }
-    let name = child.file_name();
-    let next = crate::fsio::open_at(cur.as_raw_fd(), Path::new(&name), DIR | libc::O_NOFOLLOW).ok()?;
-    let ident = Ident { parent: key_of(cur)?, key: key_of(&next)?, target: None };
-    Some((name, next, ident))
-}
-
 #[inline(never)]
 fn edit_rows(rows: &mut Arc<Vec<Row>>) -> &mut Vec<Row> {
     if Arc::get_mut(rows).is_none() {
@@ -1561,14 +1530,6 @@ fn edit_rows(rows: &mut Arc<Vec<Row>>) -> &mut Vec<Row> {
     }
     Arc::get_mut(rows).unwrap()
 }
-
-const DIR: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
-
-/// Immutable directory stamps shared with the worker that checks them each second.
-type Seen = Arc<[Stamp]>;
-
-/// One folder and its device, inode, mtime, and ctime from before a read; `None` when unknown or not read.
-type Stamp = (PathBuf, Option<DirStamp>);
 
 #[cfg(test)]
 thread_local! {
@@ -1578,18 +1539,18 @@ thread_local! {
     static AFTER_TAKE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
-/// The rows of one folder, with each chain on one row, and the modified times of the folder and of the chain folders
-/// from before the read. `failed` is true when the folder could not be read.
+/// The rows of one folder, and the device, inode, mtime and ctime of the folder from before the read. `failed` is true
+/// when the folder could not be read.
 #[derive(Default)]
 struct Listing {
     rows: Arc<Vec<Row>>,
-    /// O(1) index of directory rows in `rows`, keyed by displayed `row.path` and every interior prefix component of
-    /// compacted chains under this folder (reuses the `HashMap<PathBuf, i32>` instantiation from `watch.rs`).
+    /// O(1) index of the folder rows in `rows`, keyed by `row.path` (reuses the `HashMap<PathBuf, i32>` instantiation
+    /// from `watch.rs`).
     dir_idx: HashMap<PathBuf, i32>,
-    /// Byte membership for each entry, using the original names before chain compaction.
-    letters: Vec<u128>,
-    warm: Option<Box<WarmRows>>,
-    stamps: Seen,
+    /// Byte membership of the folded name of each row.
+    letters: Vec<u64>,
+    /// `None` when unknown, so each check reads the folder again.
+    stamp: Option<DirStamp>,
     failed: bool,
     capped: bool,
     searchable: bool,
@@ -1601,24 +1562,17 @@ struct Listing {
 }
 
 impl Listing {
-    fn children(&self) -> &Arc<Vec<Row>> {
-        self.warm.as_deref().map_or(&self.rows, |w| &w.children)
+    fn unreadable(key: Option<Key>) -> Self {
+        Self { failed: true, key, ..Self::default() }
     }
 
     #[inline(never)]
     fn child_row(&self, path: &Path) -> Option<&Row> {
-        self.children().iter().find(|r| r.path_eq(path))
+        let matches = RowData::matches_path(path);
+        self.rows.iter().find(|r| matches(r))
     }
 
-    #[inline(never)]
-    fn compact_child(&self, dir: &Path) -> Option<SearchSource<'_>> {
-        let rows = &self.warm.as_deref()?.branches;
-        let i = rows.binary_search_by(|r| r.parent_dir().cmp(&Some(dir))).ok()?;
-        Some((rows, i..i + 1, &[]))
-    }
-
-    /// O(1) lookup of the directory row in this listing (`dir`) that covers `target`: equals `target`, contains
-    /// `target` as a compact-chain interior, or is an ancestor of `target`.
+    /// O(1) lookup of the folder row in this listing (`dir`) that is `target` or holds it.
     #[inline(never)]
     fn dir_row(&self, dir: &Path, target: &Path) -> Option<&Row> {
         #[cfg(test)]
@@ -1628,8 +1582,7 @@ impl Listing {
         }
         let first = target.strip_prefix(dir).ok()?.components().next()?;
         let &idx = self.dir_idx.get(dir.join(first).as_path())?;
-        let row = self.rows.get(idx as usize)?;
-        target.starts_with(row.path()).then_some(row)
+        self.rows.get(idx as usize)
     }
 
     /// O(1) check whether `target` is live under this listing (`dir`).
@@ -1637,76 +1590,36 @@ impl Listing {
         self.dir_row(dir, target).is_some()
     }
 
-    /// O(1) lookup of a directory row whose displayed `row.path` equals `target`.
+    /// O(1) lookup of the folder row whose `row.path` is `target`.
     #[inline(never)]
     fn exact_dir_row(&self, target: &Path) -> Option<&Row> {
         #[cfg(test)]
         DIR_PROBES.with(|c| c.set(c.get() + 1));
         let &idx = self.dir_idx.get(target)?;
-        let row = self.rows.get(idx as usize)?;
-        row.path_eq(target).then_some(row)
+        self.rows.get(idx as usize)
     }
-}
-
-/// The original children and the interior rows of any compacted folder chains.
-struct WarmRows {
-    children: Arc<Vec<Row>>,
-    branches: Arc<Vec<Row>>,
 }
 
 /// Reads one folder for the tree from an already-opened descriptor `fd`.
 fn list_from_fd(dir: &Path, fd: fs::File) -> Listing {
     // A folder that cannot be read has no time, so each check reads it again.
-    let (mut rows, sure, capped, key, root_stamp, fd) = match read_dir_from_fd(dir, fd) {
+    let (rows, sure, capped, key, stamp, fd) = match read_dir_from_fd(dir, fd) {
         Ok(read) => read,
-        Err(key) => {
-            return Listing { stamps: [(dir.to_path_buf(), None)].into(), failed: true, key, ..Listing::default() };
-        }
+        Err(key) => return Listing::unreadable(key),
     };
-    let mut stamps = vec![(dir.to_path_buf(), root_stamp.filter(|_| sure))];
     let searchable = resolved_folder(&fd, dir).is_some_and(|path| eligible_folder(&path, None));
-    let mut branches = Vec::new();
-    let mut replaced = Vec::new();
-    for (i, row) in rows.iter_mut().enumerate() {
-        if !row.dir {
-            break;
-        }
-        if let Some(original) = chain(row, &fd, &mut stamps, &mut branches, searchable) {
-            replaced.push((i, original));
-        }
+    // The listing is already sorted with folders first. Size the index once.
+    let count = rows.partition_point(|row| row.dir);
+    let mut dir_idx = HashMap::with_capacity(count);
+    for (i, row) in rows[..count].iter().enumerate() {
+        dir_idx.insert(row.path(), i as i32);
     }
-    let mut dir_idx = HashMap::new();
-    for (i, row) in rows.iter().enumerate() {
-        if !row.dir {
-            break;
-        }
-        let idx = i as i32;
-        let full = row.path();
-        let mut cur = full.as_path();
-        while cur != dir && cur.starts_with(dir) {
-            dir_idx.insert(cur.to_path_buf(), idx);
-            let Some(parent) = cur.parent() else { break };
-            cur = parent;
-        }
-    }
-    let warm = if replaced.is_empty() {
-        None
-    } else {
-        let mut children = rows.clone();
-        for (i, row) in replaced {
-            children[i] = row;
-        }
-        sort_rows(&mut branches, branch_order);
-        Some(Box::new(WarmRows { children: Arc::new(children), branches: Arc::new(branches) }))
-    };
-    let indexed = warm.as_deref().map_or(&rows, |w| &w.children);
-    let letters = indexed.iter().map(|r| name_bits(r.folded())).collect();
+    let letters = rows.iter().map(|r| name_bits(r.folded())).collect();
     Listing {
         rows: Arc::new(rows),
         dir_idx,
         letters,
-        warm,
-        stamps: stamps.into(),
+        stamp: stamp.filter(|_| sure),
         searchable,
         obs_gen: 0,
         key,
@@ -1721,89 +1634,29 @@ fn list_from_fd(dir: &Path, fd: fs::File) -> Listing {
 fn list(dir: &Path) -> Listing {
     match crate::fsio::here(dir, true) {
         Ok(fd) => list_from_fd(dir, fd),
-        Err(_) => Listing { stamps: [(dir.to_path_buf(), None)].into(), failed: true, key: None, ..Listing::default() },
+        Err(_) => Listing::unreadable(None),
     }
 }
 
-fn name_bits(folded: &str) -> u128 {
+// Common characters in a folded filename get their own bit. Rare ASCII and non-ASCII
+// bytes have one bit each so the index still rejects impossible matches in constant time.
+const OTHER_ASCII: u64 = 1 << 62;
+const NON_ASCII: u64 = 1 << 63;
+
+fn name_bits(folded: &str) -> u64 {
     let mut found = 0;
     for b in folded.bytes() {
-        // Filenames cannot contain NUL, so bit zero indexes names with non-ASCII characters.
-        found |= 1u128 << if b.is_ascii() { b } else { 0 };
+        found |= match b {
+            b' '..=b'?' => 1 << (b - b' '),
+            b'_'..=b'z' => 1 << (32 + b - b'_'),
+            0..=127 => OTHER_ASCII,
+            _ => NON_ASCII,
+        };
     }
     found
 }
 
-fn branch_order(a: &Row, b: &Row) -> std::cmp::Ordering {
-    a.parent_dir().cmp(&b.parent_dir())
-}
-
-/// Walks the chain from one folder row and appends the stamp of each chain folder. A chain of folders with one child
-/// folder each shows on one row, for example `src/bin`. A closed chain also changes when an item comes into one of its
-/// folders. A chain folder that another read uses now is not read: its row ends there, and its time stays
-/// unknown, so a later check reads this folder again (R-F5-3). Each step opens through the handle of the step before
-/// with `O_NOFOLLOW`, never following a directory symlink.
-#[inline(never)]
-fn chain(
-    row: &mut Row,
-    dir: &fs::File,
-    stamps: &mut Vec<Stamp>,
-    branches: &mut Vec<Row>,
-    searchable: bool,
-) -> Option<Row> {
-    if row.is_link() {
-        return None;
-    }
-    let want = row.ident().map(|i| i.key);
-    let at = Path::new(row.file_name().unwrap_or_default());
-    let mut cur = crate::fsio::open_at(dir.as_raw_fd(), at, DIR | libc::O_NOFOLLOW).ok().filter(|c| key_of(c) == want);
-    let mut original = None;
-    let interiors = searchable;
-    let mut path = row.path();
-    loop {
-        // Stamp the exact open directory descriptor `cur` before enumerating it, so an alias swap cannot
-        // pair one inode's stamp with another inode's entries.
-        let Some((time, child)) =
-            crate::slow::now(&path, || (cur.as_ref().and_then(stamp_fd), cur.as_ref().and_then(only_folder)))
-        else {
-            break stamps.push((path, None));
-        };
-        stamps.push((path.clone(), time));
-        let Some((name, next, ident)) = child else { break };
-        if searchable {
-            if original.is_none() {
-                original = Some(row.clone());
-            } else if interiors {
-                branches.push(raw_folder(row));
-            }
-        }
-        let next_parent = Arc::new(DirMeta { path: path.clone(), key: Some(ident.parent) });
-        let leaf = path.join(&name);
-        let data = row.edit();
-        data.name.push('/');
-        data.name.push_str(&name.to_string_lossy());
-        let cleaned = clean_opt(&data.name).map(String::into_boxed_str);
-        data.rare = Some(Box::new(Rare { raw_leaf: Some(name.into_boxed_os_str()), cleaned, target: ident.target }));
-        data.parent = next_parent;
-        data.key = ident.key;
-        data.has_ident = true;
-        path = leaf;
-        cur = Some(next);
-    }
-    if interiors && original.is_some() {
-        branches.push(raw_folder(row));
-    }
-    original
-}
-
-fn raw_folder(row: &Row) -> Row {
-    let raw = row.file_name().unwrap_or_default();
-    let name = raw.to_string_lossy().into_owned();
-    let raw_leaf = (raw != OsStr::new(name.as_str())).then(|| Box::<OsStr>::from(raw));
-    Row::in_dir(Arc::clone(&row.parent), raw_leaf, name, true, row.has_ident.then_some(row.key), row.target())
-}
-
-/// Many child folders list with chains, mixed files, and exact stamps.
+/// Many child folders list one row each, also a folder whose only child is a folder, with mixed files and one stamp.
 #[test]
 fn many_folders_list_as_serial() {
     let root = std::env::temp_dir().join(format!("frn-split-{}", std::process::id()));
@@ -1820,22 +1673,22 @@ fn many_folders_list_as_serial() {
         fs::write(root.join(format!("f{i}.txt")), "").unwrap();
     }
     let got = list(&root);
+    let now = modified(&root);
     let _ = fs::remove_dir_all(&root);
-    let stamped: Vec<_> = got.stamps.iter().map(|s| s.0.strip_prefix(&root).unwrap().to_str().unwrap()).collect();
     assert!(!got.failed);
-    assert_eq!((stamped.len(), &stamped[..6]), (304, &["", "d000", "d000/a", "d000/a/b", "d001", "d001/x"][..]));
+    assert!(got.stamp.is_some() && got.stamp == now);
     assert_eq!(got.rows.iter().filter(|r| r.dir).count(), 300);
+    assert_eq!(got.dir_idx.len(), 300);
     let names: Vec<&str> = got.rows.iter().map(|r| r.name.as_str()).collect();
-    for name in ["d000/a/b", "d001/x", "d002", "d003", "d299"] {
+    for name in ["d000", "d001", "d002", "d003", "d299", "f0.txt"] {
         assert!(names.contains(&name), "missing row {name}");
     }
+    assert!(!names.iter().any(|n| n.contains('/')), "a folder row holds more than one folder: {names:?}");
 }
 
 enum ReadOutcome {
     Listed(Box<Listing>),
     Unchanged,
-    /// A compact-chain stamp could not be checked without blocking another worker; never treated as settled unchanged.
-    Incomplete,
     /// An expanded non-symlink directory (or an ancestor below root) became a symlink or escaped root.
     Symlinked,
     /// The read was dropped before running (e.g. thread pool refusal).
@@ -1896,7 +1749,7 @@ impl UpdateRx {
     }
 
     fn recv_timeout(&self, wait: Duration) -> Option<TreeUpdate> {
-        let deadline = Instant::now() + wait;
+        let deadline = crate::slow::deadline(wait);
         let mut slot = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(update) = slot.queue.pop_front() {
             return Some(update);
@@ -1938,21 +1791,23 @@ fn post(tx: &UpdateTx, update: TreeUpdate) {
 
 /// Sends the end of one read and wakes the main loop. A read that is dropped before it sends, also when it is dropped
 /// after `slow` took it, sends `ReadOutcome::Dropped`, so `reading` cannot keep its folder for ever.
-struct Reply(Option<(PathBuf, i32, UpdateTx)>);
+struct Reply {
+    dir: PathBuf,
+    gen_id: i32,
+    tx: Option<UpdateTx>,
+}
 
 impl Reply {
-    fn send(mut self, outcome: ReadOutcome) {
-        if let Some((dir, gen_id, tx)) = self.0.take() {
-            post(&tx, TreeUpdate::Read((dir, gen_id, outcome)));
+    fn send(&mut self, outcome: ReadOutcome) {
+        if let Some(tx) = self.tx.take() {
+            post(&tx, TreeUpdate::Read((std::mem::take(&mut self.dir), self.gen_id, outcome)));
         }
     }
 }
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        if let Some((dir, gen_id, tx)) = self.0.take() {
-            post(&tx, TreeUpdate::Read((dir, gen_id, ReadOutcome::Dropped)));
-        }
+        self.send(ReadOutcome::Dropped);
     }
 }
 
@@ -2016,11 +1871,11 @@ impl Drop for Tree {
 impl Tree {
     pub fn new(root: PathBuf) -> Self {
         let (rows, open, lists, reading, want) =
-            (Rows::default(), HashSet::new(), HashMap::new(), HashMap::new(), None);
+            (Rows::default(), crate::new_set(), crate::new_map(), crate::new_map(), None);
         let mut tree = Self {
             root,
             watch_gen: 0,
-            watch_rebind: HashSet::new(),
+            watch_rebind: crate::new_set(),
             navigation_id: crate::buffer::fresh_id(),
             rows,
             sel: 0,
@@ -2031,9 +1886,9 @@ impl Tree {
             scan_gen: 0,
             scans: updates(),
             open,
-            explicit_links: HashSet::new(),
+            explicit_links: crate::new_set(),
             root_pin: None,
-            shown: HashSet::new(),
+            shown: crate::new_set(),
             lists,
             reading,
             read_gen: 0,
@@ -2041,11 +1896,11 @@ impl Tree {
             reads: updates(),
             want,
             failed: 0,
-            dirty: HashSet::new(),
-            stale: HashSet::new(),
+            dirty: crate::new_set(),
+            stale: crate::new_set(),
             pick: None,
             pend: None,
-            quiet: (HashSet::new(), false),
+            quiet: (crate::new_set(), false),
         };
         tree.build();
         tree
@@ -2111,11 +1966,11 @@ impl Tree {
                 selected: self.selected().map(|r| r.path()),
                 root_selected: self.root_selected,
                 saved_rows: std::mem::take(&mut self.rows),
-                lists: HashMap::new(),
-                previous: HashMap::new(),
-                staged: HashMap::new(),
-                updated: HashSet::new(),
-                checked: HashSet::new(),
+                lists: crate::new_map(),
+                previous: crate::new_map(),
+                staged: crate::new_map(),
+                updated: crate::new_set(),
+                checked: crate::new_set(),
                 replacing: false,
                 cancel: None,
                 retry: None,
@@ -2131,6 +1986,12 @@ impl Tree {
         self.root_selected = false;
         let keep = self.selected().map(|r| Arc::clone(&r.data));
         self.lay_out_search(keep.as_ref(), true);
+    }
+
+    /// The search of the active filter. Only code that runs under a filter asks, so its callers share this check.
+    #[inline(never)]
+    fn current_search(s: &mut Option<Search>) -> &mut Search {
+        s.as_mut().unwrap()
     }
 
     fn clear_filter(&mut self) {
@@ -2190,7 +2051,7 @@ impl Tree {
                 mask: 0,
                 rel: Default::default(),
             };
-            self.walk_search(search, None, None, 0, &all, &mut view);
+            self.walk_search(search, None, 0, &all, &mut view);
             let live = search.lists.get(cap.dir.as_path()).map(|l| l.rows.clone());
             Box::new(CapCheck { view, limit: Arc::clone(cap), live })
         });
@@ -2213,9 +2074,9 @@ impl Tree {
                 );
             }
         });
-        let search = self.search.as_mut().unwrap();
+        let search = Self::current_search(&mut self.search);
         search.cancel = started.then_some(cancel);
-        search.retry = (!started).then(|| Instant::now() + crate::slow::WAIT);
+        search.retry = (!started).then(|| crate::slow::deadline(crate::slow::WAIT));
     }
 
     #[inline(never)]
@@ -2232,7 +2093,7 @@ impl Tree {
             }
             if !changed {
                 keep = self.selected().map(|r| Arc::clone(&r.data));
-                let search = self.search.as_mut().unwrap();
+                let search = Self::current_search(&mut self.search);
                 if search.replacing {
                     search.begin_replacement(&self.lists);
                 }
@@ -2240,7 +2101,7 @@ impl Tree {
                 self.rows = Rows::default();
                 changed = true;
             }
-            let search = self.search.as_mut().unwrap();
+            let search = Self::current_search(&mut self.search);
             let ScanBatch { rows, checked, finish } = match update {
                 SearchUpdate::Scan(batch) => batch,
                 SearchUpdate::Verified(lists) => {
@@ -2281,7 +2142,7 @@ impl Tree {
             }
         }
         if changed {
-            let search = self.search.as_mut().unwrap();
+            let search = Self::current_search(&mut self.search);
             for list in search.lists.values_mut() {
                 if std::mem::take(&mut list.sort_pending) {
                     sort_rows(edit_rows(&mut list.rows), row_order);
@@ -2306,7 +2167,7 @@ impl Tree {
         let query = fold(&self.filter);
         let filter = Filter::new(query.as_deref().unwrap_or(&self.filter));
         let mut view = SearchRows::default();
-        self.walk_search(search, None, None, 0, &filter, &mut view);
+        self.walk_search(search, None, 0, &filter, &mut view);
         let rows = Rows::Filtered(view);
         let wanted = self.want.as_deref().and_then(|p| rows.exact_index(p));
         let keep = keep.and_then(|k| rows.index_of(k)).filter(|&i| !edited || filter.row(&rows[i], &search.scope));
@@ -2324,7 +2185,6 @@ impl Tree {
     fn walk_search(
         &self,
         search: &Search,
-        branch: Option<&Listing>,
         at: Option<SearchFolder<'_>>,
         depth: u8,
         f: &Filter<'_>,
@@ -2345,19 +2205,17 @@ impl Tree {
         let boundary = cap.map(|cap| cap.dir.as_path());
         let at_limit = boundary == Some(dir);
         let key = cap.filter(|_| at_limit).map(|cap| &cap.key).or(folder_key.as_ref());
-        let (branch, warm) =
-            if search.warm && (at_limit || !folder.is_some_and(Row::is_link)) && (key.is_some() || folder.is_none()) {
-                self.cached_folder(search, dir, branch, key)
-            } else {
-                (None, None)
-            };
+        let warm =
+            (search.warm && (at_limit || !folder.is_some_and(Row::is_link)) && (key.is_some() || folder.is_none()))
+                .then(|| self.cached_folder(search, dir, key))
+                .flatten();
         let cached = search
             .previous
             .get(dir)
             .map(|list| (&list.rows, 0..list.rows.len(), &[][..]))
             .or(warm)
             .filter(|_| !search.checked.contains(dir));
-        let walk = SearchWalk { search, branch, filter: f, boundary };
+        let walk = SearchWalk { search, filter: f, boundary };
         let source = view.sources.len();
         let run = Hit { at: 0, source, row: 0, depth, open: false, cached: false };
         let (rows, range, letters, cached) = match (cached, live) {
@@ -2390,18 +2248,18 @@ impl Tree {
         walk: &SearchWalk<'_>,
         rows: &[Row],
         range: std::ops::Range<usize>,
-        letters: &[u128],
+        letters: &[u64],
         run: Hit,
         view: &mut SearchRows,
     ) {
         if range.is_empty() {
             return;
         }
-        let SearchWalk { search, branch, filter: f, boundary } = *walk;
+        let SearchWalk { search, filter: f, boundary } = *walk;
         let depth = run.depth;
         let slash = f.parts == ["/"];
         let all = f.parts.is_empty() || (slash && depth != 0);
-        let warm_children = search.warm && (branch.is_some() || self.lists.len() > 1);
+        let warm_children = search.warm && self.lists.len() > 1;
         let descend = rows.get(range.start).is_some_and(|r| r.dir)
             && (warm_children || !search.lists.is_empty() || !search.previous.is_empty())
             && usize::from(depth) + 1 < FILTER_DEPTH;
@@ -2413,6 +2271,18 @@ impl Tree {
         }
         let mask = if letters.is_empty() { 0 } else { f.mask };
         let mut start = range.start;
+        // With no child lists to visit, a single exact bit selects runs without touching row data.
+        if !descend && mask != 0 && f.single_ascii {
+            for i in range.clone() {
+                if letters[i] & mask == 0 {
+                    if start < i {
+                        view.push(run, start, i);
+                    }
+                    start = i + 1;
+                }
+            }
+            return view.push(run, start, range.end);
+        }
         let mut path = PathBuf::new();
         for i in range.clone() {
             let mut live = None;
@@ -2422,10 +2292,7 @@ impl Tree {
                 (live.is_some()
                     || search.previous.contains_key(rpath)
                     || boundary == Some(rpath)
-                    || (warm_children
-                        && !rows[i].is_link()
-                        && (self.lists.contains_key(rpath)
-                            || branch.is_some_and(|l| l.compact_child(rpath).is_some()))))
+                    || (warm_children && !rows[i].is_link() && self.lists.contains_key(rpath)))
                     && !skip_folder(rpath)
             };
             let hit = all
@@ -2444,7 +2311,7 @@ impl Tree {
             if expand {
                 let at = view.hits.len();
                 view.push(run, i, i + 1);
-                self.walk_search(search, branch, Some((&rows[i], &path, live)), depth + 1, f, view);
+                self.walk_search(search, Some((&rows[i], &path, live)), depth + 1, f, view);
                 if view.hits.len() > at + 1 {
                     view.hits[at].open = true;
                 } else if !hit {
@@ -2457,36 +2324,21 @@ impl Tree {
     }
 
     #[inline(never)]
-    fn cached_folder<'a>(
-        &'a self,
-        search: &'a Search,
-        dir: &Path,
-        branch: Option<&'a Listing>,
-        key: Option<&Key>,
-    ) -> (Option<&'a Listing>, Option<SearchSource<'a>>) {
+    fn cached_folder<'a>(&'a self, search: &'a Search, dir: &Path, key: Option<&Key>) -> Option<SearchSource<'a>> {
         let l = search
             .staged
             .get(dir)
             .filter(|l| l.searchable && key.is_some() && l.key.as_ref() == key)
-            .or_else(|| self.lists.get(dir));
-        if let Some(l) = l {
-            if !l.searchable || (key.is_some() && l.key.as_ref() != key) {
-                return (None, None);
-            }
-            let warm = l.warm.as_deref();
-            let rows = l.children();
-            return (warm.map(|_| l), Some((rows, 0..rows.len(), &l.letters)));
+            .or_else(|| self.lists.get(dir))?;
+        if !l.searchable || (key.is_some() && l.key.as_ref() != key) {
+            return None;
         }
-        let cached = branch
-            .and_then(|l| l.compact_child(dir))
-            .filter(|(rows, range, _)| key == rows[range.start].parent_key().as_ref());
-        (branch, cached)
+        Some((&l.rows, 0..l.rows.len(), &l.letters))
     }
 
-    /// Starts a read of `dir` on a thread, unless one runs. With `stamps`, the thread checks every stamp explicitly
-    /// (treating unknown stamps or stat failures as changed and busy chain children as `Incomplete` rather than
-    /// `Unchanged`) and confirms `verify` when provided.
-    fn read(&mut self, dir: &Path, stamps: Option<Seen>, verify: Option<Verify>, bg: bool) -> bool {
+    /// Starts a read of `dir` on a thread, unless one runs. With `stamp`, the thread first checks the stamp of the folder
+    /// (a stat failure counts as a change) and confirms `verify` when provided, and lists the folder only on a change.
+    fn read(&mut self, dir: &Path, stamp: Option<DirStamp>, verify: Option<Verify>, bg: bool) -> bool {
         if self.reading.contains_key(dir) {
             return false;
         }
@@ -2495,63 +2347,29 @@ impl Tree {
             self.read_gen = 1;
         }
         let gen_id = self.read_gen;
-        let dir = dir.to_path_buf();
-        self.reading.insert(dir.clone(), gen_id);
-        let (dir_key, reply) = (dir.clone(), Reply(Some((dir.clone(), gen_id, self.reads.0.clone()))));
-        let (root, root_pin, anchor) = (self.root.clone(), self.root_pin.clone(), self.anchor_for(&dir));
+        self.reading.insert(dir.to_path_buf(), gen_id);
+        let mut reply = Reply { dir: dir.to_path_buf(), gen_id, tx: Some(self.reads.0.clone()) };
+        let (root, root_pin, anchor) = (self.root.clone(), self.root_pin.clone(), self.anchor_for(dir));
         let job = move || {
-            let list_dir = || match open_dir_confined(&root, root_pin.as_deref(), &dir, anchor.as_deref()) {
-                Ok(fd) => ReadOutcome::Listed(Box::new(list_from_fd(&dir, fd))),
+            // The reply owns the path for the whole read, including cancellation.
+            let dir = reply.dir.as_path();
+            let list_dir = || match open_dir_confined(&root, root_pin.as_deref(), dir, anchor.as_deref()) {
+                Ok(fd) => ReadOutcome::Listed(Box::new(list_from_fd(dir, fd))),
                 Err(e) if is_symlink_or_escape(&e) => ReadOutcome::Symlinked,
-                Err(_) => ReadOutcome::Listed(Box::new(Listing {
-                    stamps: [(dir.clone(), None)].into(),
-                    failed: true,
-                    key: None,
-                    ..Listing::default()
-                })),
+                Err(_) => ReadOutcome::Listed(Box::new(Listing::unreadable(None))),
             };
-            let outcome = if let Some(stamps) = stamps.as_ref() {
-                let (mut changed, mut incomplete, mut symlinked) = (false, false, false);
-                for (p, t) in stamps.iter() {
-                    let Some(expected) = *t else {
-                        changed = true;
-                        break;
-                    };
-                    if *p == dir {
-                        match open_dir_confined(&root, root_pin.as_deref(), p, anchor.as_deref()) {
-                            Ok(fd) if stamp_fd(&fd) == Some(expected) => {}
-                            Err(e) if is_symlink_or_escape(&e) => {
-                                symlinked = true;
-                                break;
-                            }
-                            _ => {
-                                changed = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        // A chain folder another read uses now is never blocked on (R-F5-3), but marks the check
-                        // `Incomplete` rather than `Unchanged` so stale state is never mistaken for verified.
-                        let probed = crate::slow::now(p, || {
-                            open_dir_confined(&root, root_pin.as_deref(), p, anchor.as_deref())
-                                .ok()
-                                .and_then(|fd| stamp_fd(&fd))
-                        });
-                        match probed {
-                            Some(Some(m)) if m == expected => {}
-                            Some(_) => {
-                                changed = true;
-                                break;
-                            }
-                            None => incomplete = true,
-                        }
-                    }
+            let outcome = if let Some(expected) = stamp {
+                let (mut changed, mut symlinked) = (false, false);
+                match open_dir_confined(&root, root_pin.as_deref(), dir, anchor.as_deref()) {
+                    Ok(fd) if stamp_fd(&fd) == Some(expected) => {}
+                    Err(e) if is_symlink_or_escape(&e) => symlinked = true,
+                    _ => changed = true,
                 }
                 if !symlinked
                     && !changed
                     && let Some((leaf, parent, key, _pin)) = verify.as_ref()
                 {
-                    match open_dir_confined(&root, root_pin.as_deref(), &dir, anchor.as_deref()) {
+                    match open_dir_confined(&root, root_pin.as_deref(), dir, anchor.as_deref()) {
                         Ok(fd) => {
                             let ok = key_of(&fd) == Some(*parent)
                                 && key_at(fd.as_raw_fd(), Path::new(leaf), false)
@@ -2568,8 +2386,6 @@ impl Tree {
                     ReadOutcome::Symlinked
                 } else if changed {
                     list_dir()
-                } else if incomplete {
-                    ReadOutcome::Incomplete
                 } else {
                     ReadOutcome::Unchanged
                 }
@@ -2580,7 +2396,7 @@ impl Tree {
         };
         // A refused job drops its reply, which sends `Dropped`. Only that reply frees the folder in `take`, so it
         // cannot free a newer read of the same folder.
-        if bg { crate::slow::spawn_bg(&dir_key, job) } else { crate::slow::spawn(&dir_key, job) }
+        if bg { crate::slow::spawn_bg(dir, job) } else { crate::slow::spawn(dir, job) }
     }
 
     /// Lays out the rows when `new` is set or a read brings a change, asks for the folders with no listing, and waits a
@@ -2588,7 +2404,7 @@ impl Tree {
     /// change lays out nothing. Enforces an absolute deadline so ready backlogs cannot overrun
     /// the synchronous budget. Returns true when a new listing came.
     fn settle(&mut self, asked: Vec<PathBuf>, new: bool) -> bool {
-        self.settle_until(asked, new, Instant::now() + crate::slow::WAIT)
+        self.settle_until(asked, new, crate::slow::deadline(crate::slow::WAIT))
     }
 
     #[inline(never)]
@@ -2712,68 +2528,32 @@ impl Tree {
         if self.parent_confirms_absent(if is_dir { path } else { parent }) {
             return None;
         }
-        let mut cur = Some(parent);
-        while let Some(anc) = cur {
-            if !anc.starts_with(&self.root) {
-                break;
+        // A settled listing of the parent decides: its row of `path`, else `path` is gone (a capped listing is partial).
+        if parent.starts_with(&self.root)
+            && !self.reading.contains_key(parent)
+            && !self.dirty.contains(parent)
+            && !self.stale.contains(parent)
+            && let Some(l) = self.lists.get(parent)
+            && !l.failed
+        {
+            if let Some(r) = l.child_row(path) {
+                return (r.dir == is_dir).then(|| r.ident().map(|i| (i.parent, i.key)));
             }
-            if !self.reading.contains_key(anc)
-                && !self.dirty.contains(anc)
-                && !self.stale.contains(anc)
-                && let Some(l) = self.lists.get(anc)
-                && !l.failed
-            {
-                if anc == parent {
-                    if let Some(r) = l.child_row(path) {
-                        return (r.dir == is_dir).then(|| r.ident().map(|i| (i.parent, i.key)));
-                    }
-                    if !l.capped && !l.covers_dir(anc, path) {
-                        return None;
-                    }
-                } else if let Some(&idx) = l.dir_idx.get(parent)
-                    && let Some(r) = l.rows.get(idx as usize)
-                    && !r.path_eq(parent)
-                {
-                    // Settled ancestor compacted `parent` through its sole child directory (`r.path`):
-                    // no file can exist in `parent`, and only a directory along `r.path` can exist.
-                    if !is_dir || !r.starts_with_path(path) {
-                        return None;
-                    }
-                }
-                if let Some(&idx) = l.dir_idx.get(path) {
-                    if !is_dir {
-                        return None;
-                    }
-                    if let Some(r) = l.rows.get(idx as usize)
-                        && r.path_eq(path)
-                    {
-                        return Some(r.ident().map(|i| (i.parent, i.key)));
-                    }
-                }
+            if !l.capped {
+                return None;
             }
-            cur = anc.parent();
         }
-        let row = &self.rows[self.rows.exact_index(path)?];
+        let row = self.exact(path)?;
         (row.dir == is_dir).then(|| row.ident().map(|i| (i.parent, i.key)))
     }
 
-    /// O(1)-per-level borrowed lookup of the nearest settled non-failed ancestor listing whose exact displayed row is `dir`.
+    /// O(1) borrowed lookup of the row of the folder `dir` in the non-failed listing of its parent: the parent, the
+    /// folder key of the row, and the read generation of the listing.
     #[inline(never)]
     fn owner_dir_row<'a>(&self, dir: &'a Path) -> Option<(&'a Path, Option<Key>, i32)> {
-        let mut cur = dir.parent();
-        while let Some(a) = cur {
-            if !a.starts_with(&self.root) {
-                break;
-            }
-            if let Some(l) = self.lists.get(a)
-                && !l.failed
-                && let Some(r) = l.exact_dir_row(dir)
-            {
-                return Some((a, r.folder_key(), l.obs_gen));
-            }
-            cur = a.parent();
-        }
-        None
+        let a = dir.parent().filter(|a| a.starts_with(&self.root))?;
+        let l = self.lists.get(a).filter(|l| !l.failed)?;
+        Some((a, l.exact_dir_row(dir)?.folder_key(), l.obs_gen))
     }
 
     #[inline(never)]
@@ -2793,8 +2573,8 @@ impl Tree {
         }
     }
 
-    /// True when `dir` is `self.root`, or is in `self.open` and not hidden inside a collapsed displayed ancestor or
-    /// absorbed as a compact-chain interior. O(1) via `self.shown` for displayed folders.
+    /// True when `dir` is `self.root`, or is in `self.open` and not hidden inside a collapsed displayed ancestor. O(1)
+    /// via `self.shown` for displayed folders.
     /// Caller must already know `!self.parent_confirms_absent(dir)`.
     #[inline(never)]
     fn is_shown_live(&self, dir: &Path) -> bool {
@@ -2819,16 +2599,11 @@ impl Tree {
             }
             if let Some(l) = anc_list
                 && !l.failed
+                && let Some(row) = l.dir_row(anc, dir)
+                && !row.path_eq(dir)
+                && !self.open.contains(row.path().as_path())
             {
-                if l.dir_idx.contains_key(dir) && l.exact_dir_row(dir).is_none() {
-                    return false;
-                }
-                if let Some(row) = l.dir_row(anc, dir)
-                    && !row.path_eq(dir)
-                    && !self.open.contains(row.path().as_path())
-                {
-                    return false;
-                }
+                return false;
             }
             if anc_shown {
                 return true;
@@ -2921,9 +2696,9 @@ impl Tree {
         let absent = self.parent_confirms_absent(&dir);
         let shown = !absent && self.is_shown_live(&dir);
         let mut list = match outcome {
-            ReadOutcome::Dropped | ReadOutcome::Incomplete => {
-                // A dropped or incomplete read starts no read and lays out nothing, so a thread refusal or busy chain
-                // child cannot spin-loop. A shown folder stays dirty and stale until a full read completes.
+            ReadOutcome::Dropped => {
+                // A dropped read starts no read and lays out nothing, so a thread refusal cannot spin-loop. A shown
+                // folder stays dirty and stale until a full read completes.
                 let purged = if shown {
                     self.dirty.insert(dir.clone());
                     self.stale.insert(dir.clone());
@@ -3024,31 +2799,6 @@ impl Tree {
         let again = list.failed && old.as_ref().is_some_and(|old| old.failed);
         let key_changed = old.as_ref().is_none_or(|old| old.key != list.key);
         let key_moved = old.as_ref().is_some_and(|old| old.key != list.key);
-        if let Some(old) = &old
-            && list.stamps.len() > 1
-        {
-            // O(M) index reusing existing `HashMap<PathBuf, i32>` instantiation (no extra sort/table monomorphization).
-            let mut old_idx: HashMap<PathBuf, i32> = HashMap::with_capacity(old.stamps.len());
-            for (i, (op, _)) in old.stamps.iter().enumerate() {
-                old_idx.insert(op.clone(), i as i32);
-            }
-            for (p, s) in list.stamps.iter() {
-                if p != &dir
-                    && let Some(&i) = old_idx.get(p.as_path())
-                {
-                    let moved = match (old.stamps[i as usize].1, *s) {
-                        (Some(os), Some(s)) => (os.0, os.1) != (s.0, s.1),
-                        // Unknown -> known stamp cannot prove inode continuity; rebind conservatively.
-                        (None, Some(_)) => true,
-                        _ => false,
-                    };
-                    if moved {
-                        self.watch_rebind.insert(p.clone());
-                        rebind_any = true;
-                    }
-                }
-            }
-        }
         if list.failed
             && let Some(old) = &mut old
         {
@@ -3061,11 +2811,7 @@ impl Tree {
             && (dir.starts_with(&search.scope) || search.scope.starts_with(&dir))
         {
             search.updated.insert(dir.clone());
-            search.dirty |= key_changed
-                || old.as_ref().is_some_and(|old| {
-                    old.rows != list.rows
-                        || ((old.warm.is_some() || list.warm.is_some()) && old.children() != list.children())
-                });
+            search.dirty |= key_changed || old.as_ref().is_some_and(|old| old.rows != list.rows);
         }
         if dir == self.root {
             if key_moved {
@@ -3086,8 +2832,8 @@ impl Tree {
         let mut purged_reading = false;
         if !list.failed {
             if let Some(old) = &old {
-                let mut removed = HashSet::new();
-                let mut unshown = HashSet::new();
+                let mut removed = crate::new_set();
+                let mut unshown = crate::new_set();
                 for or in old.rows.iter().take_while(|r| r.dir) {
                     let or_path = or.path();
                     if !list.covers_dir(&dir, &or_path) {
@@ -3101,10 +2847,6 @@ impl Tree {
                             }
                             unshown.insert(or_path);
                         }
-                    } else if list.exact_dir_row(&or_path).is_none() {
-                        // `or_path` split (e.g. `a/b` -> collapsed `a`) or became an interior (`a/b` -> `a/b/c`):
-                        // invalidate `shown` for `or_path` and its descendants without purging remembered `open`.
-                        unshown.insert(or_path);
                     }
                 }
                 if !unshown.is_empty() {
@@ -3112,15 +2854,7 @@ impl Tree {
                 }
                 purged_reading = self.purge_subtrees(&removed);
             }
-            if list.rows.len() == 1
-                && list.rows[0].dir
-                && old.as_ref().is_none_or(|o| !(o.rows.len() == 1 && o.rows[0].dir))
-                && let Some((parent, _, _)) = self.owner_dir_row(&dir)
-                && !reconcile.iter().any(|p| p == parent)
-            {
-                reconcile.push(parent.to_path_buf());
-            }
-            let mut symlinked = HashSet::new();
+            let mut symlinked = crate::new_set();
             for r in list.rows.iter().take_while(|r| r.dir) {
                 let rpath = r.path();
                 if r.is_link()
@@ -3144,32 +2878,17 @@ impl Tree {
                         rebind_any = true;
                         reconcile.push(rpath);
                     }
-                } else if let Some(old) = &old {
-                    let changed = match old.exact_dir_row(&rpath) {
-                        Some(or) => or.folder_key() != rk,
-                        None => rpath
-                            .strip_prefix(&dir)
-                            .ok()
-                            .and_then(|rel| rel.components().next())
-                            .is_some_and(|first| old.dir_idx.contains_key(dir.join(first).as_path())),
-                    };
-                    if changed {
-                        if let Some(first) = rpath.strip_prefix(&dir).ok().and_then(|rel| rel.components().next()) {
-                            self.watch_rebind.insert(dir.join(first));
-                        }
-                        self.watch_rebind.insert(rpath);
-                        rebind_any = true;
-                    }
+                } else if old.as_ref().and_then(|old| old.exact_dir_row(&rpath)).is_some_and(|or| or.folder_key() != rk)
+                {
+                    self.watch_rebind.insert(rpath);
+                    rebind_any = true;
                 }
             }
             if !symlinked.is_empty() {
                 purged_reading |= self.purge_subtrees(&symlinked);
             }
         }
-        if key_changed
-            || rebind_any
-            || old.as_ref().is_some_and(|old| !old.stamps.iter().map(|s| &s.0).eq(list.stamps.iter().map(|s| &s.0)))
-        {
+        if key_changed || rebind_any {
             self.watch_gen = self.watch_gen.wrapping_add(1);
         }
         // A listing after Alt-G lays out at the next poll.
@@ -3220,13 +2939,19 @@ impl Tree {
         }
     }
 
-    /// The folder and the item of the row at `path`, as frn listed them.
-    pub fn listed(&self, path: &Path) -> Option<(Key, Key)> {
-        self.rows[self.rows.exact_index(path)?].ident().map(|i| (i.parent, i.key))
+    /// The row at exactly `path`, if it shows.
+    #[inline(never)]
+    fn exact(&self, path: &Path) -> Option<&Row> {
+        Some(&self.rows[self.rows.exact_index(path)?])
     }
 
-    /// Fresh folder key from settled normal-tree listings (direct listing, displayed compact row, or parent's
-    /// original children) before falling back to `self.rows`.
+    /// The folder and the item of the row at `path`, as frn listed them.
+    pub fn listed(&self, path: &Path) -> Option<(Key, Key)> {
+        self.exact(path)?.ident().map(|i| (i.parent, i.key))
+    }
+
+    /// Fresh folder key from settled normal-tree listings (its own listing, else its row in the listing of its parent)
+    /// before falling back to `self.rows`.
     #[inline(never)]
     fn normal_folder_key(&self, dir: &Path) -> Option<Option<Key>> {
         if let Some(l) = self.lists.get(dir)
@@ -3235,25 +2960,14 @@ impl Tree {
         {
             return Some(l.key);
         }
-        if let Some((_, key, _)) = self.owner_dir_row(dir) {
-            return Some(key);
-        }
-        if let Some(parent) = dir.parent()
-            && let Some(l) = self.lists.get(parent)
-            && !l.failed
-            && let Some(row) = l.child_row(dir)
-            && row.dir
-        {
-            return Some(row.folder_key());
-        }
-        None
+        self.owner_dir_row(dir).map(|(_, key, _)| key)
     }
 
     /// The key of the folder `dir` as frn listed it: from settled normal listings, else from its row, where a link
     /// gives the key of its folder.
     #[inline(never)]
     pub fn folder_key(&self, dir: &Path) -> Option<Key> {
-        let row = || self.rows[self.rows.exact_index(dir)?].folder_key();
+        let row = || self.exact(dir)?.folder_key();
         self.normal_folder_key(dir).flatten().or_else(|| self.lists.get(dir).and_then(|l| l.key)).or_else(row)
     }
 
@@ -3290,10 +3004,10 @@ impl Tree {
             return Some(key);
         }
         if let Some(search) = &self.search {
-            if let Some(i) = self.rows.exact_index(dir)
-                && self.rows[i].dir
+            if let Some(row) = self.exact(dir)
+                && row.dir
             {
-                return Some(self.rows[i].folder_key());
+                return Some(row.folder_key());
             }
             if dir == search.scope.as_path() {
                 let live = self.lists.contains_key(dir);
@@ -3305,8 +3019,7 @@ impl Tree {
             }
             return self.rows.iter().find(|r| r.parent_dir() == Some(dir)).map(|r| r.parent_key());
         }
-        (self.lists.contains_key(dir) || self.rows.exact_index(dir).is_some_and(|i| self.rows[i].dir))
-            .then(|| self.folder_key(dir))
+        (self.lists.contains_key(dir) || self.exact(dir).is_some_and(|row| row.dir)).then(|| self.folder_key(dir))
     }
 
     /// A save that wrote a new file at `path` in place of the file `was` gives its row the key `now`. Its folder reads
@@ -3325,25 +3038,28 @@ impl Tree {
     fn saved_at(&mut self, path: &Path, was: Key, now: Key) {
         let Some(parent) = path.parent() else { return };
         self.dirty.insert(parent.to_path_buf());
-        let at = self.rows.exact_index(path);
-        match &mut self.rows {
-            Rows::Normal(rows) => saved_key(rows, path, was, now),
-            Rows::Filtered(view) => {
-                if let Some(i) = at {
+        let mut normal = self.lists.get_mut(parent);
+        if let Some(i) = self.rows.exact_index(path) {
+            let visible = match &mut self.rows {
+                Rows::Normal(rows) => rows,
+                Rows::Filtered(view) => {
                     let source = view.hit(i).source;
-                    saved_key(edit_rows(&mut view.sources[source]), path, was, now);
+                    &mut view.sources[source]
                 }
+            };
+            if let Some(list) = normal.take_if(|list| Arc::ptr_eq(visible, &list.rows)) {
+                // Release the view while updating the shared listing. Other readers still get copy-on-write.
+                *visible = Arc::default();
+                saved_key(edit_rows(&mut list.rows), path, was, now);
+                *visible = Arc::clone(&list.rows);
+            } else {
+                saved_key(edit_rows(visible), path, was, now);
             }
         }
-        let normal = self.lists.get_mut(parent);
         let (scanned, previous) =
             self.search.as_mut().map_or((None, None), |s| (s.lists.get_mut(parent), s.previous.get_mut(parent)));
-        for list in [normal, scanned, previous] {
-            let Some(list) = list else { continue };
+        for list in [normal, scanned, previous].into_iter().flatten() {
             saved_key(edit_rows(&mut list.rows), path, was, now);
-            if let Some(warm) = &mut list.warm {
-                saved_key(edit_rows(&mut warm.children), path, was, now);
-            }
         }
     }
 
@@ -3469,25 +3185,25 @@ impl Tree {
         LAYOUT_RUNS.with(|c| c.set(c.get() + 1));
         self.layout_pending = false;
         let keep = self.selected().map(|r| Arc::clone(&r.data));
-        let (mut rows, mut missing, mut visited) = (Vec::new(), Vec::new(), HashSet::new());
-        self.walk(&self.root, 0, &mut rows, &mut missing, &mut visited);
+        let (mut missing, mut visited) = (Vec::new(), crate::new_set());
+        // Without expansions or a cap notice the listing already is the layout: depth zero, all folders closed.
+        let rows = if self.open.is_empty()
+            && let Some(root) = self.lists.get(&self.root).filter(|l| !l.capped)
+        {
+            visited.insert(self.root.clone());
+            Arc::clone(&root.rows)
+        } else {
+            let mut rows = Vec::new();
+            self.walk(&self.root, 0, &mut rows, &mut missing, &mut visited);
+            Arc::new(rows)
+        };
         self.rows = Rows::Normal(rows);
         let want = self.want.take();
-        // Only a wanted path can be in a chain row. The kept path is a row path, so its exact
-        // match costs what it did before.
-        let w = want.as_ref().and_then(|p| row_of(&self.rows, p));
-        if let (Some(path), Some(i)) = (want.as_deref(), w)
-            && !self.rows[i].path_eq(path)
-            && self.open.remove(path)
-        {
-            self.open.insert(self.rows[i].path());
-            self.want = want;
-            return self.lay_out();
-        }
+        let w = want.as_ref().and_then(|p| self.rows.exact_index(p));
         let under_missing = |p: &Path| missing.iter().any(|m| p.starts_with(m));
         let mut dropped_any = false;
-        // Drop listings no longer displayed (collapsed folders, absorbed compact interiors) BEFORE pruning `open`,
-        // so stale unvisited listings cannot shadow a settled parent's absence check.
+        // Drop listings no longer displayed (collapsed folders) BEFORE pruning `open`, so stale unvisited listings
+        // cannot shadow a settled parent's absence check.
         let unvisited: Vec<PathBuf> = self
             .lists
             .keys()
@@ -3530,13 +3246,13 @@ impl Tree {
             None => self.sel = self.sel.min(self.rows.len().saturating_sub(1)),
         }
         // Retain `want` whenever an ancestor of `want` is still pending (even if `w.is_some()` in the old layout!)
-        // or missing, so an unrelated folder's layout cannot consume `want` before a compact split arrives.
+        // or missing, so an unrelated folder's layout cannot consume `want` before the listing that shows it arrives.
         self.want = want.filter(|p| (w.is_none() && under_missing(p)) || self.has_pending_ancestor(p));
         // After Alt-G: the row of its path, else the nearest shown folder above it, else the selection before Alt-G,
         // else the first row. The path waits while a shown folder still loads.
         if let Some((path, saved)) = self.pend.take() {
-            let (rows, root, hit) = (&self.rows, &self.root, row_of(&self.rows, &path));
-            let mut up = path.ancestors().skip(1).take_while(|p| *p != *root).filter_map(|p| row_of(rows, p));
+            let (rows, root, hit) = (&self.rows, &self.root, self.rows.exact_index(&path));
+            let mut up = path.ancestors().skip(1).take_while(|p| *p != *root).filter_map(|p| rows.exact_index(p));
             self.sel = hit.or_else(|| up.find(|&i| rows[i].dir)).or_else(|| at(rows, saved.as_ref())).unwrap_or(0);
             self.pend = (hit.is_none() && !missing.is_empty()).then_some((path, saved));
         }
@@ -3568,41 +3284,12 @@ impl Tree {
         }
     }
 
-    /// Filters out child-directory stamps already verified directly by an open child's own concurrent check in the
-    /// same batch, avoiding self-inflicted `slow::now` lock collisions between parent and open child workers.
+    /// Each listed folder and its stamp from before its read.
     #[inline(never)]
-    fn check_stamps(&self, dir: &Path, stamps: &Seen) -> Seen {
-        if self.lists.len() <= 1 || stamps.len() <= 1 {
-            return stamps.clone();
-        }
-        let covered = |p: &Path| {
-            p != dir
-                && !self.reading.contains_key(p)
-                && !self.dirty.contains(p)
-                && !self.stale.contains(p)
-                && self.lists.get(p).is_some_and(|cl| {
-                    !cl.failed
-                        && cl.stamps.first().is_some_and(|(cp, cs)| cp == p && cs.is_some())
-                        && !(cl.rows.len() == 1 && cl.rows[0].dir)
-                })
-        };
-        if !stamps.iter().any(|(p, _)| covered(p)) {
-            return stamps.clone();
-        }
-        let mut kept = Vec::new();
-        for item in stamps.iter() {
-            if !covered(&item.0) {
-                kept.push(item.clone());
-            }
-        }
-        kept.into()
-    }
-
-    #[inline(never)]
-    fn stamp_watch(&self) -> Vec<(PathBuf, Seen)> {
+    fn stamp_watch(&self) -> Vec<(PathBuf, Option<DirStamp>)> {
         let mut out = Vec::with_capacity(self.lists.len());
         for (p, l) in &self.lists {
-            out.push((p.clone(), self.check_stamps(p, &l.stamps)));
+            out.push((p.clone(), l.stamp));
         }
         out
     }
@@ -3663,22 +3350,18 @@ impl Tree {
         }
     }
 
-    /// The once-a-second check of `dir`. A folder that an event found busy or stale gets a full read instead.
-    fn check(&mut self, dir: PathBuf, stamps: Seen) -> Option<PathBuf> {
-        if self.dirty.contains(dir.as_path()) || self.stale.contains(dir.as_path()) {
-            let ok = self.read(&dir, None, None, true);
-            if ok {
-                self.dirty.remove(dir.as_path());
-            }
-            self.stale.insert(dir.clone());
-            return ok.then_some(dir);
+    /// The once-a-second check of `dir`. A folder that an event found busy or stale, or that has no known stamp, gets a
+    /// full read instead.
+    fn check(&mut self, dir: PathBuf, stamp: Option<DirStamp>) -> Option<PathBuf> {
+        let forced = self.dirty.contains(dir.as_path()) || self.stale.contains(dir.as_path());
+        let started = self.read(&dir, if forced { None } else { stamp }, None, true);
+        if forced && started {
+            self.dirty.remove(dir.as_path());
         }
-        if self.read(&dir, Some(stamps), None, true) {
+        if forced || started {
             self.stale.insert(dir.clone());
-            Some(dir)
-        } else {
-            None
         }
+        started.then_some(dir)
     }
 
     /// When a read of `dir` ends, a dirty mark on a shown folder reads it once more. The mark is dropped for a
@@ -3704,25 +3387,25 @@ impl Tree {
             || self.stale.iter().any(|d| !self.reading.contains_key(d.as_path()))
     }
 
-    /// All directories currently tracked by the tree (root, open folders, and compact chain folders) for `inotify`.
-    pub fn watch_dirs(&self) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        for (dir, listing) in &self.lists {
-            out.push(dir.clone());
-            for (p, _) in listing.stamps.iter() {
-                if p != dir {
-                    out.push(p.clone());
-                }
-            }
-        }
-        out
+    /// All directories currently tracked by the tree (root and open folders) for `inotify`.
+    pub fn watch_dirs(&self) -> impl ExactSizeIterator<Item = &PathBuf> {
+        self.lists.keys()
     }
 
     /// Queues background re-reads for only the listed folders affected by `changed` (from `inotify`) without blocking
     /// the UI thread. Returns true when at least one background listing was queued.
+    ///
+    /// The filter can show the items of a folder that the tree has closed, such as the folder of the file that the
+    /// preview shows. A change in such a folder inside the filter scope makes the filter scan again; until the new scan
+    /// checks the folder, `sync_dirty_for` refuses to capture its rows.
     pub fn refresh_dirs_async(&mut self, changed: &[PathBuf]) -> bool {
         if changed.is_empty() {
             return false;
+        }
+        if let Some(search) = &mut self.search
+            && changed.iter().any(|dir| !self.lists.contains_key(dir) && dir.starts_with(&search.scope))
+        {
+            search.dirty = true;
         }
         !self.queue_listings(&|p| changed.iter().any(|dir| dir == p)).is_empty()
     }
@@ -3738,8 +3421,8 @@ impl Tree {
 
     fn queue_listings(&mut self, affected: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        for (dir, listing) in &self.lists {
-            if affected(dir) || listing.stamps.iter().any(|(p, _)| affected(p)) {
+        for dir in self.lists.keys() {
+            if affected(dir) {
                 dirs.push(dir.clone());
             }
         }
@@ -3772,9 +3455,9 @@ impl Tree {
     }
 
     /// True when `path`'s parent directory is listed and connected to `self.root` through currently open, listed
-    /// displayed folder rows (handling compacted chains like `a/b` without requiring interior segment `a` in `open`).
+    /// folders, each a row of the listing of its own parent.
     #[inline(never)]
-    fn displayed_chain_open(&self, path: &Path) -> bool {
+    fn ancestors_open(&self, path: &Path) -> bool {
         if !path.starts_with(&self.root) {
             return false;
         }
@@ -3807,12 +3490,11 @@ impl Tree {
             && self.stale.is_empty()
             && !self.busy()
             && self.failed == 0;
-        let hit =
-            ready.then_some(keys).flatten().filter(|_| self.displayed_chain_open(path)).and_then(|(parent, key)| {
-                let i = self.rows.exact_index(path)?;
-                let r = &self.rows[i];
-                (!r.dir && r.ident() == Some(Ident { parent, key, target: None })).then_some((i, parent, key))
-            });
+        let hit = ready.then_some(keys).flatten().filter(|_| self.ancestors_open(path)).and_then(|(parent, key)| {
+            let i = self.rows.exact_index(path)?;
+            let r = &self.rows[i];
+            (!r.dir && r.ident() == Some(Ident { parent, key, target: None })).then_some((i, parent, key))
+        });
         let Some((i, parent, key)) = hit else { return self.reveal(path) };
         self.root_selected = false;
         self.sel = i;
@@ -3824,7 +3506,7 @@ impl Tree {
             let verify = (Some(d.as_path()) == parent_dir)
                 .then(|| leaf.map(|n| (n.to_os_string(), parent, key, leaf_pin.take())))
                 .flatten();
-            if self.read(&d, Some(s), verify, false) || self.reading.contains_key(d.as_path()) {
+            if self.read(&d, s, verify, false) || self.reading.contains_key(d.as_path()) {
                 asked.push(d);
             } else {
                 self.dirty.insert(d.clone());
@@ -3852,8 +3534,8 @@ impl Tree {
             self.open_ancestors(path);
             self.select_revealed(path);
         } else if self.busy() || !self.dirty.is_empty() || !self.stale.is_empty() {
-            // Verification did not complete within the synchronous budget (timed out, dropped, or incomplete):
-            // preserve reveal intent so a late compact split or refresh selects `path` instead of drifting.
+            // Verification did not complete within the synchronous budget (timed out or dropped): preserve reveal
+            // intent so a late listing or refresh selects `path` instead of drifting.
             self.open_ancestors(path);
             self.want = Some(path.to_path_buf());
         }
@@ -3862,7 +3544,7 @@ impl Tree {
     fn select_revealed(&mut self, path: &Path) {
         self.root_selected = false;
         if !self.layout_pending
-            && let Some(i) = row_of(&self.rows, path)
+            && let Some(i) = self.rows.exact_index(path)
         {
             self.sel = i;
             self.want = self.has_pending_ancestor(path).then(|| path.to_path_buf());
@@ -3873,13 +3555,13 @@ impl Tree {
 
     /// Selects `path` and opens its ancestors. A filter that already shows it stays active.
     pub fn reveal(&mut self, path: &Path) {
-        self.root_selected = false;
         if !path.starts_with(&self.root) {
             return;
         }
+        self.root_selected = false;
         if !self.filter.is_empty() {
             self.want = None;
-            if let Some(i) = row_of(&self.rows, path) {
+            if let Some(i) = self.rows.exact_index(path) {
                 self.open_ancestors(path);
                 return self.sel = i;
             }
@@ -3891,8 +3573,8 @@ impl Tree {
         self.select_revealed(path);
     }
 
-    /// After a rename: open folders at or under `old` move to `new`.
-    pub fn moved(&mut self, old: &Path, new: &Path) {
+    /// After a rename or a move: open folders at or under `old` move to `new`, and the folders above both read again.
+    pub fn moved(&mut self, old: &Path, new: &Path, current: bool) {
         let open = std::mem::take(&mut self.open);
         self.open = open.into_iter().map(|p| moved(&p, old, new).unwrap_or(p)).collect();
         if let Some(path) = self.search.as_mut().and_then(|s| s.selected.as_mut())
@@ -3900,7 +3582,14 @@ impl Tree {
         {
             *path = at;
         }
-        self.changed_path(old);
+        self.stale_above(new);
+        if current && self.filter.is_empty() && new.starts_with(&self.root) {
+            // Reveal rebuilds the tree. Invalidate both sides before that single read of the open folders.
+            self.stale_above(old);
+            self.reveal(new);
+        } else {
+            self.changed_path(old);
+        }
     }
 
     pub fn changed_path(&mut self, path: &Path) {
@@ -3909,14 +3598,19 @@ impl Tree {
             if let Rows::Filtered(view) = &mut self.rows {
                 view.omit(path);
             }
-            self.sel = keep.as_deref().and_then(|p| row_of(&self.rows, p)).unwrap_or(0);
+            self.sel = keep.as_deref().and_then(|p| self.rows.exact_index(p)).unwrap_or(0);
         }
+        self.stale_above(path);
+        self.build();
+    }
+
+    /// Each listed folder above `path` in the root reads again before an action in it.
+    fn stale_above(&mut self, path: &Path) {
         for anc in path.ancestors().skip(1).take_while(|a| a.starts_with(&self.root)) {
             if self.lists.contains_key(anc) {
                 self.stale.insert(anc.to_path_buf());
             }
         }
-        self.build();
     }
 
     #[cfg(test)]
@@ -3936,9 +3630,9 @@ impl Tree {
         }
     }
 
-    /// The row of `path`, or the chain row that holds it.
+    /// The row of `path`.
     pub fn row_index(&self, path: &Path) -> Option<usize> {
-        row_of(&self.rows, path)
+        self.rows.exact_index(path)
     }
 
     /// The selected row. A deleted row of Alt-G gives none, so no file action takes it.
@@ -3946,9 +3640,13 @@ impl Tree {
         self.rows.get(self.sel).filter(|r| !self.root_selected && !self.gone(r))
     }
 
-    /// True for a deleted row of Alt-G.
+    /// True for a deleted row of Alt-G. A folder can now occupy the old file's path.
     pub fn gone(&self, row: &Row) -> bool {
-        !row.dir && self.pick.as_ref().is_some_and(|p| !p.2.is_empty() && p.2.contains(row.path().as_path()))
+        !row.dir && self.deletions().is_some_and(|paths| paths.contains(row.path().as_path()))
+    }
+
+    pub fn deletions(&self) -> Option<&HashSet<PathBuf>> {
+        self.pick.as_ref().map(|p| &p.2).filter(|paths| !paths.is_empty())
     }
 
     pub fn picking(&self) -> bool {
@@ -3964,7 +3662,7 @@ impl Tree {
             let sel = self.selected().map(|r| r.path());
             self.root_selected = false;
             self.cancel_scan();
-            return (self.pick, self.pend) = (Some((std::mem::take(&mut self.filter), sel, HashSet::new())), None);
+            return (self.pick, self.pend) = (Some((std::mem::take(&mut self.filter), sel, crate::new_set())), None);
         };
         self.root_selected = false;
         self.filter = filter;
@@ -4001,27 +3699,30 @@ impl Tree {
         let Some(pick) = &mut self.pick else { return };
         pick.2 = leaves.iter().filter(|l| l.1).map(|l| l.0.clone()).collect();
         let (keep, mut rows) = (self.rows.get(self.sel).map(|r| (r.path(), r.dir)), Vec::new());
-        let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut seen_dirs: HashSet<PathBuf> = crate::new_set();
+        let mut parts = Vec::new();
         for (path, _) in leaves.iter().filter(|(p, _)| p.starts_with(&self.root) && *p != self.root) {
-            let parts: Vec<&Path> = path.ancestors().take_while(|p| *p != self.root).collect();
-            for (depth, p) in parts.iter().rev().enumerate() {
-                let dir = depth + 1 < parts.len();
-                if dir && seen_dirs.contains(*p) {
-                    continue;
+            parts.clear();
+            parts.extend(path.ancestors().take_while(|p| *p != self.root));
+            for (i, &p) in parts.iter().enumerate() {
+                let dir = i != 0;
+                if dir && seen_dirs.contains(p) {
+                    // The first leaf under this folder also added all its ancestors.
+                    break;
                 }
-                let owned = p.to_path_buf();
+                let depth = parts.len() - i - 1;
                 if dir {
-                    seen_dirs.insert(owned.clone());
+                    seen_dirs.insert(p.to_path_buf());
                 }
-                let name = owned.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let mut row = Row::new(owned, name, dir, None);
+                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let mut row = Row::named(p, name, dir);
                 (row.depth, row.open) = (depth as u32, dir);
                 rows.push(row);
             }
         }
         sort_rows(&mut rows, pick_order);
         rows.dedup_by(|a, b| a.dir == b.dir && a.parent.path == b.parent.path && a.leaf() == b.leaf());
-        self.rows = Rows::Normal(rows);
+        self.rows = Rows::Normal(Arc::new(rows));
         let at = self.rows.iter().position(|r| keep.as_ref().is_some_and(|k| r.dir == k.1 && r.path_eq(&k.0)));
         self.sel = at.unwrap_or(self.sel.min(self.rows.len().saturating_sub(1)));
         self.top = self.top.min(self.rows.len().saturating_sub(1));
@@ -4141,6 +3842,10 @@ fn pick_order(a: &Row, b: &Row) -> std::cmp::Ordering {
     // comparison starts after the last `/` in the bytes that the two parent paths share. A part that starts with
     // `.` or `/` reads differently alone, and a row with no name ends at its parent: these start at the root.
     let (pa, pb) = (a.parent.path.as_os_str().as_bytes(), b.parent.path.as_os_str().as_bytes());
+    // Siblings already have the case-folded leaf names. Native bytes decide ties, also for invalid UTF-8.
+    if pa == pb && a.file_name().is_some() && b.file_name().is_some() {
+        return b.dir.cmp(&a.dir).then_with(|| a.folded().cmp(b.folded())).then_with(|| a.leaf().cmp(b.leaf()));
+    }
     let shared = pa.iter().zip(pb).take_while(|(x, y)| x == y).count();
     let mut cut = pa[..shared].iter().rposition(|&c| c == b'/').map_or(0, |i| i + 1);
     let odd = |p: &[u8]| matches!(p.get(cut), Some(b'.' | b'/'));
@@ -4191,7 +3896,7 @@ struct Prune<'a> {
 impl<'a> Prune<'a> {
     fn new(root: &'a Path, dead: &'a HashSet<PathBuf>) -> Self {
         let single = (dead.len() == 1).then(|| dead.iter().next().unwrap().as_path());
-        Self { root, dead, single, killed: HashSet::new(), alive: HashSet::new() }
+        Self { root, dead, single, killed: crate::new_set(), alive: crate::new_set() }
     }
 
     fn retain_one(root: &Path, dead: &HashSet<PathBuf>, set: &mut HashSet<PathBuf>) {
@@ -4269,8 +3974,9 @@ fn parent_confirms_absent_in(
 
 #[inline(never)]
 fn saved_key(rows: &mut [Row], path: &Path, was: Key, now: Key) {
+    let matches = RowData::matches_path(path);
     for row in rows {
-        if row.path_eq(path)
+        if matches(row)
             && let Some(mut id) = row.ident()
             && id.key == was
         {
@@ -4278,12 +3984,6 @@ fn saved_key(rows: &mut [Row], path: &Path, was: Key, now: Key) {
             row.edit().set_ident(Some(id));
         }
     }
-}
-
-/// The row of `path`, or the chain row that holds it (`src/bin` for `src`).
-fn row_of(rows: &Rows, path: &Path) -> Option<usize> {
-    let holds = |r: &Row| r.dir && r.starts_with_path(path);
-    rows.exact_index(path).or_else(|| rows.iter().position(holds))
 }
 
 /// `path` after a rename of `old` to `new`, if `path` is `old` or in it.
@@ -4528,11 +4228,13 @@ mod dirty_retry_tests {
     }
 
     #[test]
-    fn cap_before_first_compact_child_keeps_the_verified_range() {
-        let root = temp("capped-compact");
-        let child = root.join("A/B");
+    fn cap_before_an_open_child_keeps_the_verified_range() {
+        let root = temp("capped-child");
+        let (dir, child) = (root.join("A"), root.join("A/B"));
         fs::create_dir_all(&child).unwrap();
         let mut tree = Tree::new(root.clone());
+        tree.open(tree.row_index(&dir).unwrap());
+        idle(&mut tree);
         let mut batches = Vec::new();
         scan_folders(root.clone(), &AtomicBool::new(false), |batch| batches.push(batch), 1);
         let limit = Arc::clone(batches.last().unwrap().finish.as_ref().unwrap().limit.as_ref().unwrap());
@@ -4557,10 +4259,10 @@ mod dirty_retry_tests {
 
         let renamed = root.join("A/C");
         fs::rename(&child, &renamed).unwrap();
-        let refreshed = list(&root);
+        let refreshed = list(&dir);
         assert_eq!(refreshed.rows[0].path(), renamed);
-        tree.reading.insert(root.clone(), 1);
-        assert!(tree.take(TreeUpdate::Read((root.clone(), 1, ReadOutcome::Listed(Box::new(refreshed))))));
+        tree.reading.insert(dir.clone(), 1);
+        assert!(tree.take(TreeUpdate::Read((dir.clone(), 1, ReadOutcome::Listed(Box::new(refreshed))))));
         tree.poll();
         let generation = tree.scan_gen;
         tree.set_filter("C".into());
@@ -4773,9 +4475,8 @@ mod dirty_retry_tests {
 
     #[test]
     fn merge_coalesces_consecutive_observed_matches() {
-        let rows: Vec<_> = ["000", "001", "002", "003", "004"]
-            .map(|name| Row::new(PathBuf::from(name), name.into(), false, None))
-            .into();
+        let rows: Vec<_> =
+            ["000", "001", "002", "003", "004"].map(|name| Row::named(Path::new(name), name.into(), false)).into();
         let mut runs = Vec::new();
         merge_ranges(&rows, &rows[1..4], &mut |cached, range| runs.push((cached, range)));
         assert_eq!(runs, [(true, 0..1), (false, 0..3), (true, 4..5)]);
@@ -4927,7 +4628,7 @@ mod dirty_retry_tests {
         // This replacement scan saw a newer version of another row after the normal listing was read.
         fs::rename(&observed, outside.join("old")).unwrap();
         fs::create_dir(&observed).unwrap();
-        let fresh = list(&root).children().iter().find(|r| r.path() == observed).unwrap().clone();
+        let fresh = list(&root).rows.iter().find(|r| r.path() == observed).unwrap().clone();
         let mut batches = Vec::new();
         scan_folders(root.clone(), &AtomicBool::new(false), |batch| batches.push(batch), 0);
         let cutoff = batches.last_mut().unwrap();
@@ -5141,7 +4842,7 @@ mod dirty_retry_tests {
             let search = tree.search.as_mut().unwrap();
             search.retry = None;
             search.cancel.get_or_insert_with(|| Arc::new(AtomicBool::new(false)));
-            let top = list(&scope).children().as_ref().clone();
+            let top = list(&scope).rows.as_ref().clone();
             post(&tree.scans.0, TreeUpdate::Search(tree.scan_gen, SearchUpdate::scan(top, None)));
             tree.poll();
             assert_eq!(tree.selected().unwrap().path(), wanted);
@@ -5227,7 +4928,7 @@ mod dirty_retry_tests {
         tree.open(tree.row_index(&alias).unwrap());
         let links = [&stable_file, &stable_dir, &from_file, &from_dir];
         let keys: Vec<_> = links.iter().map(|fd| key_at(libc::AT_FDCWD, &path(fd), false).unwrap().0).collect();
-        let warm = tree.lists[&alias].children();
+        let warm = &tree.lists[&alias].rows;
         for (fd, want_dir) in links.into_iter().zip([false, true, false, true]) {
             assert_eq!(warm.iter().find(|r| r.path() == path(fd)).unwrap().dir, want_dir);
         }
@@ -5370,6 +5071,22 @@ mod dirty_retry_tests {
     }
 
     #[test]
+    fn the_filename_mask_never_confirms_a_shared_bit() {
+        let names: Vec<_> =
+            (0..=127u8).map(|b| char::from(b).to_string()).chain(["ß", "σ", "🦀"].map(str::to_owned)).collect();
+        for query in &names {
+            let f = Filter::new(query);
+            if f.relative || f.parts.is_empty() {
+                continue;
+            }
+            for name in &names {
+                let hit = name_bits(name) & f.mask == f.mask && (f.single_ascii || f.matches(name));
+                assert_eq!(hit, f.matches(name), "{query:?} in {name:?}");
+            }
+        }
+    }
+
+    #[test]
     fn ranges_preserve_sparse_rows_and_folded_unicode_order() {
         let root = temp("indexed-unicode");
         fs::create_dir(&root).unwrap();
@@ -5379,6 +5096,9 @@ mod dirty_retry_tests {
         }
         let mut tree = Tree::new(root.clone());
         assert_eq!(tree.lists[&root].letters.len(), 7);
+        // The open folder gives the filter its rows before the scan comes.
+        tree.open(tree.row_index(&root.join("folder")).unwrap());
+        idle(&mut tree);
         let gate = root.join(".frn-filter");
         crate::tests::hold(&gate);
         let _hold = crate::tests::Unhold(gate.clone());
@@ -5435,7 +5155,7 @@ mod dirty_retry_tests {
         emit(&mut tree, &sibling, None);
         assert_eq!(tree.rows[0].path(), sibling);
         assert_eq!(tree.selected().unwrap().path(), selected);
-        let stale = list(&root).children().iter().find(|r| r.path() == selected).unwrap().clone();
+        let stale = list(&root).rows.iter().find(|r| r.path() == selected).unwrap().clone();
         let generation = tree.scan_gen;
         let replacement = root.join("save.tmp");
         fs::write(&replacement, "new").unwrap();
@@ -5517,6 +5237,32 @@ mod dirty_retry_tests {
     }
 
     #[test]
+    fn flat_layout_shares_the_listing_and_updates_only_current_snapshots_on_save() {
+        let root = temp("flat-save");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("a");
+        fs::write(&path, "before").unwrap();
+        let mut tree = Tree::new(root.clone());
+        idle(&mut tree);
+        assert_eq!(tree.rows.as_ptr(), tree.lists[&root].rows.as_ptr());
+        let old = tree.rows[0].ident().unwrap().key;
+        let new = Key { ino: old.ino.wrapping_add(1), ..old };
+        let prior = tree.rows.clone();
+        tree.saved(&path, &path, Some((old, new)));
+        assert_eq!(prior[0].ident().unwrap().key, old);
+        assert_eq!(tree.rows[0].ident().unwrap().key, new);
+        assert_eq!(tree.rows.as_ptr(), tree.lists[&root].rows.as_ptr());
+        let data = tree.rows.as_ptr();
+        tree.saved(&path, &path, Some((new, old)));
+        assert_eq!(tree.rows.as_ptr(), data, "the sole view needs no copy");
+        assert_eq!(tree.lists[&root].rows[0].ident().unwrap().key, old);
+        tree.lists.get_mut(&root).unwrap().capped = true;
+        tree.show();
+        assert!(tree.rows[1].note && tree.lists[&root].rows.len() == 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_read_dropped_before_it_ran_frees_its_folder_and_reads_nothing() {
         // A job that `slow` took and then dropped, because its thread did not start, sends `Dropped`.
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -5527,7 +5273,7 @@ mod dirty_retry_tests {
         tree.reading.insert(root.clone(), 1);
         tree.dirty.insert(root.clone());
         assert!(tree.busy());
-        drop(Reply(Some((root.clone(), 1, tree.reads.0.clone()))));
+        drop(Reply { dir: root.clone(), gen_id: 1, tx: Some(tree.reads.0.clone()) });
         let got = tree.reads.1.try_recv().expect("the dropped read sends");
         assert!(matches!(got, TreeUpdate::Read((_, 1, ReadOutcome::Dropped))));
         assert!(!tree.take(got), "a dropped read lays out nothing");
@@ -5567,9 +5313,10 @@ mod dirty_retry_tests {
         let mut tree = Tree::new(root.clone());
         idle(&mut tree);
         let (dir, before) = (tree.root.clone(), tree.rows.len());
-        let seen = tree.lists[&dir].stamps.clone();
+        let seen = tree.lists[&dir].stamp;
+        assert!(seen.is_some());
         // A stamp check that saw the folder before the edit has ended, but the UI has not taken its result yet.
-        assert!(tree.read(&dir, Some(seen), None, true));
+        assert!(tree.read(&dir, seen, None, true));
         let old = tree.reads.1.recv_timeout(Duration::from_secs(10)).unwrap();
         std::fs::write(root.join("b.txt"), "b").unwrap();
         tree.refresh_dirs(&[dir.clone(), dir.clone()]);
@@ -5608,21 +5355,22 @@ mod dirty_retry_tests {
 
     #[test]
     fn rows_hold_the_keys_of_their_items() {
-        // C10 T11: the keys match std, and the handle digest is 0 exactly when the kernel gives no handle.
+        // The keys match std, and the handle digest is 0 exactly when the kernel gives no handle.
         let root = temp("frn-keys");
         fs::create_dir_all(root.join("A")).unwrap();
         fs::create_dir_all(root.join("c/d")).unwrap();
         fs::write(root.join("a.rs"), "").unwrap();
         std::os::unix::fs::symlink("A", root.join("l")).unwrap();
-        let got = list(&root);
+        let (got, sub) = (list(&root), list(&root.join("c")));
         let row = |n: &str| got.rows.iter().find(|r| r.name == n).and_then(|r| r.ident()).unwrap();
-        let (l, cd) = (row("l"), row("c/d"));
+        let (l, d) = (row("l"), sub.rows.iter().find(|r| r.name == "d").and_then(|r| r.ident()).unwrap());
         let all = [
             (row("a.rs").key, root.join("a.rs"), false),
             (l.key, root.join("l"), false),
             (l.target.flatten().unwrap(), root.join("l"), true),
-            (cd.key, root.join("c/d"), false),
-            (cd.parent, root.join("c"), false),
+            (row("c").key, root.join("c"), false),
+            (d.key, root.join("c/d"), false),
+            (d.parent, root.join("c"), false),
             (got.key.unwrap(), root.clone(), false),
         ];
         let handles: Vec<_> = all.iter().map(|(_, p, follow)| handle(p, *follow)).collect();
@@ -5638,7 +5386,7 @@ mod dirty_retry_tests {
 
     #[test]
     fn a_listing_reads_the_folder_that_it_opened() {
-        // C10 T9: `p` moves away after the read opened it. The rows, the chain and the keys are those of the old `p`.
+        // `p` moves away after the read opened it. The rows and the keys are those of the old `p`.
         let p = temp("frn-pinned-list");
         fs::create_dir_all(p.join("c/d")).unwrap();
         let gate = p.join(".frn-list");
@@ -5657,8 +5405,8 @@ mod dirty_retry_tests {
         let got = crate::tests::within(&rx);
         let id = |k: Key| (k.dev, k.ino);
         let (names, row) = (got.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), got.rows[0].ident().unwrap());
-        assert_eq!(names, ["c/d"]);
-        assert_eq!((id(row.key), id(row.parent)), (std_id(&old.join("c/d"), false), std_id(&old.join("c"), false)));
+        assert_eq!(names, ["c"]);
+        assert_eq!((id(row.key), id(row.parent)), (std_id(&old.join("c"), false), std_id(&old, false)));
         assert_eq!(got.key.map(id), Some(std_id(&old, false)));
         let _ = (fs::remove_dir_all(&p), fs::remove_dir_all(&old));
     }
@@ -5673,14 +5421,14 @@ mod dirty_retry_tests {
         idle(&mut tree);
         let (parent_key, old_key) = tree.listed(&file).unwrap();
 
-        // 1. Replace `a.rs` with a new file, then overwrite `lists[root].stamps` with current `modified(&root)` to
+        // 1. Replace `a.rs` with a new file, then overwrite `lists[root].stamp` with current `modified(&root)` to
         // simulate a same-mtime AND same-ctime timer-tick replacement. Direct leaf verify must still trigger re-read.
         let tmp = root.join(".swap");
         fs::write(&tmp, "v2\n").unwrap();
         fs::rename(&tmp, &file).unwrap();
         let new_key = key_of(&fs::File::open(&file).unwrap()).unwrap();
         assert_ne!(new_key, old_key);
-        tree.lists.get_mut(&root).unwrap().stamps = Arc::from([(root.clone(), modified(&root))]);
+        tree.lists.get_mut(&root).unwrap().stamp = modified(&root);
         tree.reveal_opened(&file, Some((parent_key, old_key)), None);
         assert!(!tree.busy());
         assert_eq!(tree.listed(&file), Some((parent_key, new_key)), "verify caught same-tick file replacement");
@@ -5692,7 +5440,7 @@ mod dirty_retry_tests {
         std::os::unix::fs::symlink("b.rs", &file).unwrap();
         let link_key = key_of(&crate::fsio::here(&file, false).unwrap()).unwrap();
         assert_ne!(link_key, new_key);
-        tree.lists.get_mut(&root).unwrap().stamps = Arc::from([(root.clone(), modified(&root))]);
+        tree.lists.get_mut(&root).unwrap().stamp = modified(&root);
         tree.reveal_opened(&file, Some((parent_key, new_key)), None);
         assert!(!tree.busy());
         assert_eq!(tree.listed(&file), Some((parent_key, link_key)), "verify caught same-tick symlink replacement");
@@ -5865,7 +5613,7 @@ mod dirty_retry_tests {
 
         // Recreate B and deliver the stale pre-removal failed reply (gen 77): it MUST be dropped on arrival!
         fs::create_dir_all(&dir_b).unwrap();
-        let stale_failed = Listing { stamps: [(dir_b.clone(), None)].into(), failed: true, ..Listing::default() };
+        let stale_failed = Listing::unreadable(None);
         assert!(!tree.take(TreeUpdate::Read((dir_b.clone(), 77, ReadOutcome::Listed(Box::new(stale_failed))))));
         assert_eq!(tree.failed, 0, "stale pre-removal failed reply dropped by generation check");
         assert!(!tree.lists.contains_key(&dir_b));
@@ -6003,38 +5751,8 @@ mod dirty_retry_tests {
     }
 
     #[test]
-    fn compact_chain_extension_preserves_expanded_child() {
-        let root = temp("frn-compact-ext");
-        let ab = root.join("a/b");
-        let abc = ab.join("c");
-        fs::create_dir_all(&abc).unwrap();
-        let sib = ab.join("sib.txt");
-        let leaf = abc.join("leaf.txt");
-        fs::write(&sib, "s").unwrap();
-        fs::write(&leaf, "l").unwrap();
-        let mut tree = Tree::new(root.clone());
-        idle(&mut tree);
-        assert!(tree.rows.exact_index(&ab).is_some(), "root initially compacts to a/b");
-        tree.open(tree.row_index(&ab).unwrap());
-        idle(&mut tree);
-        tree.open(tree.row_index(&abc).unwrap());
-        idle(&mut tree);
-        assert!(tree.row_index(&leaf).is_some(), "c is expanded with leaf.txt visible");
-
-        // Remove sib.txt so root extends the compact chain from a/b to a/b/c.
-        fs::remove_file(&sib).unwrap();
-        assert!(tree.refresh_dirs(&[ab.clone(), root.clone()]));
-        idle(&mut tree);
-        assert!(tree.rows.exact_index(&abc).is_some(), "root compacted row to a/b/c");
-        assert!(tree.open.contains(&abc), "compact-chain extension did NOT purge live child c from open");
-        assert!(tree.lists.contains_key(&abc), "c's listing survived compact-chain extension");
-        assert!(tree.row_index(&leaf).is_some(), "leaf.txt remains visible under expanded a/b/c");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn deep_nested_and_bulk_delete_are_o_n() {
-        // Part A: Deep nested open directories (N levels, side file at each level to prevent compaction).
+        // Part A: Deep nested open directories (N levels, a side file at each level).
         let root_deep = temp("frn-nested-deep");
         fs::create_dir(&root_deep).unwrap();
         let depth = 80usize;
@@ -6249,7 +5967,7 @@ mod dirty_retry_tests {
     }
 
     #[test]
-    fn reveal_opened_compact_split_at_deadline_preserves_want_and_defers_layout() {
+    fn reveal_opened_at_deadline_preserves_want_and_defers_layout() {
         let root = temp("frn-reveal-deadline");
         let (ca, cb) = (root.join("ca"), root.join("ca/cb"));
         fs::create_dir_all(&cb).unwrap();
@@ -6257,19 +5975,21 @@ mod dirty_retry_tests {
         fs::write(&leaf, "leaf\n").unwrap();
         let mut tree = Tree::new(root.clone());
         idle(&mut tree);
-        tree.open(tree.row_index(&cb).unwrap());
-        idle(&mut tree);
+        for dir in [&ca, &cb] {
+            tree.open(tree.row_index(dir).unwrap());
+            idle(&mut tree);
+        }
         let keys = tree.listed(&leaf);
 
-        // Split compact chain `ca/cb` -> `ca` on disk, then force `settle` to cross deadline right after `take_with_dir`.
-        fs::write(ca.join("sib.txt"), "split\n").unwrap();
+        // A new item in `ca` changes its stamp, then force `settle` to cross deadline right after `take_with_dir`.
+        fs::write(ca.join("sib.txt"), "new\n").unwrap();
         AFTER_TAKE.with(|c| c.set(Some(crate::slow::WAIT + Duration::from_millis(30))));
         let before_layouts = LAYOUT_RUNS.with(|c| c.get());
         tree.reveal_opened(&leaf, keys, None);
         let layouts_during = LAYOUT_RUNS.with(|c| c.get()) - before_layouts;
         assert_eq!(layouts_during, 0, "reveal_opened did not lay out or re-enter reveal() past deadline");
         assert!(tree.layout_pending, "deferred layout recorded");
-        assert_eq!(tree.want.as_deref(), Some(leaf.as_path()), "want retained across deferred split layout");
+        assert_eq!(tree.want.as_deref(), Some(leaf.as_path()), "want retained across deferred layout");
         assert!(tree.open.contains(&ca) && tree.open.contains(&cb), "ancestors queued open");
 
         // Next `poll()` runs the deferred layout and converges selection onto `leaf`.
@@ -6277,40 +5997,6 @@ mod dirty_retry_tests {
         idle(&mut tree);
         assert!(!tree.layout_pending);
         assert_eq!(tree.selected().map(|r| r.path()), Some(leaf.clone()));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn compact_split_invalidates_shown_descendants_before_layout() {
-        let root = temp("frn-shown-split");
-        let (a, ab, abc, abcd) = (root.join("a"), root.join("a/b"), root.join("a/b/c"), root.join("a/b/c/d"));
-        fs::create_dir_all(&abcd).unwrap();
-        fs::write(ab.join("sib_b.txt"), "b").unwrap();
-        fs::write(abc.join("sib_c.txt"), "c").unwrap();
-        fs::write(abcd.join("leaf.txt"), "d").unwrap();
-        let mut tree = Tree::new(root.clone());
-        idle(&mut tree);
-        tree.open(tree.row_index(&ab).unwrap());
-        idle(&mut tree);
-        tree.open(tree.row_index(&abc).unwrap());
-        idle(&mut tree);
-        tree.open(tree.row_index(&abcd).unwrap());
-        idle(&mut tree);
-        assert!(tree.shown.contains(&ab) && tree.shown.contains(&abc) && tree.shown.contains(&abcd));
-
-        // Add sibling in `a` so `a/b` splits into collapsed `a`; deliver `root` then queued `abc` BEFORE `lay_out()`.
-        fs::write(a.join("split.txt"), "s").unwrap();
-        let split_root = list(&root);
-        let fresh_abc = list(&abc);
-        tree.reading.insert(root.clone(), 601);
-        tree.reading.insert(abc.clone(), 602);
-        assert!(tree.take(TreeUpdate::Read((root.clone(), 601, ReadOutcome::Listed(Box::new(split_root))))));
-        assert!(!tree.shown.contains(&ab) && !tree.shown.contains(&abc) && !tree.shown.contains(&abcd));
-        assert!(!tree.is_shown_live(&abc), "split descendant is NOT live under collapsed a");
-        // Queued reply for `abc` arriving before `lay_out()` drops `abc`'s listing without erasing remembered `open`!
-        assert!(!tree.take(TreeUpdate::Read((abc.clone(), 602, ReadOutcome::Listed(Box::new(fresh_abc))))));
-        assert!(!tree.lists.contains_key(&abc), "unshown split descendant listing dropped");
-        assert!(tree.open.contains(&abc) && tree.open.contains(&abcd), "remembered expansion preserved");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -6341,24 +6027,29 @@ mod dirty_retry_tests {
     }
 
     #[test]
-    fn row_display_name_caches_sanitized_text_and_tracks_compaction() {
-        let plain = Row::new(PathBuf::from("/tmp/main.rs"), "main.rs".into(), false, None);
+    fn row_display_name_caches_sanitized_text_for_each_folder_row() {
+        let plain = Row::named(Path::new("/tmp/main.rs"), "main.rs".into(), false);
         assert!(plain.cleaned().is_none(), "printable ASCII row needs no extra cleaned allocation");
         assert_eq!(plain.display_name().as_ptr(), plain.name.as_ptr());
 
         let dirty_name = "a\x1b[31m\t\u{202e}b.txt";
-        let dirty = Row::new(PathBuf::from("/tmp/x"), dirty_name.into(), false, None);
+        let dirty = Row::named(Path::new("/tmp/x"), dirty_name.into(), false);
         assert!(dirty.cleaned().is_some());
         assert_eq!(dirty.display_name(), crate::text::clean(dirty_name));
 
-        let root = temp("frn-clean-compact");
-        let chain = root.join("dir\t1").join("sub\x1b[31m2");
-        fs::create_dir_all(&chain).unwrap();
+        let root = temp("frn-clean-rows");
+        let (top, sub) = (root.join("dir\t1"), root.join("dir\t1").join("sub\x1b[31m2"));
+        fs::create_dir_all(&sub).unwrap();
         let mut tree = Tree::new(root.clone());
         idle(&mut tree);
-        let row = tree.rows.iter().find(|r| r.path() == chain).expect("compacted row");
-        assert!(row.name.contains('/'));
-        assert_eq!(row.display_name(), crate::text::clean(&row.name));
+        tree.open(tree.row_index(&top).unwrap());
+        idle(&mut tree);
+        let paths: Vec<_> = tree.rows.iter().map(|r| r.path()).collect();
+        assert_eq!(paths, [top, sub], "each folder has its own row");
+        for row in tree.rows.iter() {
+            assert!(row.cleaned().is_some() && !row.name.contains('/'));
+            assert_eq!(row.display_name(), crate::text::clean(&row.name));
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

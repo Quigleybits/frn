@@ -53,6 +53,8 @@ fn enter_or_a_double_click_on_a_file_starts_editing() {
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 3, 3);
     assert_eq!(app.focus, Focus::Edit);
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 3, 1);
+    assert_eq!(names(&app.tree)[..2], ["A", "b"], "a press alone leaves the folder, so a drag can start from it");
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 3, 1);
     assert_eq!(names(&app.tree)[..2], ["A", "inner.md"], "a click opens a folder");
 }
 
@@ -128,7 +130,7 @@ fn the_preview_reads_64_kb_and_names_binary_and_non_utf8_files() {
         _ => panic!(),
     };
     assert_eq!(text("crlf"), (lines, false));
-    // F02: a final CR with no LF after it is not a line ending, so it stays and the cleaner shows it.
+    // A final CR with no LF after it is not a line ending, so it stays and the cleaner shows it.
     fs::write(root.join("lonecr"), "a\r\nb\r").unwrap();
     let lines = vec!["a".to_string(), "b\r".to_string()];
     assert_eq!(text("lonecr"), (lines, false));
@@ -304,7 +306,7 @@ fn lines_wrap_at_spaces_and_up_and_down_move_by_rows() {
     let line = "hello world foo";
     assert_eq!(text::wrap(line, &text::columns(line), 8), [0, 6, 12]);
     assert_eq!(text::columns("\tа中"), [0, 4, 5, 7]);
-    // The ASCII branch of columns gives each character the width that cell gives it (fix 10 timing).
+    // The ASCII branch of columns gives each character the width that cell gives it.
     let ascii: String = (0u8..128).map(char::from).chain("\tx\t".chars()).collect();
     let mut want = vec![0];
     for c in ascii.chars() {
@@ -604,23 +606,24 @@ fn a_new_root_drops_the_old_preview() {
 }
 
 #[test]
-fn folder_chains_share_a_row_the_filter_keeps_parents_and_changes_refresh() {
+fn each_folder_has_its_own_row_the_filter_keeps_parents_and_changes_refresh() {
     let root = fixture("chain");
     fs::create_dir_all(root.join("c/d")).unwrap();
     fs::write(root.join("c/d/e.txt"), "e").unwrap();
     let mut tree = Tree::new(root.clone());
-    assert_eq!(names(&tree), ["A", "b", "c/d", "a.rs", "z.toml"]);
+    assert_eq!(names(&tree), ["A", "b", "c", "a.rs", "z.toml"], "c holds only d and still shows alone");
     tree.open(2);
+    assert_eq!(names(&tree), ["A", "b", "c", "d", "a.rs", "z.toml"]);
+    tree.open(3);
     tree.open(0);
-    assert_eq!(names(&tree), ["A", "inner.md", "b", "c/d", "e.txt", "a.rs", "z.toml"]);
+    assert_eq!(names(&tree), ["A", "inner.md", "b", "c", "d", "e.txt", "a.rs", "z.toml"]);
     tree.select_root();
     tree.set_filter("E".into());
     wait_filter(&mut tree);
     assert_eq!(names(&tree), ["A", "inner.md", "c", "d", "e.txt"], "names match without case, and parents stay");
     tree.set_filter(String::new());
-    // The root read can find c/d in use by the read of c/d. Then the time of c/d stays unknown, and a later check can
-    // read the root again (R-F5-3), so a check with no change can come before one with a change. The test takes the
-    // first check with no change and looks at that check (fix 10: the old second check failed now and then).
+    // A folder that the filter left to read again reads in full at its next check, so a check with a change can come
+    // before one with no change. The test takes the first check with no change and looks at that check.
     let check = |tree: &mut Tree| {
         let rows = tree.rows.as_ptr();
         (tree.refresh(), tree.rows.as_ptr() == rows)
@@ -630,7 +633,11 @@ fn folder_chains_share_a_row_the_filter_keeps_parents_and_changes_refresh() {
     fs::write(root.join("c/d/f.txt"), "f").unwrap();
     fs::write(root.join("c/g.txt"), "g").unwrap();
     assert!(tree.refresh());
-    assert_eq!(names(&tree), ["A", "inner.md", "b", "c", "a.rs", "z.toml"], "a new file in c breaks the chain");
+    assert_eq!(
+        names(&tree),
+        ["A", "inner.md", "b", "c", "d", "e.txt", "f.txt", "g.txt", "a.rs", "z.toml"],
+        "the new files in the open folders c and d show"
+    );
 }
 
 #[test]
@@ -846,7 +853,7 @@ fn the_folder_colors_made_once_match_a_scan_of_all_marks() {
             assert_eq!(git.mark(dir, true), scan(&dir.to_path_buf()), "{dir:?} in {marks:?}");
         }
         assert!(dirs.keys().all(|d| d.starts_with(&root) && *d != root), "no folder outside the root: {dirs:?}");
-        // Review R7: a path is in the folder list only when a mark is under it, so a file mark is not copied there.
+        // A path is in the folder list only when a mark is under it, so a file mark is not copied there.
         let under = |d: &PathBuf| marks.keys().any(|p| p != d && p.starts_with(d));
         assert!(dirs.keys().all(under), "folders only: {dirs:?}");
     }
@@ -1242,7 +1249,7 @@ fn the_help_wraps_long_rows_in_a_narrow_pane() {
     let root = fixture("helpwrap");
     let mut app = App::new(root.clone());
     press(&mut app, KeyCode::F(1));
-    // The help with the fix 10 rows, F7/F8, and project search rows is longer than 200 rows at this width.
+    // Help, including F7/F8 and project search, takes more than 200 rows at this width.
     let terminal = draw_at(&mut app, 80, 220);
     let b = terminal.backend().buffer();
     let text: String = (1..219).map(|y| (31..80).map(|x| b[(x, y)].symbol()).collect::<String>() + " ").collect();
@@ -1335,8 +1342,7 @@ fn ctrl_c_in_the_tree_copies_the_full_path_of_the_selected_row() {
     fs::create_dir_all(root.join("c").join("d")).unwrap();
     fs::write(root.join("c").join("d").join("e.txt"), "e\n").unwrap();
     let mut app = App::new(root.clone());
-    let cases =
-        [("A", root.join("A"), "A"), ("c/d", root.join("c").join("d"), "d"), ("a.rs", root.join("a.rs"), "a.rs")];
+    let cases = [("A", root.join("A"), "A"), ("c", root.join("c"), "c"), ("a.rs", root.join("a.rs"), "a.rs")];
     for (row, path, name) in cases {
         app.tree.sel = app.tree.rows.iter().position(|r| r.name == row).unwrap();
         ctrl(&mut app, 'c');
@@ -1469,7 +1475,7 @@ fn a_key_while_the_button_is_down_stops_the_copy_at_the_release() {
     ctrl(&mut app, 'a');
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 38, 1);
     assert!(app.clip.is_empty() && app.msg.is_none(), "{} {:?}", app.clip, app.msg);
-    // V1: a drag, Ctrl-Q opens the unsaved prompt, which takes the release, Esc, then a click in the tree.
+    // Ctrl-Q during a drag opens the unsaved prompt. Release, press Esc, then click in the tree.
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Char('x'));
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 36, 1);

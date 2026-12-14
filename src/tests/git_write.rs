@@ -138,6 +138,25 @@ fn g3a_the_preflight_reads_only_whole_status_and_attribute_records() {
 }
 
 #[test]
+fn stage_requires_complete_attribute_records_for_the_same_path() {
+    use std::os::unix::ffi::OsStrExt;
+    let paths = [std::ffi::OsStr::from_bytes(b"a \xff")];
+    let names = ["ident", "working-tree-encoding", "filter"];
+    let read = |out: &[u8]| crate::commit::attributes_set(out, &paths, &names);
+    let whole = b"a \xff\0ident\0unset\0a \xff\0working-tree-encoding\0unspecified\0a \xff\0filter\0unset\0";
+    assert_eq!(read(whole), Ok(false));
+    for end in 0..whole.len() {
+        assert!(read(&whole[..end]).is_err(), "truncated at {end}");
+    }
+    assert!(read(&[&whole[..], b"\0"].concat()).is_err());
+    let mut set = whole.to_vec();
+    set[10..15].copy_from_slice(b"value");
+    assert_eq!(read(&set), Ok(true));
+    set[16] = b'b';
+    assert!(read(&set).is_err(), "even after a set attribute, reject the wrong path");
+}
+
+#[test]
 fn g3a_a_write_refuses_a_head_that_moved_after_a_check_of_a_deleted_folder() {
     let root = fixture("g3ahead");
     within(&spawned(move || {
@@ -182,7 +201,7 @@ fn g3a_hooks_signing_links_and_hidden_gitlinks_refuse_the_check() {
         assert!(g1_git(&root, &["update-index", "--split-index"]));
         assert_eq!(refused(&mut app), "frn does not commit while the index is split");
         assert!(g1_git(&root, &["update-index", "--no-split-index"]));
-        // D2: an executable in a relative core.hooksPath, and a configured hook unless off. The file is the change.
+        // An executable in a relative core.hooksPath, and a configured hook unless off. The file is the change.
         _ = (fs::create_dir(root.join("hk")), fs::copy("/usr/bin/true", &hook), config(&["core.hooksPath", "hk"]));
         let named = |name: &str| format!("frn does not commit with the reference-transaction hook {name}");
         assert_eq!(refused(&mut app), named(&hook.display().to_string()));
@@ -202,7 +221,7 @@ fn g3a_hooks_signing_links_and_hidden_gitlinks_refuse_the_check() {
 #[test]
 fn g3a_a_dirty_buffer_or_a_save_refuses_alt_c_and_enter_and_a_write_refuses_saves() {
     let root = fixture("g3asave");
-    // D5: a dirty buffer, here of a file outside the scope, or a running save refuses Alt-C and Enter in plain words.
+    // Alt-C and Enter explain why a running save or a dirty buffer outside the scope blocks the commit.
     let (mut app, file) = (App::new(root.clone()), root.join("a.rs"));
     _ = (app.git.source = Some(git::Source::default()), open_file(&mut app, "a.rs"), type_text(&mut app, "x"));
     _ = (ctrl_key(&mut app, KeyCode::Left), pick(&mut app, "z.toml"), app.key(G3A_ALT_C));
@@ -635,7 +654,7 @@ fn g3b_a_held_or_late_key_approves_no_step_and_a_quit_choice_holds_only_for_the_
     assert_eq!((two.go.load(Relaxed), two.stop.load(Relaxed)), (0, true));
 }
 
-// G4: `g4_job` and `g4_view` run `stage` with plain git, also in the namespace; `g4_app` only where frn runs git.
+// `g4_job` and `g4_view` use plain git even in the namespace. `g4_app` runs only where frn can run git.
 fn g4_repo(name: &str) -> Option<PathBuf> {
     let root = Some(fs::canonicalize(fixture(name)).unwrap()).filter(|r| g1_git(r, &["init", "-q"]));
     let root = root.or_else(|| (no_repo_here("g4"), None).1)?;

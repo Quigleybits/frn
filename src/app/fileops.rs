@@ -41,6 +41,10 @@ impl Stale {
     }
 }
 
+/// What the tree showed when an action began: its listing generation (a new root or filter changes it), the count of
+/// opens, and the selected root row or path. A late end takes the selection and the preview only while they stay.
+pub(super) type Intent = (u64, u64, bool, Option<PathBuf>);
+
 pub(super) fn stale(e: &io::Error) -> Option<&Stale> {
     e.get_ref()?.downcast_ref()
 }
@@ -162,44 +166,106 @@ pub fn moved(name: &str) -> (String, Tone) {
     (format!("{name} moved to {}", trash::BIN), Tone::Named(name.chars().count()))
 }
 
-/// F2: a new name in the same folder, for the item `item` in the folder `parent` that frn listed. An item
-/// with that name is never replaced, atomically via `renameat2(RENAME_NOREPLACE)`. A kernel or file system without it
-/// gives an error, and nothing moves. Landlock lets frn move no device, socket or FIFO, so frn refuses one on each kernel.
-pub(super) fn rename(
+/// F2 or a move: the item `item` in the folder `parent` that frn listed gets the name `to`, in the folder `into` that
+/// frn listed (its path and key), or with no folder in its own folder. An item with that name is never replaced,
+/// atomically via `renameat2(RENAME_NOREPLACE)`. A kernel or file system without it gives an error, and nothing moves.
+/// Landlock lets frn move no device, socket or FIFO, so frn refuses one on each kernel.
+fn relocate(
     own: &Own,
     root: &RootPin,
     old: &Path,
-    name: &str,
     (parent, item): (Key, Key),
+    into: Option<(&Path, Key)>,
+    to: &Path,
 ) -> io::Result<PathBuf> {
     use std::os::fd::AsRawFd;
-    let name = name.trim_end_matches('/');
-    if plain(name)?.components().count() != 1 {
-        return Err(crate::fsio::other("the new name cannot hold a folder"));
-    }
-    let (new, from, to) = (old.with_file_name(name), Path::new(old.file_name().unwrap_or_default()), Path::new(name));
-    let dir = pinned(old.parent().unwrap_or(old), parent)?;
-    let (fd, from_c, to_c) = (dir.as_raw_fd(), cstring(from)?, cstring(to)?);
+    let from = Path::new(old.file_name().unwrap_or_default());
+    let new = into.map_or_else(|| old.with_file_name(to), |(dir, _)| dir.join(to));
+    let src = pinned(old.parent().unwrap_or(old), parent)?;
+    let dst = into.map(|(dir, key)| pinned(dir, key)).transpose()?;
+    let (fd, from_c, to_c) = (src.as_raw_fd(), cstring(from)?, cstring(to)?);
+    let td = dst.as_ref().map_or(fd, AsRawFd::as_raw_fd);
     let (key, mode) = tree::key_at(fd, from, false).map_err(|_| Stale::Changed.err())?;
     if key != item {
         return Err(Stale::Changed.err());
     }
-    if !matches!(mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK) {
-        return Err(crate::fsio::other("frn renames only files, folders and links"));
+    let mode = mode & libc::S_IFMT;
+    if !matches!(mode, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK) {
+        let what = ["frn renames only files, folders and links", "frn moves only files, folders and links"];
+        return Err(crate::fsio::other(what[usize::from(into.is_some())]));
     }
-    enter(own, root, &dir, true)?;
+    if let (Some(dst), Some((_, key))) = (&dst, into) {
+        inside(root, dst)?;
+        if !same_mount(&src, dst)? {
+            return Err(crate::fsio::other("cannot move across file systems"));
+        }
+        // renameat2 says EINVAL for a folder into itself, which would read as a file system with no RENAME_NOREPLACE.
+        if mode == libc::S_IFDIR && into_itself(fd, from, item, key, dst)? {
+            return Err(crate::fsio::other("cannot move a folder into itself"));
+        }
+    }
+    enter(own, root, &src, true)?;
     #[cfg(test)]
     crate::tests::at("rename", old);
     #[cfg(test)]
     crate::tests::wait_if_held(&old.with_file_name(".frn-move"));
-    rename_at(fd, &from_c, fd, &to_c, libc::RENAME_NOREPLACE).map_err(|e| match e.kind() {
-        io::ErrorKind::AlreadyExists => io::Error::new(e.kind(), format!("{name} already exists")),
+    rename_at(fd, &from_c, td, &to_c, libc::RENAME_NOREPLACE).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => {
+            let (at, dir) =
+                into.map_or(("", Path::new("")), |(dir, _)| (" in ", Path::new(dir.file_name().unwrap_or_default())));
+            io::Error::new(e.kind(), format!("{} already exists{at}{}", to.display(), dir.display()))
+        }
         _ => no_flag(e, "this file system cannot rename without overwrite"),
     })?;
     // Verify that the item at the new name in the folder is the one that frn moved, then run the path check.
     // Known limit: on overlayfs with index=off a renamed lower-layer hard link gets a new inode, so this says Unconfirmed.
-    same(fd, to, item, Stale::Unconfirmed)?;
+    same(td, to, item, Stale::Unconfirmed)?;
     same(libc::AT_FDCWD, &new, item, Stale::Unconfirmed).map(|()| new)
+}
+
+/// True when the folder `dst` (listed as `key`) is the folder `name` in the folder `dir`, the item `item`, or is in
+/// it. The check runs on live handles, so no link and no rename of a path between the checks can hide it.
+#[inline(never)]
+fn into_itself(dir: libc::c_int, name: &Path, item: Key, key: Key, dst: &fs::File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    if key == item {
+        return Ok(true);
+    }
+    let pin =
+        open_at(dir, name, libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|_| Stale::Changed.err())?;
+    same(pin.as_raw_fd(), Path::new(""), item, Stale::Changed)?;
+    let ((dev, ino, _), (mnt, mnt_unique)) = (ident(&pin)?, mount_id(&pin)?);
+    let real = fs::read_link(fd_path(&pin))?;
+    match beneath(&RootPin { real, id: (dev, ino), mnt, mnt_unique, fd: Arc::new(pin) }, dst) {
+        Beneath::Inside(_) => Ok(true),
+        Beneath::Outside(_) => Ok(false),
+        Beneath::Replaced => Err(Stale::Changed.err()),
+        Beneath::Unchecked(e) => Err(why("cannot verify folder boundary", e)),
+    }
+}
+
+/// Moves `old` on its own confined thread, and gives the open file `cap` (at or in `old`) when its new path, resolved to
+/// the end, still leads to the file of its key: its stamps from before and after when only the change time moved, the
+/// id of the folder that the item left (`pinned` checked it) and of the folder of the file now, and its real path. The
+/// stamp, the folder and the path after the move come from one pin.
+#[inline(never)]
+fn shift(
+    root: &RootPin,
+    old: &Path,
+    ids: (Key, Key),
+    into: Option<(&Path, Key)>,
+    to: &Path,
+    cap: Option<Cap>,
+) -> (io::Result<PathBuf>, Follow) {
+    let before = cap.as_ref().and_then(|c| stamp_of(&fs::metadata(&c.1).ok()?));
+    let got = writelock::alone(|own| relocate(&own, root, old, ids, into, to));
+    let follow = cap.zip(got.as_ref().ok()).and_then(|(cap, new)| {
+        let (_, meta, key, dir, _, real, _) = pin(&tree::moved(&cap.1, old, new)?).ok()?;
+        // A move changes only the change time. A new modified time or size is a write by another program.
+        let stamps = before.zip(stamp_of(&meta)).filter(|(b, a)| (a.0, a.1) == (b.0, b.1));
+        (key == cap.2).then_some((cap, stamps, ((ids.0.dev, ids.0.ino), dir), real))
+    });
+    (got, follow)
 }
 
 impl App {
@@ -296,12 +362,22 @@ impl App {
         }
     }
 
+    pub(super) fn intent(&self) -> Intent {
+        (self.tree.navigation_id, self.opens, self.tree.root_selected, self.tree.selected().map(|r| r.path()))
+    }
+
+    /// True when nothing took the keys, moved the selection or changed the tree since an action began with `intent`.
+    fn still(&self, intent: &Intent) -> bool {
+        self.can_follow_name(intent.1) && self.intent() == *intent
+    }
+
     pub(super) fn can_follow_name(&self, opens: u64) -> bool {
         self.focus == Focus::Tree
             && self.opens == opens
             && self.bar.is_none()
             && self.naming.is_none()
             && self.seek.is_none()
+            && self.psearch.is_none()
             && !self.has_git_overlay()
             && self.prompt.is_none()
             && self.help.is_none()
@@ -359,19 +435,17 @@ impl App {
         };
         let (ids, root) = match ids.and_then(|ids| Ok((ids, self.pin_to_change()?))) {
             Ok(got) => got,
-            Err(e) => return self.named(naming, bar, &name, self.opens, after, Err(e), None, None, true),
+            Err(e) => return self.named(naming, bar, &name, self.intent(), after, Err(e), None),
         };
-        // The item is made or renamed on its own thread (R-F5-1 of fix 5).
-        let (opens, navigation) = (self.opens, self.tree.navigation_id);
-        let watch = self.doc.as_ref().is_some_and(|d| matches!(&naming, Naming::Rename(old, _) if d.path == *old));
+        // The item is made or renamed on its own thread.
+        let intent = self.intent();
         let cap = if let Naming::Rename(old, _) = &naming { self.cap(old) } else { None };
         self.act(
             &key,
             Lost::None,
             Box::new(move || {
-                let (own, stamps, got) = match &naming {
+                let (follow, got) = match &naming {
                     Naming::New(dir, _) => (
-                        None,
                         None,
                         writelock::alone(|own| create(&own, &root, dir, &name, ids.0)).and_then(|(path, made)| {
                             #[cfg(test)]
@@ -390,30 +464,25 @@ impl App {
                         }),
                     ),
                     Naming::Rename(old, _) => {
-                        // Only the open file needs its stamps, so a rename of a link does not follow it.
-                        let before = watch.then(|| stamp(old)).flatten();
-                        let got = writelock::alone(|own| rename(&own, &root, old, &name, ids));
-                        // The open file follows only when its new path, resolved to the end, leads to the file of its key,
-                        // and its stamp after the move comes from that one pin.
-                        let doc = cap.zip(got.as_ref().ok()).and_then(|(cap, new)| {
-                            let (_, meta, ..) = pin(&tree::moved(&cap.1, old, new)?).ok().filter(|f| f.2 == cap.2)?;
-                            Some((cap, stamp_of(&meta)))
+                        let to = plain(name.trim_end_matches('/')).and_then(|to| match to.components().count() {
+                            1 => Ok(to),
+                            _ => Err(crate::fsio::other("the new name cannot hold a folder")),
                         });
-                        // A rename moves only the change time. A new modified time or size is a write by another program.
-                        let stamps =
-                            before.zip(doc.as_ref().and_then(|d| d.1)).filter(|(b, a)| (a.0, a.1) == (b.0, b.1));
-                        (doc.map(|d| d.0), stamps, got.map(|path| (path, None)))
+                        let (got, follow) = match to {
+                            Ok(to) => shift(&root, old, ids, None, to, cap),
+                            Err(e) => (Err(e), None),
+                        };
+                        (follow, got.map(|path| (path, None)))
                     }
                 };
-                Box::new(move |app: &mut App| {
-                    let current = !matches!(naming, Naming::New(..)) || app.tree.navigation_id == navigation;
-                    app.named(naming, bar, &name, opens, after, got, stamps, own, current);
-                })
+                Box::new(move |app: &mut App| app.named(naming, bar, &name, intent, after, got, follow))
             }),
         );
     }
 
-    /// The end of Ctrl-N or F2. An error opens the name field again when no other name field is open.
+    /// The end of Ctrl-N or F2. An error opens the name field again when no other name field is open. A new item in
+    /// another listing than the one of the Enter only shows where it is, and a late rename takes the selection only
+    /// when it is where the Enter left it.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub(super) fn named(
@@ -421,13 +490,12 @@ impl App {
         naming: Naming,
         bar: Bar,
         name: &str,
-        opens: u64,
+        intent: Intent,
         after: AfterName,
         got: io::Result<(PathBuf, Option<Key>)>,
-        stamps: Moved,
-        own: Option<Cap>,
-        current: bool,
+        follow: Follow,
     ) {
+        let (opens, current) = (intent.1, !matches!(naming, Naming::New(..)) || self.tree.navigation_id == intent.0);
         match (got, &naming) {
             (Ok((path, file)), Naming::New(dir, _)) => {
                 if !current {
@@ -463,63 +531,16 @@ impl App {
                 }
             }
             (Ok((path, _)), Naming::Rename(old, _)) => {
-                // On Linux the rename moves the change time of the item, so the open file takes its new stamp when it
-                // had no other change.
-                // The open file follows only when it is still the one that the worker found at its new path.
-                let own = self.owns(own.as_ref());
-                if let (Some(d), Some((before, after_stamp))) =
-                    (self.doc.as_mut().filter(|d| own && d.path == *old), stamps)
-                {
-                    for stamp in [&mut d.disk.0, &mut d.seen].into_iter().filter(|s| **s == Some(before)) {
-                        *stamp = Some(after_stamp);
-                    }
-                }
-                // The open file, the preview and Ctrl-O follow the item.
-                for p in [
-                    self.doc.as_mut().filter(|_| own).map(|d| &mut d.path),
-                    self.view.as_mut().map(|v| &mut v.path),
-                    self.prev.as_mut().map(|p| &mut p.0),
-                ] {
-                    if let Some(p) = p.filter(|p| p.starts_with(old)) {
-                        *p = tree::moved(p, old, &path).unwrap_or_default();
-                    }
-                }
-                // A moved open file takes a new gutter identity, so a rename away and back reuses no old tag.
-                _ = self.doc.as_mut().filter(|d| own && d.path.starts_with(&path)).map(|d| d.saves += 1);
-                // Alt-D does not follow the item, and the preview reads it again with no gutter read.
-                self.clear_diff_under(old);
-                let root_pin = self.root_pin.clone();
-                if let Some(v) = self.view.as_mut().filter(|v| v.path.starts_with(&path)) {
-                    (v.content, v.job) = (Content::Note("loading".into()), None);
-                    v.load(root_pin, None);
-                }
-                if self.pending_view.as_ref().is_some_and(|p| p.path.starts_with(old)) {
-                    self.pending_view = None;
-                }
+                let still = self.still(&intent);
+                self.relocated(old, &path, follow, still);
                 let old_name = crate::fsio::leaf_text(old);
                 let new_name = crate::fsio::leaf_text(&path);
                 self.set_msg(format!("{old_name} renamed to {new_name}"), Tone::Named(old_name.chars().count()));
-                self.tree.moved(old, &path);
-                if self.tree.filter.is_empty() {
-                    self.tree.reveal(&path);
-                }
-                self.git_run();
-                // A new extension can change the syntax colors.
-                if let Some(d) = &mut self.doc {
-                    d.syntax = Syntax::new(&d.path);
-                }
-                if let Some(v) = &mut self.view {
-                    v.syntax = Syntax::new(&v.path);
-                }
-                let follow = self.can_follow_name(opens);
-                if matches!(after, AfterName::Neighbor { .. } | AfterName::Step(_)) && follow {
-                    return self.finish_name_move(after, Some((old, &path)));
-                }
-                // A late rename moves the selection, so the preview goes with it.
-                if self.focus == Focus::Tree {
-                    self.preview();
-                }
-                if follow {
+                // A late rename moves the selection only from where the Enter left it, and the preview goes with it.
+                if still {
+                    if !matches!(after, AfterName::Neighbor { .. } | AfterName::Step(_)) {
+                        self.preview();
+                    }
                     self.finish_name_move(after, Some((old, &path)));
                 }
             }
@@ -549,7 +570,13 @@ impl App {
                         let what = if old.is_none() { "create" } else { "rename" };
                         let target = if current { name } else { &at };
                         self.bad_s(format!("cannot {what} {target}: {e}"));
-                        if current && self.can_follow_name(opens) {
+                        // The field opens again only in the listing of the Enter, and a rename only on a row that shows.
+                        let editable = self.tree.navigation_id == intent.0
+                            && match &naming {
+                                Naming::Rename(old, _) => self.tree.rows.exact_index(old).is_some(),
+                                Naming::New(..) => true,
+                            };
+                        if editable && self.can_follow_name(opens) {
                             (self.naming, self.field_rect) = (Some((naming, bar)), None);
                         }
                         return;
@@ -566,6 +593,128 @@ impl App {
                 }
             }
         }
+    }
+
+    /// After F2 or a move of `old` to `new`: the open file, the preview, Ctrl-O, the cut item and the tree follow it.
+    /// The open file follows only when it is still the one that the worker found at its new path. It takes the new
+    /// stamp and folder id only when they were the ones that it knew, so a write by another program still conflicts.
+    /// The selection goes to the new path only when the action is `current`.
+    #[inline(never)]
+    fn relocated(&mut self, old: &Path, new: &Path, follow: Follow, current: bool) {
+        let own = self.owns(follow.as_ref().map(|f| &f.0));
+        if let Some((d, (_, stamps, dirs, real))) = self.doc.as_mut().filter(|_| own).zip(follow) {
+            if let Some((before, after)) = stamps {
+                for stamp in [&mut d.disk.0, &mut d.seen].into_iter().filter(|s| **s == Some(before)) {
+                    *stamp = Some(after);
+                }
+            }
+            if d.disk.3 == Some(dirs.0) {
+                d.disk.3 = Some(dirs.1);
+            }
+            // A moved open file takes a new gutter identity, so a move away and back reuses no old tag.
+            (d.path, d.real_target, d.saves) = (tree::moved(&d.path, old, new).unwrap_or_default(), real, d.saves + 1);
+        }
+        // The preview, Ctrl-O and the cut item follow the item.
+        let cut = self.cut.as_mut().map(|c| &mut c.0);
+        for p in [self.view.as_mut().map(|v| &mut v.path), self.prev.as_mut().map(|p| &mut p.0), cut] {
+            if let Some(p) = p.filter(|p| p.starts_with(old)) {
+                *p = tree::moved(p, old, new).unwrap_or_default();
+            }
+        }
+        // A cut item that a drag moved to another folder has another folder key, so it is no longer marked.
+        self.cut.take_if(|c| c.0.as_os_str() == new.as_os_str() && old.parent() != new.parent());
+        // Alt-D does not follow the item, and the preview reads it again with no gutter read.
+        self.clear_diff_under(old);
+        let root_pin = self.root_pin.clone();
+        if let Some(v) = self.view.as_mut().filter(|v| v.path.starts_with(new)) {
+            (v.content, v.job) = (Content::Note("loading".into()), None);
+            v.load(root_pin, None);
+        }
+        if self.pending_view.as_ref().is_some_and(|p| p.path.starts_with(old)) {
+            self.pending_view = None;
+        }
+        self.tree.moved(old, new, current);
+        if !current && self.focus == Focus::Tree {
+            // The listing can show another row at the selection now, so the preview and Enter go to the row that shows.
+            self.preview();
+        }
+        self.git_run();
+        // A new extension can change the syntax colors.
+        if let Some(d) = &mut self.doc {
+            d.syntax = Syntax::new(&d.path);
+        }
+        if let Some(v) = &mut self.view {
+            v.syntax = Syntax::new(&v.path);
+        }
+    }
+
+    /// Ctrl-V or a drop: moves the item `cut` into the folder `dir` on its own thread. An item in `dir` already stays
+    /// where it is, with a notice for Ctrl-V. A drop gives `shown`, the key of the folder that the drag showed: when the
+    /// folder at `dir` has another key or none now, the drop moves nothing and gives no notice. Gives the item back when
+    /// nothing started (it is in `dir` already, or the folder still reads or is gone), so a Ctrl-V can try again.
+    #[inline(never)]
+    pub(super) fn move_into(&mut self, cut: Cut, dir: PathBuf, shown: Option<Option<Key>>) -> Option<Cut> {
+        if cut.0.parent().is_some_and(|p| p.as_os_str() == dir.as_os_str()) {
+            if shown.is_none() {
+                self.bad_s(format!("{} is already in that folder", crate::fsio::leaf_text(&cut.0)));
+            }
+            return Some(cut);
+        }
+        if !self.sync_tree_target(&dir) {
+            return Some(cut);
+        }
+        let Some(key) = self.tree.creation_key(&dir) else {
+            self.bad("that folder is gone");
+            return Some(cut);
+        };
+        if shown.is_some_and(|shown| shown.is_none() || shown != key) {
+            return Some(cut);
+        }
+        let (cap, intent, (old, listed)) = (self.cap(&cut.0), self.intent(), cut);
+        let ready = check(listed, self.tree.listed(&old))
+            .and_then(|ids| Ok((ids, key.ok_or_else(|| Stale::Unchecked.err())?, self.pin_to_change()?)));
+        self.act(
+            &old.clone(),
+            Lost::None,
+            Box::new(move || {
+                let to = Path::new(old.file_name().unwrap_or_default());
+                let (got, follow) = match ready {
+                    Ok((ids, key, root)) => shift(&root, &old, ids, Some((&dir, key)), to, cap),
+                    Err(e) => (Err(e), None),
+                };
+                Box::new(move |app: &mut App| app.moved_to(&old, &dir, got, follow, &intent))
+            }),
+        );
+        None
+    }
+
+    /// The end of a move of `old` into `dir`. The listings and the open file always follow it. The selection, the
+    /// preview and a folder name relative to the root follow only the `intent` that the move began with.
+    #[inline(never)]
+    fn moved_to(&mut self, old: &Path, dir: &Path, got: io::Result<PathBuf>, follow: Follow, intent: &Intent) {
+        let (leaf, current) = (crate::fsio::leaf_text(old), self.still(intent));
+        let to = match dir.strip_prefix(&self.tree.root) {
+            Ok(rel) if current => format!("./{}", rel.to_string_lossy()),
+            _ => pathbar::shown(dir),
+        };
+        let e = match got {
+            Ok(new) => {
+                self.relocated(old, &new, follow, current);
+                if current {
+                    self.preview();
+                }
+                return self.set_msg(format!("{leaf} moved to {to}"), Tone::Named(leaf.chars().count()));
+            }
+            Err(e) => e,
+        };
+        let text = match stale(&e) {
+            None => return self.bad_s(format!("cannot move {leaf}: {e}")),
+            Some(Stale::Unconfirmed) => format!("moved {leaf} to {to}, but frn could not verify the item there"),
+            Some(s) => format!("frn did not move {leaf}: {}", s.why("it")),
+        };
+        // A stale or unverified move shows the folders as they are now.
+        self.tree.build();
+        self.bad_s(text);
     }
 
     pub(super) fn refresh_created(&mut self, verified: &Path, submitted: &Path) {
@@ -612,7 +761,7 @@ impl App {
         self.doc.as_ref().zip(cap).is_some_and(|(d, c)| (d.open, &d.path, d.key) == (c.0, &c.1, Some(c.2)))
     }
 
-    /// The end of a delete (R-F5-1 of fix 5). frn removes nothing from the Trash, so an error after the record was there
+    /// The end of a delete. frn removes nothing from the Trash, so an error after the record was there
     /// names its `slot`: the name in `files`, and with `.trashinfo` in `info`.
     #[inline(never)]
     pub(super) fn trashed(
@@ -649,6 +798,7 @@ impl App {
         if self.pending_view.as_ref().is_some_and(|v| v.path.starts_with(path)) {
             self.pending_view = None;
         }
+        self.cut.take_if(|c| c.0.starts_with(path));
         self.focus = Focus::Tree;
         self.tree.changed_path(path);
         self.git_run();

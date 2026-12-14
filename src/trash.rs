@@ -415,12 +415,16 @@ pub fn record(path: &Path, now: libc::time_t) -> io::Result<String> {
     if now == -1 || unsafe { libc::localtime_r(&now, &mut tm).is_null() } {
         return Err(other("frn cannot read the time for the record"));
     }
-    let mut text = String::from("[Trash Info]\nPath=");
+    let mut text = String::with_capacity(path.as_os_str().len() + 64);
+    text.push_str("[Trash Info]\nPath=");
     for &b in path.as_os_str().as_bytes() {
         if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
             text.push(char::from(b));
         } else {
-            text.push_str(&format!("%{b:02X}"));
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            text.push('%');
+            text.push(char::from(HEX[usize::from(b >> 4)]));
+            text.push(char::from(HEX[usize::from(b & 15)]));
         }
     }
     let (y, mo, d, h, mi, s) = (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);

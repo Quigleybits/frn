@@ -533,7 +533,7 @@ impl App {
     }
 
     pub(super) fn schedule_git_debounce(&mut self) {
-        self.git_debounce = Some(Instant::now() + GIT_DEBOUNCE);
+        self.git_debounce = Some(crate::slow::deadline(GIT_DEBOUNCE));
     }
 
     /// A git run for a listing that changed: at once when the last run is older than the debounce, else at most one
@@ -542,7 +542,7 @@ impl App {
         if self.git_at.elapsed() >= GIT_DEBOUNCE {
             self.git_run();
         } else {
-            self.git_debounce.get_or_insert(Instant::now() + GIT_DEBOUNCE);
+            self.git_debounce.get_or_insert(crate::slow::deadline(GIT_DEBOUNCE));
         }
     }
 

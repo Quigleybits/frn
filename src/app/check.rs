@@ -50,6 +50,14 @@ impl App {
         self.tick_async()
     }
 
+    /// The release of a drag may come in another window or not at all, so a drag that loses the focus moves nothing.
+    pub fn focus_lost(&mut self) -> bool {
+        #[cfg(feature = "extras")]
+        return self.tree_drag.take().is_some();
+        #[cfg(not(feature = "extras"))]
+        false
+    }
+
     pub fn watch_parents(&self) -> [Option<&Path>; 3] {
         [
             self.doc.as_ref().and_then(|d| d.path.parent()),
@@ -60,13 +68,14 @@ impl App {
 
     /// Directories to watch with Linux `inotify`, prioritizing active document, preview, and root ahead of subdirectories.
     pub fn watch_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
+        let listed = self.tree.watch_dirs();
+        let mut dirs = Vec::with_capacity(listed.len() + 4);
         for p in self.watch_parents() {
             let Some(p) = p else { continue };
             dirs.push(p.to_path_buf());
         }
         dirs.push(self.tree.root.clone());
-        dirs.extend(self.tree.watch_dirs());
+        dirs.extend(listed.cloned());
         dirs
     }
 
@@ -210,7 +219,7 @@ impl App {
     }
 
     pub(super) fn start_open_doc_check(&mut self, wait: Duration) -> bool {
-        // One check of the open file at a time, on its own thread (R-F5-1 of fix 5).
+        // One check of the open file at a time, on its own thread.
         let Some(doc) = self.doc.as_ref().filter(|d| self.checking.as_ref() != Some(&d.path)) else { return false };
         let (path, seen, dirty, open, saves) = (doc.path.clone(), doc.seen, doc.buf.dirty(), doc.open, doc.saves);
         let (bpin, rejected) = (doc.boundary_pin.clone(), doc.boundary_rejected);

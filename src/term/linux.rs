@@ -306,7 +306,7 @@ const RESTORE_LIMIT: Duration = Duration::from_millis(250);
 /// A change after that check gets the attributes, so frn checks the owner again after the set. When it changed, frn
 /// keeps the saved attributes and gives an error, as it cannot tell which job has them now.
 pub fn disable_raw_mode() -> io::Result<()> {
-    let mut saved = lock(&ORIGINAL, Some(Instant::now() + RESTORE_LIMIT))?;
+    let mut saved = lock(&ORIGINAL, Some(crate::slow::deadline(RESTORE_LIMIT)))?;
     let Some(original) = *saved else { return Ok(()) };
     let fd = fd()?;
     let mut refusals = 0;
@@ -695,7 +695,7 @@ mod size_tests {
 
     #[test]
     fn a_huge_kernel_size_is_cut_to_the_cell_cap() {
-        // M07: the size from the kernel is cut, so a bad PTY size cannot make the renderer allocate gigabytes.
+        // Cap the reported size so a bad PTY size cannot make the renderer allocate gigabytes.
         let (_m, huge) = pty(u16::MAX, u16::MAX);
         assert_eq!(size_from(Some(huge.as_raw_fd()), || panic!("env read")).unwrap(), (4096, 64));
         let (_m, tall) = pty(80, u16::MAX);
@@ -2822,11 +2822,16 @@ mod size_tests {
             if !crate::tests::until(&mut app, |app| !app.tree.busy()) {
                 return 9;
             }
-            // Directory symlinks are never compacted before user selection; open each link explicitly so the
-            // app watches both `k{i}` and its child `k{i}/s` at the new target.
+            // The app watches only the folders that it lists: open each link and then its child `s`, so the app
+            // watches both `k{i}` and `k{i}/s` at the new target.
             for (link, _) in &links {
-                let Some(idx) = app.tree.row_index(link) else { return 9 };
-                app.tree.open(idx);
+                for dir in [link.clone(), link.join("s")] {
+                    if !crate::tests::until(&mut app, |app| !app.tree.busy()) {
+                        return 9;
+                    }
+                    let Some(idx) = app.tree.row_index(&dir) else { return 9 };
+                    app.tree.open(idx);
+                }
             }
             if !crate::tests::until(&mut app, |app| want.iter().all(|p| app.watch_dirs().contains(p))) {
                 return 9;
@@ -3755,8 +3760,7 @@ mod size_tests {
         //    empty-PTY ack:
         //    - Pass 1 drains `chunk0` (paste) + EXACTLY 64 tainted chunks (`last_taint_chunks == 64`), yielding with
         //      `(paste_tainted, has_quiet) == (true, true)`.
-        //    - Pass 2 (continuation pass while already tainted!) drains EXACTLY 64 tainted chunks (NOT 65 — proves
-        //      NIT #1!) and yields again with `(true, true)`.
+        //    - Pass 2 starts tainted, drains exactly 64 chunks and yields again with `(true, true)`.
         //    - Pass 3 arms `TAINT_EMPTY_PIPE` so `yw` is pinged ONLY AFTER `drain_tty` observes `read_keys() == 0`
         //      (eliminating any scheduling race); writer then sleeps 1.5 ms (< 5 ms quiet
         //      grace), sends injected keys + unfinished overlong CSI, waits past quiet, and sends genuine `Ctrl-Q`.

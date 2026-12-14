@@ -84,7 +84,7 @@ fn timing_of_r10_the_first_preview_of_a_slow_start() {
 #[cfg(feature = "extras")]
 #[test]
 fn a_click_released_during_a_slow_open_leaves_no_drag() {
-    // R6 of the fix 8 and fix 9 ruling: the release comes during the open, so the replayed press starts no drag.
+    // The release comes during the open, so the replayed press starts no drag.
     let root = fixture("slowup");
     let z = root.join("z.toml");
     let mut app = App::new(root.clone());
@@ -114,7 +114,7 @@ fn a_click_released_during_a_slow_open_leaves_no_drag() {
 #[cfg(feature = "extras")]
 #[test]
 fn a_click_held_past_a_slow_open_keeps_its_drag() {
-    // R6 of the fix 8 and fix 9 ruling: the press is still held when the file opens, so the drag goes on.
+    // The press is still held when the file opens, so the drag goes on.
     let root = fixture("slowheld");
     let z = root.join("z.toml");
     let mut app = App::new(root.clone());
@@ -259,7 +259,7 @@ fn the_path_bar_opens_a_pasted_path_at_its_line_and_column() {
         let doc = app.doc.as_ref().unwrap();
         assert!(i > 0 || (doc.top, doc.row) == (1, 0), "V7: with no draw yet, the line is the top row");
     }
-    // V4: a place in the open file moves its cursor, and its edits stay. Another file asks first and keeps the place.
+    // A place in the open file moves its cursor, and its edits stay. Another file asks first and keeps the place.
     type_text(&mut app, "x");
     bar_type(&mut app, "f.txt:3:2");
     press(&mut app, KeyCode::Enter);
@@ -286,13 +286,13 @@ fn the_path_bar_opens_a_pasted_path_at_its_line_and_column() {
 }
 
 #[test]
-fn alt_up_selects_the_chain_row_that_holds_the_old_root() {
-    // V9: `s` holds only `bin`, so the parent shows the row `s/bin`.
+fn alt_up_selects_the_old_root_row_also_when_it_holds_only_one_folder() {
+    // `s` holds only `bin`, and the parent still shows `s` on its own row.
     let root = std::fs::canonicalize(fixture("altchain")).unwrap();
     fs::create_dir_all(root.join("s").join("bin")).unwrap();
     let mut app = App::new(root.join("s"));
     app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
-    let s = root.join("s").join("bin");
+    let s = root.join("s");
     assert!(
         until(&mut app, |app| app.tree.selected().is_some_and(|r| r.path() == s)),
         "{:?}",
@@ -317,7 +317,7 @@ fn a_place_in_the_open_file_drops_an_older_open_and_tops_its_line() {
     bar_type(&mut app, "a.txt:1");
     press(&mut app, KeyCode::Enter);
     assert!(until(&mut app, |app| app.doc.is_some() && !app.busy()));
-    // W1: a held open of b.txt from the tree, then a place in a.txt.
+    // A held open of b.txt from the tree, then a place in a.txt.
     let b = root.join("b.txt");
     hold(&b);
     app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
@@ -342,7 +342,7 @@ fn a_held_path_bar_read_of_a_place_drops_on_esc_and_on_a_new_root() {
         fs::write(f, "1\n2\n").unwrap();
     }
     let mut app = App::new(root.join("A"));
-    // V14: Esc while the whole text is read drops the move with no error.
+    // Esc while the whole text is read drops the move with no error.
     let literal = root.join("A").join("f.txt:2");
     hold(&literal);
     bar_type(&mut app, "f.txt:2");
@@ -352,7 +352,7 @@ fn a_held_path_bar_read_of_a_place_drops_on_esc_and_on_a_new_root() {
     release(&literal);
     assert!(until(&mut app, |app| app.going.is_none() && !app.busy()));
     assert!(app.doc.is_none() && !matches!(app.msg, Some((_, Tone::Bad))), "V14: {:?}", app.msg);
-    // V3: a new root drops the read, so the same text in the new root reads the new root.
+    // A new root drops the read, so the same text in the new root reads the new root.
     hold(&literal);
     bar_type(&mut app, "f.txt:2");
     press(&mut app, KeyCode::Enter);
@@ -363,7 +363,7 @@ fn a_held_path_bar_read_of_a_place_drops_on_esc_and_on_a_new_root() {
     release(&literal);
     assert!(until(&mut app, |app| app.doc.is_some() && !app.busy()));
     assert_eq!((app.doc.as_ref().unwrap().path.clone(), cur(&app)), (root.join("f.txt"), Pos::new(1, 0)), "V3");
-    // V12: the second read of a held first read does not wait in the poll.
+    // The second read of a held first read does not wait in the poll.
     let (whole, part) = (root.join("A").join("f.txt:2"), root.join("A").join("f.txt"));
     hold(&whole);
     hold(&part);
@@ -379,7 +379,7 @@ fn a_held_path_bar_read_of_a_place_drops_on_esc_and_on_a_new_root() {
     let _ = fs::remove_dir_all(&root);
 }
 
-// Features C5 to C7: F7 next changed, Ctrl-O with place, F8 follow.
+// F7 selects the next change, Ctrl-O jumps to a location and F8 follows a file.
 
 #[cfg(feature = "git")]
 #[test]
@@ -544,11 +544,9 @@ fn f8_puts_the_end_on_the_last_row_keeps_the_focus_and_a_second_f8_ends_it_after
     let _ = fs::remove_dir_all(&root);
 }
 
-// Fix 10.
-
 #[test]
 fn a_reload_puts_the_cursor_at_the_start_of_its_cluster() {
-    // X33: the old cursor column can be inside a cluster of the new text.
+    // The old cursor column can be inside a cluster of the new text.
     let root = fixture("x33");
     let mut app = App::new(root.clone());
     open_file(&mut app, "a.rs");
@@ -566,7 +564,7 @@ fn a_reload_puts_the_cursor_at_the_start_of_its_cluster() {
 #[cfg(feature = "extras")]
 #[test]
 fn a_click_on_a_letter_after_a_halfwidth_voiced_kana_puts_the_cursor_before_it() {
-    // X34: the columns of a cluster are the cells that the renderer draws it in.
+    // The columns of a cluster are the cells that the renderer draws it in.
     let root = fixture("x34");
     fs::write(root.join("a.rs"), "\u{ff76}\u{ff9e}X\n").unwrap();
     let mut app = App::new(root.clone());
@@ -581,7 +579,7 @@ fn a_click_on_a_letter_after_a_halfwidth_voiced_kana_puts_the_cursor_before_it()
 
 #[test]
 fn a_long_file_name_leaves_room_for_the_message_and_the_unsaved_mark() {
-    // X35: at 80 columns a 55-character name filled the status row.
+    // At 80 columns a 55-character name filled the status row.
     let root = fixture("x35");
     let name = format!("{}.rs", "n".repeat(52));
     fs::write(root.join(&name), "x\n").unwrap();
@@ -604,7 +602,7 @@ fn a_long_file_name_leaves_room_for_the_message_and_the_unsaved_mark() {
 
 #[test]
 fn a_narrower_pane_keeps_the_cursor_row_on_the_screen() {
-    // X38: the cursor at the end of a long line was below the pane after the window got narrower.
+    // The cursor at the end of a long line was below the pane after the window got narrower.
     let root = fixture("x38");
     fs::write(root.join("a.rs"), format!("{}\n", "word ".repeat(600))).unwrap();
     let mut app = App::new(root.clone());
@@ -633,7 +631,7 @@ fn a_narrower_pane_keeps_the_cursor_row_on_the_screen() {
 #[cfg(feature = "extras")]
 #[test]
 fn a_drag_onto_the_status_row_selects_to_the_end_of_the_last_shown_row() {
-    // X39: the drag took the rest of the line, also the part below the pane.
+    // The drag took the rest of the line, also the part below the pane.
     let root = fixture("x39");
     fs::write(root.join("a.rs"), format!("{}\n", "word ".repeat(600))).unwrap();
     let mut app = App::new(root.clone());
@@ -648,7 +646,7 @@ fn a_drag_onto_the_status_row_selects_to_the_end_of_the_last_shown_row() {
 
 #[test]
 fn a_first_line_that_the_preview_read_cuts_does_not_show() {
-    // X40: a first line longer than the 64 KB read showed cut.
+    // A first line longer than the 64 KB read showed cut.
     let root = fixture("x40");
     let file = root.join("min.js");
     fs::write(&file, "x".repeat(70_000)).unwrap();
@@ -657,14 +655,14 @@ fn a_first_line_that_the_preview_read_cuts_does_not_show() {
 
 #[test]
 fn a_test_folder_goes_when_its_test_ends() {
-    // X42: the test folders stayed in the temp folder after each run.
+    // The test folders stayed in the temp folder after each run.
     let made = std::thread::spawn(|| fixture("x42")).join().unwrap();
     assert!(!made.exists(), "the folder of the ended test thread is gone");
 }
 
 #[test]
 fn ctrl_c_and_f4_do_not_copy_a_path_with_a_control_character() {
-    // S5: a newline in a name could run a second line when the path is pasted in a shell.
+    // A newline in a name could run a second line when the path is pasted in a shell.
     let root = fixture("s5");
     fs::write(root.join("x\ny.rs"), "").unwrap();
     let mut app = App::new(root.clone());
@@ -688,7 +686,7 @@ fn ctrl_c_and_f4_do_not_copy_a_path_with_a_control_character() {
 
 #[test]
 fn a_late_open_error_names_the_file_from_the_root() {
-    // B10: after the selection moved to a file of the same name, "cannot edit" did not say which file failed.
+    // After the selection moved to a file of the same name, "cannot edit" did not say which file failed.
     let root = fixture("b10");
     let (bad, other) = (root.join("A").join("inner.md"), root.join("b").join("inner.md"));
     fs::write(&bad, [0xff, 0xfe, 0]).unwrap();
@@ -709,7 +707,7 @@ fn a_late_open_error_names_the_file_from_the_root() {
 
 #[test]
 fn a_late_save_conflict_names_the_file_from_the_root() {
-    // B10: a save that found a change on the disk after its file closed named only the base name.
+    // A save that found a change on the disk after its file closed named only the base name.
     let root = fixture("b10s");
     let file = root.join("A").join("inner.md");
     fs::write(&file, "# a\n").unwrap();
@@ -736,7 +734,7 @@ fn a_late_save_conflict_names_the_file_from_the_root() {
 
 #[test]
 fn a_folder_that_cannot_be_read_says_so_and_keeps_its_old_rows() {
-    // B10: an unreadable folder looked empty, and a failed read dropped the rows that showed.
+    // An unreadable folder looked empty, and a failed read dropped the rows that showed.
     let root = fixture("b10dir");
     let dir = root.join("A");
     let mut app = App::new(root.clone());
@@ -766,7 +764,7 @@ fn a_folder_that_cannot_be_read_says_so_and_keeps_its_old_rows() {
 
 #[test]
 fn ctrl_with_shift_acts_as_ctrl_and_altgr_types_its_character() {
-    // B11, spec 5: Shift gives a Ctrl key no other meaning, and AltGr (Ctrl and Alt) types its character.
+    // Shift gives a Ctrl key no other meaning, and AltGr (Ctrl and Alt) types its character.
     let root = fixture("b11");
     let mut app = App::new(root.clone());
     open_file(&mut app, "a.rs");
@@ -784,7 +782,7 @@ fn ctrl_with_shift_acts_as_ctrl_and_altgr_types_its_character() {
 
 #[test]
 fn sizes_show_in_tenths_with_a_tie_to_the_even_tenth() {
-    // A1: integer tenths give what `{:.1}` of the exact quotient gave.
+    // Integer tenths give what `{:.1}` of the exact quotient gave.
     let big = (1..4000u64).map(|k| k * 524_287 + k % 7);
     for size in (0..300_000).chain(big).chain([1_048_575, 1_048_576, 1 << 53, (1 << 53) + 524_288]) {
         let unit = if size < 1_048_576 { 1024.0 } else { 1_048_576.0 };
@@ -800,11 +798,9 @@ fn sizes_show_in_tenths_with_a_tie_to_the_even_tenth() {
     assert_eq!(preview::human(9_007_199_255_003_137), "8589934592.3 MB");
 }
 
-// Review items V2, V8 and V10 of features C5 to C7.
-
 #[test]
 fn ctrl_o_shows_the_cursor_row_with_the_gutter_of_the_file_it_opens() {
-    // V2: the one-line file has a narrower gutter, so its rows are wider. The draw after Ctrl-O measures the rows of
+    // The one-line file has a narrower gutter, so its rows are wider. The draw after Ctrl-O measures the rows of
     // the file that it opens, so the cursor row at the end of a long last line shows.
     let root = fixture("back-gutter");
     let text = (0..99).map(|i| format!("line {i}\n")).collect::<String>() + &"x".repeat(2700);
@@ -828,7 +824,7 @@ fn ctrl_o_shows_the_cursor_row_with_the_gutter_of_the_file_it_opens() {
 
 #[test]
 fn ctrl_o_keeps_no_row_that_the_top_line_lost() {
-    // V8: the saved scroll was row 5 of a long line. That line is now one row, so the scroll starts at its row 0.
+    // The saved scroll was row 5 of a long line. That line is now one row, so the scroll starts at its row 0.
     let root = fixture("back-row");
     let text = |top: &str| -> String {
         (0..100).map(|i| if i == 50 { format!("{top}\n") } else { format!("line {i}\n") }).collect()
@@ -851,7 +847,7 @@ fn ctrl_o_keeps_no_row_that_the_top_line_lost() {
 #[cfg(feature = "extras")]
 #[test]
 fn the_follow_mark_shows_after_a_long_name_in_an_80_column_window() {
-    // V10: the name gives way first, so the mark of follow mode shows in the status row of 49 columns.
+    // The name gives way first, so the mark of follow mode shows in the status row of 49 columns.
     let root = fixture("follow-name");
     let name = format!("{}.log", "n".repeat(32));
     fs::write(root.join(&name), "one\ntwo\n").unwrap();
@@ -900,7 +896,7 @@ fn alt_letters_do_the_actions_of_the_f_keys() {
 
 #[test]
 fn security_hardening_s1_unicode_and_memory_caps() {
-    // S1: NUL-delimited (-z) filter output fails closed on control characters and malformed entries, and deduplicates.
+    // NUL-delimited (-z) filter output fails closed on control characters and malformed entries, and deduplicates.
     #[cfg(feature = "git")]
     {
         let z = git::safe_args("filter.lfs.clean\0filter.lfs.process\0filter.x.smudge\0").unwrap().join(" ");
@@ -1040,12 +1036,12 @@ fn direct_renderer_diffs_cells_sgr_and_wide_glyph_overwrites() {
 #[cfg(feature = "git")]
 #[test]
 fn review_regressions_c1_c5_c8_c10_c14_c15_c16_c17() {
-    // C1: Buffer::new gives distinct buf_id so reload never collides with an earlier edit_gen.
+    // `Buffer::new` assigns a distinct `buf_id` so a reload cannot collide with an earlier `edit_gen`.
     let (b1, b2) = (Buffer::new("old\n"), Buffer::new("reloaded\n"));
     assert_ne!(b1.buf_id, b2.buf_id, "C1: reloaded buffer has unique buf_id");
     assert_eq!((b1.edit_gen, b2.edit_gen), (0, 0));
 
-    // C8: VS16 emoji in filename does not push B43 git letter off a narrow 12-column tree.
+    // A filename containing an emoji with VS16 keeps the git letter visible in a 12-column tree.
     {
         let root = fixture("c8-emoji-git");
         let name = "\u{26a0}\u{fe0f}\u{26a0}\u{fe0f}abcdef.rs";
@@ -1059,7 +1055,7 @@ fn review_regressions_c1_c5_c8_c10_c14_c15_c16_c17() {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // C10: A single oversized undo change (> 32 MiB) is evicted while keeping buffer dirty.
+    // A single oversized undo change (> 32 MiB) is evicted while keeping buffer dirty.
     {
         let mut buf = Buffer::new("init\n");
         let huge = "a".repeat(33 * 1024 * 1024);
@@ -1070,7 +1066,7 @@ fn review_regressions_c1_c5_c8_c10_c14_c15_c16_c17() {
         assert_eq!(buf.lines[0].len(), len_before, "C10: oversized undo entry was not retained");
     }
 
-    // C15: ASCII shell vertical tab before `#` matches Unicode scanner comment recognition.
+    // ASCII shell vertical tab before `#` matches Unicode scanner comment recognition.
     #[cfg(feature = "extras")]
     {
         let line = "echo hi\x0b# 'not a string";
@@ -1082,7 +1078,7 @@ fn review_regressions_c1_c5_c8_c10_c14_c15_c16_c17() {
         assert_eq!(toks_ascii[..], toks_uni[..toks_ascii.len()]);
     }
 
-    // C16: Tree `loading` suffix stays unreversed on focused selected row and remains visible during F2.
+    // Tree `loading` suffix stays unreversed on focused selected row and remains visible during F2.
     {
         let root = fixture("c16-suffix");
         let sub = root.join("b");
@@ -1102,7 +1098,7 @@ fn review_regressions_c1_c5_c8_c10_c14_c15_c16_c17() {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // C17: wrap_plain_ascii matches general wrap() across varied ASCII strings and widths.
+    // `wrap_plain_ascii` matches the general `wrap` function across varied ASCII strings and widths.
     for s in ["", "a", "abcde", "abcde ", " a    ", "ab   x", "a b c", "word ".repeat(20).as_str(), "abcdefghij k"] {
         let xs = text::columns(s);
         for w in [1, 2, 3, 4, 5, 7, 12, 80] {
@@ -1110,7 +1106,7 @@ fn review_regressions_c1_c5_c8_c10_c14_c15_c16_c17() {
         }
     }
 
-    // C5: Empty-prefix `core.worktree` pointing outside opened folder gets no git colors.
+    // Empty-prefix `core.worktree` pointing outside opened folder gets no git colors.
     {
         let outer = fixture("c5-worktree-out");
         let opened = fixture("c5-worktree-in");

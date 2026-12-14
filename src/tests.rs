@@ -45,6 +45,7 @@ mod slow_io;
 mod trash;
 mod tree_alias;
 mod tree_filter;
+mod tree_move;
 mod ui_misc;
 mod writelock;
 
@@ -399,8 +400,8 @@ fn reap_soon(mut reap: impl FnMut() -> std::io::Result<bool>) -> std::io::Result
     }
 }
 
-/// Writes the id of a test child whose pidfd is `held`, which the cleanup `cleanup` of a drop did not reap, to the
-/// stderr of the process, past the capture of libtest, so the R2 teardown can name it. A write that fails is ignored.
+/// If `cleanup` could not reap a test child, report its ID directly on stderr so test teardown can see it
+/// even when libtest captures output. Reporting is best effort.
 /// ECHILD shows an earlier reap only with proof (`echild_proven`).
 #[cfg(feature = "git")]
 fn say_left(pid: libc::pid_t, held: &git::Bound, cleanup: std::io::Result<()>) {
@@ -417,8 +418,8 @@ fn say_left(pid: libc::pid_t, held: &git::Bound, cleanup: std::io::Result<()>) {
 /// True when the error `e` of a look or a reap through the pidfd of a test child proves that a wait reaped the child:
 /// ECHILD, and then a sample of that pidfd (`view`) that shows the release (`reap_shown`). A host policy can give
 /// ECHILD for a child that is still attached, so ECHILD alone, or with a sample that failed or shows nothing, is no
-/// proof. The tests need a host that shows the release: Linux 6.9 on, or 6.2 on with `/proc`, as R2 has. The test
-/// takes the sample only after ECHILD.
+/// proof. The tests need Linux 6.9 or later, or 6.2 or later with `/proc`, to observe the release.
+/// The test takes the sample only after ECHILD.
 fn echild_proven(e: &std::io::Error, view: impl FnOnce() -> PidfdView) -> bool {
     e.raw_os_error() == Some(libc::ECHILD) && reap_shown(&view())
 }
@@ -618,7 +619,7 @@ impl Drop for Unhold {
 /// Held by the tests that call `wait_wake`, so one test does not take the wake of another's call.
 static WAKE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Sleeps until a background call ends or `until`, as the main loop's `poll(2)` on the wake eventfd does (O01). Gives
+/// Sleeps until a background call ends or `until`, as the main loop's `poll(2)` on the wake eventfd does. Gives
 /// true when the eventfd woke it.
 fn wait_wake(until: Instant) -> bool {
     let fd = crate::slow::wake_fd().expect("wake eventfd");
@@ -823,8 +824,6 @@ fn action(sig: libc::c_int) -> libc::sighandler_t {
     old.sa_sigaction
 }
 
-// Fix batch 8: data loss and security.
-
 /// The paths whose slow calls get no thread in a test, as if the system could start no more threads.
 static REFUSED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -865,14 +864,14 @@ fn staged(dir: &std::path::Path) -> Vec<String> {
     temp_files(dir).iter().map(|n| format!("{n}/s")).collect()
 }
 
-// C9: a save never replaces a file that another program changed after frn last looked, and it keeps the old file when
+// A save never replaces a file that another program changed after frn last looked, and it keeps the old file when
 // it changes at the last moment. A "direct" test calls
 // `app::write_file` on a thread that waits at a test gate.
 
-/// The files whose save sees a file system with no exchange (C9 T9).
+/// The files whose save sees a file system with no exchange.
 static NO_SWAP: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-/// The folders whose save gets a folder handle that cannot sync (C9 T19).
+/// The folders whose save gets a folder handle that cannot sync.
 static BAD_SYNC: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 pub fn swap_off(path: &std::path::Path) -> bool {
@@ -997,7 +996,7 @@ fn helper(name: &str, var: &str) -> std::process::Command {
     cmd
 }
 
-/// For the S6 test, in its own process: the panic hook of frn gets a message with an escape sequence.
+/// Run the panic hook in a separate process with a message containing an escape sequence.
 #[test]
 fn panic_hook_helper_sanitizes_escape() {
     if std::env::var_os("FRN_PANIC_ESC_TEST").is_some() {
@@ -1008,7 +1007,7 @@ fn panic_hook_helper_sanitizes_escape() {
 
 #[test]
 fn the_panic_note_shows_no_control_character_of_its_message() {
-    // S6: a panic message can quote file text, and the hook wrote it raw to the terminal.
+    // A panic message can quote file text, and the hook wrote it raw to the terminal.
     let mut cmd = helper("tests::panic_hook_helper_sanitizes_escape", "FRN_PANIC_ESC_TEST");
     cmd.env("RUST_BACKTRACE", "0");
     let out = cmd_output(&mut cmd).unwrap();
@@ -1036,14 +1035,14 @@ fn lock(dir: &std::path::Path, on: bool) {
     fs::set_permissions(dir, fs::Permissions::from_mode(if on { 0o300 } else { 0o755 })).unwrap();
 }
 
-// C11: the editor line budget. L line breaks are enough for each boundary, so each input is at most 2 MiB.
+// The editor line budget. L line breaks are enough for each boundary, so each input is at most 2 MiB.
 const L: usize = preview::MAX_LINES;
 
 fn doc_is(app: &App, name: &str) -> bool {
     app.doc.as_ref().is_some_and(|d| d.path.ends_with(name))
 }
 
-/// C10: moves `path` to `<path>.old` and puts a new item at `path`: an empty folder for a folder, else a file that
+/// Moves `path` to `<path>.old` and replaces it with an empty folder if it was a folder, else a file that
 /// holds "other".
 fn swap(path: &std::path::Path) {
     let old = PathBuf::from(format!("{}.old", path.display()));
@@ -1051,7 +1050,7 @@ fn swap(path: &std::path::Path) {
     if old.is_dir() { fs::create_dir(path).unwrap() } else { fs::write(path, "other").unwrap() }
 }
 
-/// C10: an app on `root` with its Trash next to the root.
+/// An app on `root` with its Trash next to the root.
 fn trash_app(root: &std::path::Path) -> (App, PathBuf) {
     let mut app = App::new(root.to_path_buf());
     app.trash = Some(root.with_file_name("Trash"));

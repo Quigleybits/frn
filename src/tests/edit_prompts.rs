@@ -156,8 +156,6 @@ fn the_linux_trash_takes_a_name_of_255_bytes() {
     let _ = fs::remove_dir_all(&root);
 }
 
-// Fix batch 1, review findings.
-
 #[test]
 fn undo_after_enter_behind_a_lone_cr_keeps_the_cr_and_the_cursor_stays_in_the_line() {
     let mut b = Buffer::new("a\r");
@@ -224,7 +222,7 @@ fn a_save_over_a_fifo_does_not_block_a_setgid_mode_stays_and_a_chmod_warns() {
         app.prompt,
         app.msg
     );
-    // C9 T12: S on the prompt finds the FIFO again and does not save over it.
+    // S on the prompt finds the FIFO again and does not save over it.
     confirm_prompt(&mut app, KeyCode::Char('s'));
     assert!(until(&mut app, |a| !a.busy()));
     let m7 = |m: &(String, Tone)| m.0.contains("a.rs is not a regular file now") && m.1 == Tone::Bad;
@@ -339,7 +337,7 @@ fn a_prompt_shows_its_keys_first_in_a_narrow_window() {
     let bottom = screen_row(&draw_at(&mut app, 60, 10), 9);
     assert!(bottom.trim_end().ends_with("S save, D discard, Esc cancel") && bottom.contains('…'), "B30: {bottom}");
     let bottom = screen_row(&draw_at(&mut app, 40, 10), 9);
-    assert!(bottom.trim_end().ends_with("S save, D discard, Esc cancel"), "40 columns (review R5): {bottom}");
+    assert!(bottom.trim_end().ends_with("S save, D discard, Esc cancel"), "40 columns: {bottom}");
     press(&mut app, KeyCode::Esc);
     app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
     pick(&mut app, "a.rs");
@@ -400,7 +398,7 @@ fn a_long_field_shows_the_same_end_as_a_cut_of_one_character_at_a_time() {
     let long = "x".repeat(2_000) + "end";
     let mut texts: Vec<String> =
         [long.as_str(), "", "abc", "漢字a漢b", "a漢漢漢漢c", "漢漢漢"].map(String::from).into();
-    // Review R4: a flag, an Arabic ligature, a joined emoji, an emoji with its selector, and a combining mark.
+    // A flag, an Arabic ligature, a joined emoji, an emoji with its selector, and a combining mark.
     let parts =
         ["🇬🇧", "\u{1F1EC}", "لا", "ل", "ا", "👨\u{200D}👩", "\u{200D}", "❤\u{FE0F}", "\u{FE0F}", "e\u{301}", "a", "漢"];
     texts.extend(parts.map(String::from));
@@ -666,12 +664,12 @@ fn timing_of_the_speed_cases() {
     let mut app = App::new(root.clone());
     open_file(&mut app, "ticks.md");
     eprintln!("speed X29 first draw of the backtick line: {:?}", timed(|| draw(&mut app, &mut terminal)));
-    // Review R3: the first draw of a Markdown line of 4 MiB, `a` and one backtick in turn.
+    // R3 measures the first draw of a Markdown line of 4 MiB, `a` and one backtick in turn.
     fs::write(root.join("pairs.md"), format!("p {}\n", "a`".repeat(1 << 21))).unwrap();
     let mut app = App::new(root.clone());
     open_file(&mut app, "pairs.md");
     eprintln!("speed R3 first draw of a 4 MiB line of a and backtick: {:?}", timed(|| draw(&mut app, &mut terminal)));
-    // Review R19: the first draw of a Rust line of 1 MB of keywords and names.
+    // R19 measures the first draw of a Rust line of 1 MB of keywords and names.
     fs::write(root.join("words.rs"), "let x = if y { return z } else { match w }; ".repeat(23_000)).unwrap();
     let mut app = App::new(root.clone());
     open_file(&mut app, "words.rs");
@@ -764,6 +762,22 @@ fn a_line_longer_than_the_pane_scrolls_by_rows_and_shows_the_cursor() {
     }
     assert!(row_text(&terminal, 1, 31).starts_with("1 word"), "Up reaches the first row");
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wrapped_rows_start_at_the_same_character_and_byte_boundaries() {
+    for line in ["", "a b", "x\txyz", "é 界\tZ", "e\u{301}x 👩‍💻y", "a".repeat(128).as_str()] {
+        let offsets: Vec<_> = line.char_indices().map(|(i, _)| i).chain([line.len()]).collect();
+        let xs = text::columns(line);
+        for width in 0..=12 {
+            let rows = text::Rows::new(0, line, width);
+            assert_eq!(rows.is_ascii(), line.is_ascii());
+            let starts = text::wrap(line, &xs, width);
+            let bytes: Vec<_> = starts.iter().map(|&i| offsets[i]).collect();
+            assert_eq!(rows.starts, starts, "{line:?} at width {width}");
+            assert_eq!(rows.byte_starts(), bytes, "{line:?} at width {width}");
+        }
+    }
 }
 
 #[test]
@@ -863,11 +877,10 @@ fn a_raw_string_costs_time_in_proportion_to_the_line() {
     assert_eq!(toks(Lang::Rust, &max, State::Normal), ("s".repeat(max.len()), State::Normal), "255 # is the most");
 }
 
-// Fix batch 3 review (R1 to R4).
 #[cfg(feature = "extras")]
 #[test]
 fn a_wider_pane_a_clicked_preview_a_full_last_row_and_an_old_layout_keep_the_text_on_screen() {
-    let root = fixture("review3");
+    let root = fixture("wide-preview");
     let numbered: String = (0..1000).map(|i| format!("w{i} ")).collect();
     fs::write(root.join("long.txt"), &numbered).unwrap();
     fs::write(root.join("full.txt"), "a".repeat(54)).unwrap();
@@ -875,7 +888,7 @@ fn a_wider_pane_a_clicked_preview_a_full_last_row_and_an_old_layout_keep_the_tex
         terminal.draw(|frame| ui::draw(frame, app)).unwrap();
     };
     let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
-    // R1: a wider pane after Ctrl-End still shows the line.
+    // A wider pane after Ctrl-End still shows the line.
     let mut app = App::new(root.clone());
     open_file(&mut app, "long.txt");
     draw(&mut terminal, &mut app);
@@ -885,7 +898,7 @@ fn a_wider_pane_a_clicked_preview_a_full_last_row_and_an_old_layout_keep_the_tex
     draw(&mut wide, &mut app);
     assert!((1..9).any(|y| row_text(&wide, y, 31).contains("w999")), "R1: a wider pane still shows the line");
     assert!(cursor_shows(&wide), "R1: and the cursor");
-    // R4: a click on a row of the last draw after an edit made the line short.
+    // A click on a row of the last draw after an edit made the line short.
     let mut app = App::new(root.clone());
     open_file(&mut app, "long.txt");
     draw(&mut terminal, &mut app);
@@ -894,7 +907,7 @@ fn a_wider_pane_a_clicked_preview_a_full_last_row_and_an_old_layout_keep_the_tex
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 40, 2);
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 40, 2);
     assert_eq!(app.doc.as_ref().unwrap().buf.lines, ["x"], "R4: no panic");
-    // R3: the cursor at the end of a line whose last row is full.
+    // The cursor at the end of a line whose last row is full.
     assert_eq!(text::wrap(&"a".repeat(54), &text::columns(&"a".repeat(54)), 27), [0, 27, 54]);
     let mut app = App::new(root.clone());
     open_file(&mut app, "full.txt");
@@ -902,7 +915,7 @@ fn a_wider_pane_a_clicked_preview_a_full_last_row_and_an_old_layout_keep_the_tex
     press(&mut app, KeyCode::End);
     draw(&mut terminal, &mut app);
     assert!(cursor_shows(&terminal), "R3: the cursor shows after a full last row");
-    // R2: a click on a preview that is scrolled inside a long line keeps the rows that show.
+    // A click on a preview that is scrolled inside a long line keeps the rows that show.
     let mut app = App::new(root.clone());
     app.tree.sel = app.tree.rows.iter().position(|r| r.name == "long.txt").unwrap() - 1;
     press(&mut app, KeyCode::Down);

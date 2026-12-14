@@ -60,6 +60,19 @@ const WATCH_SAFETY_TICK: Duration = Duration::from_secs(30);
 /// How long frn waits for the start path.
 const START: Duration = Duration::from_secs(10);
 
+/// A new empty set with its own random hash keys, as `HashSet::new` gives it. The uses of one item type share one
+/// copy, so the keys are not read inline at each new set.
+#[inline(never)]
+fn new_set<T>() -> std::collections::HashSet<T> {
+    std::collections::HashSet::new()
+}
+
+/// A new empty map, as `new_set`.
+#[inline(never)]
+fn new_map<K, V>() -> std::collections::HashMap<K, V> {
+    std::collections::HashMap::new()
+}
+
 const USAGE: &str = concat!(
     "frn ",
     env!("CARGO_PKG_VERSION"),
@@ -373,7 +386,7 @@ fn watch_pass(
     if rearm {
         let mut rebind = app.tree.take_watch_rebind();
         let dropped = w.drop_subtrees(&mut rebind);
-        if !dropped || !w.sync_nonblocking(&app.watch_dirs()) || input::job_pending() {
+        if !dropped || !w.sync_nonblocking(app.watch_dirs()) || input::job_pending() {
             app.tree.extend_watch_rebind(rebind);
             *resync = true;
             hit.deferred = false;
@@ -523,7 +536,7 @@ fn sync_watches(w: &mut watch::Watcher, app: &mut app::App, resync: &mut bool, s
         *resync = true;
         return false;
     }
-    *resync = !w.sync_nonblocking(&app.watch_dirs());
+    *resync = !w.sync_nonblocking(app.watch_dirs());
     _ = (!*resync).then(|| *stamp = Some((gen_id, app.watch_parents().map(|p| p.map(Path::to_path_buf)))));
     true
 }
@@ -552,7 +565,7 @@ fn loop_wait(
         None
     };
     // The end of a background call (git, preview, tree, file action) wakes `input.wait` through the wake
-    // eventfd, so only the states with no result channel need a timer here (O01).
+    // eventfd, so only the states with no result channel need a timer here.
     if let Some(left) = app.wake_in(now) {
         wait = Some(wait.map_or(left, |w| w.min(left)));
     }
@@ -702,6 +715,7 @@ fn run(target: StartTarget) -> (io::Result<()>, io::Result<Option<PathBuf>>) {
                         }
                         input::InputEvent::FocusLost => {
                             focused = false;
+                            draw |= app.focus_lost();
                         }
                         input::InputEvent::FocusGained => {
                             focused = true;
@@ -778,11 +792,14 @@ fn drain(app: &mut app::App, mut next: impl FnMut() -> Option<input::InputEvent>
             Some(input::InputEvent::Paste(text)) => app.paste(&text),
             Some(input::InputEvent::PasteTooLarge) => app.paste_too_large(),
             Some(input::InputEvent::PasteKeysIgnored(n)) => app.paste_keys_ignored(n),
+            // As in the main loop, a loss of the focus ends a drag. A new size moves the target that the drag showed,
+            // so it ends the drag too, and a release after either moves nothing.
+            Some(input::InputEvent::FocusLost | input::InputEvent::Resize) => _ = app.focus_lost(),
             Some(_) => {}
             None => break,
         }
     }
-    let until = Instant::now() + save_wait;
+    let until = crate::slow::deadline(save_wait);
     while app.saving() && Instant::now() < until {
         app.poll(&|| true);
         std::thread::sleep(Duration::from_millis(5));

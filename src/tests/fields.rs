@@ -257,7 +257,7 @@ fn copy_cut_paste_across_all_six_bar_fields() {
     fs::write(root.join("doc.txt"), "hello world\nhello again\n").unwrap();
     let mut app = App::new(root.clone());
 
-    // 1. Path bar: selection copy vs whole-path fallback, S5 bad-char guard on Ctrl+C & Ctrl+X, cut, paste, X8.
+    // 1. Path bar selection, whole-path fallback, character checks, cut and paste.
     bar_type(&mut app, "/tmp/demo");
     ctrl(&mut app, 'c'); // no selection -> whole path
     assert_eq!((app.clip.as_str(), &app.msg), ("/tmp/demo", &Some(("demo path copied".into(), Tone::Copied(4)))));
@@ -266,7 +266,7 @@ fn copy_cut_paste_across_all_six_bar_fields() {
     assert_eq!((app.clip.as_str(), &app.msg), ("demo", &copied()));
     ctrl(&mut app, 'x'); // cut -> deletes selection, no status notice
     assert_eq!((bar_text(&app), app.clip.as_str(), &app.msg), ("/tmp/", "demo", &None));
-    // S5 guard on Path bar Ctrl+C and Ctrl+X (selected bad char must NOT copy and must NOT delete text!).
+    // Ctrl+C and Ctrl+X must leave both the clipboard and text alone for an invalid selection.
     app.bar.as_mut().unwrap().set("/tmp/a\nb".into());
     app.bar.as_mut().unwrap().set_selection(5, 8);
     app.clip = "safe".into();
@@ -276,7 +276,7 @@ fn copy_cut_paste_across_all_six_bar_fields() {
     ctrl(&mut app, 'x');
     assert_eq!((bar_text(&app), app.clip.as_str()), ("/tmp/a\nb", "safe"), "S5 Ctrl+X preserves text");
     assert!(matches!(app.msg, Some((_, Tone::Bad))));
-    // X8 empty & control-only paste preserves selection; real Ctrl+V replaces selection.
+    // An empty paste or one with only controls keeps the selection. Pasting text replaces it.
     app.paste("");
     app.paste("\n\r\t\x1b");
     assert_eq!(app.bar.as_ref().unwrap().selected_text(), Some("a\nb"));
@@ -285,7 +285,7 @@ fn copy_cut_paste_across_all_six_bar_fields() {
     assert_eq!(bar_text(&app), "/tmp/ok");
     press(&mut app, KeyCode::Esc);
 
-    // Helper verifying Ctrl+C (no-op without sel, copies with sel), X8 control-only paste, Ctrl+V replace, Ctrl+X cut.
+    // Check copying with and without a selection, pasting only controls, replacing a selection and cutting.
     let check_field = |app: &mut App, get: fn(&App) -> &pathbar::Bar, label: &str| {
         app.clip = "prev".into();
         ctrl(app, 'c');
@@ -294,7 +294,7 @@ fn copy_cut_paste_across_all_six_bar_fields() {
         let whole = get(app).text().to_string();
         ctrl(app, 'c');
         assert_eq!((app.clip.as_str(), &app.msg), (whole.as_str(), &copied()), "{label}: Ctrl+C copies selection");
-        // X8: empty and control-only pastes preserve active selection.
+        // Empty and control-only pastes preserve active selection.
         app.paste("");
         app.paste("\r\n\t\x07");
         assert_eq!(get(app).selected_text(), Some(whole.as_str()), "{label}: X8 paste preserves selection");
@@ -830,7 +830,7 @@ fn find_counter_click_boundary_30col_and_dirty_marker() {
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), o_col, 9);
     assert!(app.seek.is_none(), "clicking counter dismisses Find rather than keeping/repositioning it");
 
-    // at 24 total cols (12-col tree + divider -> 11-cell edit pane after U8), `find: z` keeps `1/1`
+    // at 24 total cols (12-col tree + divider -> 11-cell edit pane), `find: z` keeps `1/1`
     // counter and caret visible, with field_rect ending strictly before `1/1`.
     ctrl(&mut app, 'f');
     type_text(&mut app, "z");
@@ -1010,7 +1010,7 @@ fn dense_cjk_400k_o1_navigation_and_edits_counter() {
     let elapsed = t0.elapsed();
     assert!(elapsed < Duration::from_millis(25), "400k CJK nav/draw/hit took {elapsed:?}");
 
-    // Verify `edits()` increments on actual mutations and stays unchanged on X8 control-only insert.
+    // Verify `edits()` increments on actual mutations and stays unchanged on control-only insert.
     bar.edit_key(KeyCode::Left, false, false, true);
     assert_eq!(bar.edits(), e0);
     bar.insert("\n\t");
@@ -1354,4 +1354,11 @@ fn long_flag_selection_preserves_anchor_boundary_o1() {
         let elapsed = t0.elapsed();
         assert!(elapsed < Duration::from_millis(100), "{flags_back}-flag selection adjust took {elapsed:?}");
     }
+}
+
+#[test]
+fn field_drag_at_the_largest_terminal_coordinate_stays_in_the_field() {
+    let mut bar = crate::pathbar::Bar::new("ab界def".into());
+    bar.cur = 1;
+    assert_eq!(bar.hit(2, u16::MAX, 0, u16::MAX, u16::MAX, true), 2);
 }

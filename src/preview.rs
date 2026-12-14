@@ -240,7 +240,7 @@ pub fn fingerprint(m: &std::fs::Metadata) -> [i64; 7] {
 pub(crate) fn is_virtual_fs_fd(fd: libc::c_int) -> std::io::Result<bool> {
     #[cfg(test)]
     if FAIL_FSTATFS_ONCE.with(|flag| flag.replace(false)) {
-        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        return Err(crate::fsio::os_err(libc::EIO));
     }
     // SAFETY: `fstatfs` writes into valid zero-initialized stack storage for `fd`.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -272,7 +272,11 @@ fn read_raw_at(
     let ext_hint = if allow_large_image && cfg!(feature = "desktop") { " · Alt-O: external" } else { "" };
     // A save reads a file of any size, to check it against the disk.
     let large = size > MAX_BYTES.max(limit);
-    let ext = logical_path.extension().map(|e| e.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+    // Only a read that can show media uses the extension, so the others make no copy of it.
+    let ext = match allow_large_image {
+        true => logical_path.extension().map(|e| e.to_string_lossy().to_ascii_uppercase()).unwrap_or_default(),
+        false => String::new(),
+    };
     if large && !(allow_large_image && (is_image_ext(logical_path) || media_header(&ext, &[]).is_some())) {
         return ReadRaw::Note(format!("file too large to open, {}{ext_hint}", human(size)));
     }

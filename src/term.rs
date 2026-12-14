@@ -5,8 +5,10 @@ mod linux;
 use self::linux as terminal;
 pub use self::linux::{gate, gate_after, looked};
 use std::io;
-use std::ops::{BitOr, Index, IndexMut};
-use std::time::{Duration, Instant};
+use std::ops::BitOr;
+#[cfg(test)]
+use std::ops::Index;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Color {
@@ -144,6 +146,11 @@ pub struct Cell {
 impl Cell {
     const EMPTY: Self = Self { sym: Sym::SPACE, fg: Color::Reset, width: 1, modifier: Modifier::EMPTY, skip: false };
 
+    fn ascii(b: u8, style: Style) -> Self {
+        let sym = if (0x20..=0x7e).contains(&b) { Sym::from_ascii(b) } else { Sym::from_char('\u{fffd}') };
+        Self { sym, fg: style.fg, width: 1, modifier: style.modifier, skip: false }
+    }
+
     #[cfg(test)]
     #[inline]
     pub fn symbol(&self) -> &str {
@@ -154,68 +161,84 @@ impl Cell {
 pub struct Buffer {
     pub area: Rect,
     cells: Vec<Cell>,
+    /// Exclusive right edge of writes to each row. Everything beyond it is still empty.
+    written: Vec<u16>,
 }
 
 impl Buffer {
     pub fn empty(area: Rect) -> Self {
-        let n = usize::from(area.width) * usize::from(area.height);
-        Self { area, cells: vec![Cell::EMPTY; n] }
+        let mut buffer = Self { area, cells: Vec::new(), written: Vec::new() };
+        buffer.resize(area);
+        buffer
     }
 
     pub fn resize(&mut self, area: Rect) {
         self.area = area;
         let n = usize::from(area.width) * usize::from(area.height);
         self.cells.clear();
-        self.cells.resize(n, Cell::EMPTY);
+        self.cells.resize_with(n, || Cell::EMPTY);
+        self.written.clear();
+        self.written.resize(usize::from(area.height), 0);
     }
 
     pub fn reset(&mut self) {
-        self.cells.fill(Cell::EMPTY);
+        let width = usize::from(self.area.width);
+        for (y, end) in self.written.iter_mut().enumerate() {
+            let start = y * width;
+            for cell in &mut self.cells[start..start + usize::from(*end)] {
+                *cell = Cell::EMPTY;
+            }
+            *end = 0;
+        }
     }
 
-    #[inline]
-    fn idx(&self, x: u16, y: u16) -> usize {
-        usize::from(y) * usize::from(self.area.width) + usize::from(x)
-    }
-
-    /// Clears any wide-glyph partner cells if `(x, y)` overwrites a continuation cell or the start of an old wide cell.
-    #[inline]
-    fn clear_overlap(&mut self, x: u16, y: u16, new_w: u16) {
-        let i = self.idx(x, y);
-        if self.cells[i].skip && x > 0 {
-            // Walk back to clear the start of the interrupted wide glyph.
-            let mut lx = x - 1;
-            loop {
-                let li = self.idx(lx, y);
-                let was_skip = self.cells[li].skip;
-                self.cells[li] = Cell::EMPTY;
-                if !was_skip || lx == 0 {
+    /// Return the clipped write span, clearing any wide glyph that crosses either edge.
+    /// The caller overwrites every cell in the span.
+    fn span(&mut self, x: u16, y: u16, max_x: u16, count: usize) -> &mut [Cell] {
+        let room = max_x.min(self.area.width).saturating_sub(x);
+        let len = usize::from(room).min(count);
+        if y >= self.area.height || len == 0 {
+            return &mut [];
+        }
+        let end = &mut self.written[usize::from(y)];
+        *end = (*end).max(x + len as u16);
+        let width = usize::from(self.area.width);
+        let start = usize::from(y) * width;
+        let row = &mut self.cells[start..start + width];
+        let (before, tail) = row.split_at_mut(usize::from(x));
+        let (span, after) = tail.split_at_mut(len);
+        if span[0].skip {
+            for cell in before.iter_mut().rev() {
+                let lead = !cell.skip;
+                *cell = Cell::EMPTY;
+                if lead {
                     break;
                 }
-                lx -= 1;
             }
         }
-        // Clear any orphaned continuation cells immediately to the right of the newly written span.
-        let mut rx = x.saturating_add(new_w);
-        while rx < self.area.width {
-            let ri = self.idx(rx, y);
-            if !self.cells[ri].skip {
-                break;
-            }
-            self.cells[ri] = Cell::EMPTY;
-            rx += 1;
+        for cell in after.iter_mut().take_while(|cell| cell.skip) {
+            *cell = Cell::EMPTY;
+        }
+        span
+    }
+
+    pub fn put_ascii(&mut self, x: u16, y: u16, b: u8, style: Style) {
+        if let Some(cell) = self.span(x, y, self.area.width, 1).first_mut() {
+            *cell = Cell::ascii(b, style);
         }
     }
 
-    #[inline]
-    pub fn put_ascii(&mut self, x: u16, y: u16, b: u8, style: Style) {
-        if x >= self.area.width || y >= self.area.height {
-            return;
+    fn put_bytes(&mut self, x: u16, y: u16, max_x: u16, bytes: &[u8], style: Style) -> u16 {
+        self.put_ascii_run(x, y, max_x, bytes, |_| style)
+    }
+
+    /// Write one clipped run, replacing non-printable bytes just as for a single cell.
+    pub fn put_ascii_run(&mut self, x: u16, y: u16, max_x: u16, bytes: &[u8], style: impl Fn(usize) -> Style) -> u16 {
+        let cells = self.span(x, y, max_x, bytes.len());
+        for (i, (cell, &b)) in cells.iter_mut().zip(bytes).enumerate() {
+            *cell = Cell::ascii(b, style(i));
         }
-        self.clear_overlap(x, y, 1);
-        let i = self.idx(x, y);
-        let sym = if (0x20..=0x7e).contains(&b) { Sym::from_ascii(b) } else { Sym::from_char('\u{fffd}') };
-        self.cells[i] = Cell { sym, fg: style.fg, width: 1, modifier: style.modifier, skip: false };
+        x + cells.len() as u16
     }
 
     #[inline]
@@ -230,33 +253,21 @@ impl Buffer {
         let c = if crate::text::bad_char(c) { '\u{fffd}' } else { c };
         let mut buf = [0u8; 4];
         let s = c.encode_utf8(&mut buf);
-        let w = cell_width(s);
-        if w == 0 || x.saturating_add(w) > self.area.width {
-            return x;
-        }
-        self.clear_overlap(x, y, w);
-        let i = self.idx(x, y);
-        self.cells[i] = Cell { sym: Sym::from_char(c), fg: style.fg, width: w, modifier: style.modifier, skip: false };
-        for dx in 1..w {
-            let ci = self.idx(x + dx, y);
-            self.cells[ci] = Cell { sym: Sym::SPACE, fg: style.fg, width: 0, modifier: style.modifier, skip: true };
-        }
-        x + w
+        // One encoded character is one cluster, so the cluster writer makes the same width checks.
+        self.put_cluster(x, y, self.area.width, s, cell_width(s), style)
     }
 
     /// Writes one grapheme cluster `g` of precomputed display width `w` at `(x, y)` if it fits within `max_x`.
     #[inline]
     pub fn put_cluster(&mut self, x: u16, y: u16, max_x: u16, g: &str, w: u16, style: Style) -> u16 {
         let limit = max_x.min(self.area.width);
-        if y >= self.area.height || w == 0 || x.saturating_add(w) > limit {
+        if w > limit.saturating_sub(x) {
             return x;
         }
-        self.clear_overlap(x, y, w);
-        let i = self.idx(x, y);
-        self.cells[i] = Cell { sym: Sym::from_str(g), fg: style.fg, width: w, modifier: style.modifier, skip: false };
-        for dx in 1..w {
-            let ci = self.idx(x + dx, y);
-            self.cells[ci] = Cell { sym: Sym::SPACE, fg: style.fg, width: 0, modifier: style.modifier, skip: true };
+        let Some((first, rest)) = self.span(x, y, limit, usize::from(w)).split_first_mut() else { return x };
+        *first = Cell { sym: Sym::from_str(g), fg: style.fg, width: w, modifier: style.modifier, skip: false };
+        for cell in rest {
+            *cell = Cell { sym: Sym::SPACE, fg: style.fg, width: 0, modifier: style.modifier, skip: true };
         }
         x + w
     }
@@ -268,14 +279,7 @@ impl Buffer {
             return x;
         }
         if s.is_ascii() {
-            for &b in s.as_bytes() {
-                if x >= limit {
-                    break;
-                }
-                self.put_ascii(x, y, b, style);
-                x += 1;
-            }
-            return x;
+            return self.put_bytes(x, y, limit, s.as_bytes(), style);
         }
         for g in clusters(s) {
             let g = crate::text::bounded_cluster(g);
@@ -283,7 +287,7 @@ impl Buffer {
             if w == 0 {
                 continue;
             }
-            if x.saturating_add(w) > limit {
+            if w > limit.saturating_sub(x) {
                 break;
             }
             x = self.put_cluster(x, y, limit, &g, w, style);
@@ -291,18 +295,13 @@ impl Buffer {
         x
     }
 
-    /// Writes `count` spaces at `(x, y)` clipped to `max_x` using slice fill after clearing edge overlaps.
+    /// Writes `count` spaces at `(x, y)` clipped to `max_x`.
     pub fn put_spaces(&mut self, x: u16, y: u16, max_x: u16, count: usize, style: Style) -> u16 {
-        let limit = max_x.min(self.area.width);
-        if y >= self.area.height || x >= limit || count == 0 {
-            return x;
+        let cells = self.span(x, y, max_x, count);
+        for cell in &mut *cells {
+            *cell = Cell { sym: Sym::SPACE, fg: style.fg, width: 1, modifier: style.modifier, skip: false };
         }
-        let n = usize::from(limit - x).min(count);
-        self.clear_overlap(x, y, n as u16);
-        let start = self.idx(x, y);
-        let cell = Cell { sym: Sym::SPACE, fg: style.fg, width: 1, modifier: style.modifier, skip: false };
-        self.cells[start..start + n].fill(cell);
-        x + n as u16
+        x + cells.len() as u16
     }
 
     /// Writes a right-aligned 1-based line number followed by a space without allocating.
@@ -320,12 +319,8 @@ impl Buffer {
                 break;
             }
         }
-        let width = digits + 1;
-        let start = 24usize.saturating_sub(width).min(pos);
-        let slice = &tmp[start..24];
-        // SAFETY: `tmp` contains only ASCII spaces and digits.
-        let s = unsafe { std::str::from_utf8_unchecked(slice) };
-        self.put_str(x, y, max_x, s, style)
+        let start = 23usize.saturating_sub(digits).min(pos);
+        self.put_bytes(x, y, max_x, &tmp[start..], style)
     }
 
     /// Fills row `y` across `x0..x1` with spaces in `style`.
@@ -345,17 +340,11 @@ impl Buffer {
     }
 }
 
+#[cfg(test)]
 impl Index<(u16, u16)> for Buffer {
     type Output = Cell;
     fn index(&self, (x, y): (u16, u16)) -> &Cell {
-        &self.cells[self.idx(x, y)]
-    }
-}
-
-impl IndexMut<(u16, u16)> for Buffer {
-    fn index_mut(&mut self, (x, y): (u16, u16)) -> &mut Cell {
-        let i = self.idx(x, y);
-        &mut self.cells[i]
+        &self.cells[usize::from(y) * usize::from(self.area.width) + usize::from(x)]
     }
 }
 
@@ -384,7 +373,7 @@ pub struct LiveBackend {
     last_title: String,
     last_cwd: std::path::PathBuf,
     host: String,
-    /// The terminal size, read at the start and again only on a resize (O05), so a frame makes no `ioctl`.
+    /// The terminal size, read at the start and again only on a resize, so a frame makes no `ioctl`.
     size: (u16, u16),
     /// The display modes go out before the next frame: after the start, and after a continue.
     show_due: bool,
@@ -504,20 +493,24 @@ impl LiveBackend {
 
         for y in 0..h {
             let row_off = usize::from(y) * usize::from(w);
-            let mut end_x = w;
-            let mut erase_tail = false;
+            // The previous frame may have been wider. Clear any old tail even on a now-empty row.
+            let width = self.curr.written[usize::from(y)].max(self.prev.written[usize::from(y)]);
+            let mut end_x = width;
+            let mut dirty = 0;
             if !self.full_repaint {
-                while end_x > 0 && self.curr.cells[row_off + usize::from(end_x - 1)] == Cell::EMPTY {
-                    end_x -= 1;
-                }
-                if end_x < w {
-                    let dirty_tail =
-                        (end_x..w).filter(|&x| self.prev.cells[row_off + usize::from(x)] != Cell::EMPTY).count();
-                    if dirty_tail >= 4 {
-                        erase_tail = true;
-                    } else if dirty_tail > 0 {
-                        end_x = w;
+                while end_x > 0 {
+                    let i = row_off + usize::from(end_x - 1);
+                    if self.curr.cells[i] != Cell::EMPTY {
+                        break;
                     }
+                    end_x -= 1;
+                    // Four dirty cells pay for erasing the tail. Beyond that, only its start matters.
+                    if dirty < 4 && self.prev.cells[i] != Cell::EMPTY {
+                        dirty += 1;
+                    }
+                }
+                if (1..4).contains(&dirty) {
+                    end_x = width;
                 }
             }
             for x in 0..end_x {
@@ -547,7 +540,7 @@ impl LiveBackend {
                 cx =
                     if cell.width == 1 && cell.sym.as_str().len() == 1 { Some((x.saturating_add(1), y)) } else { None };
             }
-            if erase_tail {
+            if dirty >= 4 {
                 if cx != Some((end_x, y)) {
                     push_cup(&mut self.out, end_x, y);
                 }
@@ -594,7 +587,7 @@ fn push_u16(out: &mut Vec<u8>, mut n: u16) {
             break;
         }
     }
-    out.extend_from_slice(&buf[i..]);
+    out.extend_from_slice(crate::text::slice_from(&buf, i));
 }
 
 #[inline]
@@ -696,7 +689,7 @@ fn local_hostname() -> String {
     // SAFETY: `buf` is valid writable storage of length `buf.len()`.
     if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
         let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+        if let Ok(s) = std::str::from_utf8(crate::text::slice_to(&buf, len)) {
             return s.to_string();
         }
     }
@@ -787,7 +780,7 @@ pub fn owner() -> Option<bool> {
 
 /// Screen bytes outside a frame, such as an OSC 52 copy. The write gives up after `SEND_LIMIT` or at a signal.
 pub fn send(bytes: &[u8]) -> io::Result<()> {
-    terminal::screen(Some(Instant::now() + SEND_LIMIT), crate::input::interrupting, false)?.write(bytes)
+    terminal::screen(Some(crate::slow::deadline(SEND_LIMIT)), crate::input::interrupting, false)?.write(bytes)
 }
 
 /// For the panic hook: no screen bytes go out after this, raw mode does not come back, and a frame write that waits
@@ -814,7 +807,7 @@ pub fn leave() -> io::Result<()> {
 fn hide() -> io::Result<()> {
     let Ok(fd) = terminal::fd() else { return Ok(()) };
     let failed = |e: io::Error| io::Error::new(e.kind(), format!("the terminal did not take the display cleanup: {e}"));
-    let mut out = terminal::cleanup(Instant::now() + HIDE_LIMIT).map_err(failed)?;
+    let mut out = terminal::cleanup(crate::slow::deadline(HIDE_LIMIT)).map_err(failed)?;
     if !terminal::foreground(fd).unwrap_or(false) {
         if out.modes.shown || out.modes.titled || out.modes.kitty_kbd || terminal::cut_owed() {
             return Err(io::Error::other("another job owns the terminal, so frn did not undo its display modes"));
@@ -888,11 +881,11 @@ impl Terminal<TestBackend> {
 }
 
 #[cfg(test)]
-mod put_spaces_tests {
+mod buffer_tests {
     use super::*;
 
     #[test]
-    fn put_spaces_slice_fill_clears_left_and_right_wide_overlaps() {
+    fn put_spaces_clears_left_and_right_wide_overlaps() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 10, 1));
         let fg_col = Color::Rgb(10, 200, 30);
         let st = Style::new().fg(fg_col);
@@ -910,5 +903,61 @@ mod put_spaces_tests {
         assert_eq!(buf[(5, 0)], Cell::EMPTY, "trailing continuation of right-overlapped wide glyph cleared");
         assert_eq!(buf[(6, 0)].symbol(), "试");
         assert!(buf[(7, 0)].skip);
+    }
+
+    #[test]
+    fn clipped_ascii_runs_match_individual_writes_over_wide_cells() {
+        let style = Style::new().fg(Color::Rgb(10, 200, 30));
+        let ascii: String = (0..=127u8).map(char::from).collect();
+        for x in 0..=11 {
+            for limit in 0..=12 {
+                let mut run = Buffer::empty(Rect::new(0, 0, 10, 2));
+                let mut single = Buffer::empty(run.area);
+                for piece in ascii.as_bytes().chunks(9) {
+                    for buf in [&mut run, &mut single] {
+                        buf.put_str(0, 0, 10, "中文测试中", Style::default());
+                    }
+                    let mut at = x;
+                    for &b in piece {
+                        if at >= limit.min(10) {
+                            break;
+                        }
+                        single.put_ascii(at, 0, b, style);
+                        at += 1;
+                    }
+                    assert_eq!(run.put_str(x, 0, limit, std::str::from_utf8(piece).unwrap(), style), at);
+                    assert_eq!(run.cells, single.cells);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_a_frame_includes_gaps_and_the_last_wide_glyph_after_a_shorter_write() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 3));
+        let style = Style::new().fg(Color::Ansi(1));
+        buf.put_str(10, 2, 12, "界", style);
+        buf.put_line_num(0, 2, 12, 3, 1, style);
+        buf.put_spaces(6, 0, 12, 4, style);
+        buf.reset();
+        assert!(buf.cells.iter().all(|c| *c == Cell::EMPTY));
+        buf.put_ascii(11, 2, b'x', style);
+        buf.resize(Rect::new(0, 0, 2, 3));
+        buf.reset();
+        assert!(buf.cells.iter().all(|c| *c == Cell::EMPTY));
+    }
+
+    #[test]
+    fn a_wide_glyph_cannot_wrap_the_column_counter() {
+        let max = u16::MAX;
+        let mut buf = Buffer::empty(Rect::new(0, 0, max, 2));
+        let style = Style::new();
+        assert_eq!(buf.put_cluster(max, 0, max, "x", 1, style), max);
+        assert_eq!(buf.put_cluster(max - 1, 0, max, "界", 2, style), max - 1);
+        assert_eq!(buf.put_str(max - 1, 0, max, "界", style), max - 1);
+        assert_eq!(buf[(max - 1, 0)], Cell::EMPTY);
+        assert_eq!(buf[(0, 1)], Cell::EMPTY);
+        assert_eq!(buf.put_str(max - 2, 0, max, "界", style), max);
+        assert!(buf[(max - 1, 0)].skip);
     }
 }

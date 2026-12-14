@@ -373,7 +373,7 @@ impl App {
             self.view_gen.fetch_add(1, Ordering::Relaxed);
         }
         self.opens += 1;
-        let (n, end) = (self.opens, Instant::now() + fast_cutoff);
+        let (n, end) = (self.opens, crate::slow::deadline(fast_cutoff));
         let mut limit = MAX_BYTES;
         let mut strict_guard = None;
         let (bound_root, bound_ver, bound_is_root, bound) = if let Some((rel, pin, g, v, same_doc)) = strict {

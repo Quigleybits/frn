@@ -52,7 +52,7 @@ pub(crate) fn fits(now: &Disk, stable: bool, exp: &Disk) -> bool {
     stable && now.0 == exp.0 && now.1 == exp.1 && exp.2.is_none_or(|id| now.2 == Some(id))
 }
 
-/// The look of `path` that a save would make, with no write: the `Disk` and `stable` (C9 T15).
+/// Read the same disk state and stability flag as a save without writing.
 #[cfg(test)]
 pub fn look_at(path: &Path) -> (Disk, bool) {
     let target = real(path).unwrap();
@@ -73,7 +73,7 @@ pub(super) fn full_name(target: &Path) -> PathBuf {
     fs::canonicalize(dir).map_or_else(|_| target.to_path_buf(), |d| d.join(target.file_name().unwrap_or_default()))
 }
 
-/// A save error whose text says where the saved text is, so `saved` shows it with no `cannot save` prefix (C9 M9).
+/// A save error that names the location of the text. `saved` shows it without a `cannot save` prefix.
 pub(super) struct Unverified(String);
 
 impl std::fmt::Debug for Unverified {
@@ -112,7 +112,7 @@ impl std::fmt::Display for LinkNeedsConfirm {
 
 impl std::error::Error for LinkNeedsConfirm {}
 
-// True when a test makes the save of a file see a file system with no exchange (C9 T9).
+// True when a test simulates a filesystem without atomic exchange.
 #[cfg(test)]
 use crate::tests::swap_off;
 
@@ -292,9 +292,9 @@ impl Stage {
 /// owner, group, or extended attributes frn cannot give the new file, gets the text written in place instead, as vim
 /// does, and the temporary file stays until that write is done.
 ///
-/// Every check goes through one handle of the folder, opened before the checks, so a folder that becomes a link during
-/// the save gets no text. At the end, the document path must open the new file, else the error says where the
-/// text is. frn does not defend the folders and links on the document path during the save (C9 L7).
+/// Use one open folder handle throughout the save. Another program can replace part of the document path
+/// with a link, but the write stays in the original folder. If the document path no longer opens the saved file,
+/// report where the text was written.
 ///
 /// A write in place has no order that is safe to cut: a cut between the write and the truncate leaves the new text with
 /// the tail of the old. So it counts in `gate` from its first write to its truncate, and starts only while the gate is
@@ -550,7 +550,7 @@ fn write_file_in_inner(
         // `left` is what stays in the stage.
         let (mut note, mut left) = (None, None);
         let whole = MAX_BYTES.max(now.stamp.map_or(0, |s| s.1));
-        let held = target.with_file_name(&stage.name);
+        let held = || target.with_file_name(&stage.name);
         if now.id.is_some() {
             // one exchange, so the old entry stays in the stage until the check after it.
             let swap_disabled = swap_off(&target);
@@ -558,7 +558,7 @@ fn write_file_in_inner(
             crate::tests::wait_if_held(&target.with_file_name(".frn-commit"));
             check_boundary(replaced_boundary)?;
             let swapped = match swap_disabled {
-                true => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+                true => Err(crate::fsio::os_err(libc::EINVAL)),
                 false => stage.swap(&place, leaf, libc::RENAME_EXCHANGE),
             };
             match swapped {
@@ -584,15 +584,15 @@ fn write_file_in_inner(
             let changed =
                 if same { after.hash.is_some() && now.hash.is_some() } else { after.stable || after.id.is_some() };
             note = if clean {
-                // E11: the new text is in place, and the old file stays in the stage.
+                // If cleanup fails, the new text is in place and the old file remains in the stage.
                 unlink_at(staged, tmp, 0).err().map(|e| {
                     left = Some(after);
-                    let old = held.join(tmp);
+                    let old = held().join(tmp);
                     (format!("{shown} saved, but frn did not remove the old file {}: {e}", old.display()), false)
                 })
             } else {
-                // E12, E13: a rename with no replace never takes the name of an older copy. Re-verify containment
-                // immediately before each recovery rename; abort and keep the temp file if verification fails.
+                // Never replace an older copy. Check containment again before each recovery rename.
+                // If verification fails, stop and keep the temporary file.
                 let mut copy = None;
                 for n in 1..=9 {
                     if check_boundary(replaced_boundary).is_err() {
@@ -644,7 +644,7 @@ fn write_file_in_inner(
             && stage.owned
             && let Err(e) = stage.remove(&place)
         {
-            also(format!("temporary folder {} stays: {e}", held.display()));
+            also(format!("temporary folder {} stays: {e}", held().display()));
             left = Some(Look { stable: true, ..Look::default() });
         }
         // one fsync of the folder makes the new name, the removal and the copy name durable.
@@ -662,20 +662,20 @@ fn write_file_in_inner(
             let copy = note.filter(|_| left.id.is_none()).map_or(String::new(), |(text, _)| format!(". {text}"));
             return Err(io::Error::other(Unverified(format!(
                 "{shown} has the new text, but frn cannot confirm its temporary folder {}, which can hold the old file{copy}",
-                held.display()
+                held().display()
             ))));
         }
         confirm(mine, key, note)
     })();
-    // Before the commit, frn removes its temporary file on every exit, except after an in-place write that started:
-    // that file can hold the only copy of the text, so the error names it. After the commit, S6 decides.
+    // Before a rename, clean up unless an in-place write failed partway through. In that case the temporary
+    // file may hold the only complete copy, so keep it and tell the user where to find it.
     if !moved && (result.is_ok() || !keep) {
         if published.is_some() && id_at(staged, tmp) == published {
             let _ = unlink_at(staged, tmp, 0);
         }
         let _ = stage.remove(&place);
     } else if !moved {
-        // The folder of the handle, as in S8, because the folder can move during the write.
+        // Use the handle to locate the folder in case it moved during the write.
         let folder = fs::read_link(fd_path(&place)).unwrap_or_else(|_| dir.to_path_buf());
         let kept = folder.join(&stage.name).join(tmp);
         let copy = match stage.holds(&place, published) {
@@ -725,15 +725,15 @@ impl App {
         let Some(doc) = &self.doc else { return };
         // Ask confirmation before saving through a leaf or parent symlink resolving outside the folder boundary
         // including on forced `Overwrite` saves unless this exact target was already confirmed.
+        let approved = doc.link_confirmed.as_ref().filter(|(p, _)| *p == doc.path).map(|(_, t)| t);
         if let Some(target) = &doc.out_link
-            && doc.link_confirmed.as_ref() != Some(&(doc.path.clone(), target.clone()))
+            && approved != Some(target)
         {
             let (doc_path, target) = (doc.path.clone(), target.clone());
             return self.set_prompt(Prompt::LinkSave(then, doc_path, target, force));
         }
         let gen_key = (doc.buf.buf_id, doc.buf.edit_gen);
-        let approved = doc.link_confirmed.as_ref().filter(|(p, _)| *p == doc.path).map(|(_, t)| t.clone());
-        let link_guard = (doc.boundary_pin.clone(), approved, doc.boundary_ver);
+        let link_guard = (doc.boundary_pin.clone(), approved.cloned(), doc.boundary_ver);
         let save = (doc.path.clone(), doc.buf.text(), doc.disk, force, then, doc.open, gen_key, link_guard);
         let Some(waiting) = &mut self.saving else { return self.write(save, true) };
         // A save takes the place of the last save that waits if both are plain saves of one open, so a held Ctrl-S
@@ -757,7 +757,6 @@ impl App {
     pub(super) fn write(&mut self, (path, text, disk, force, then, open, gen_key, link_guard): Save, wait: bool) {
         self.saving.get_or_insert_default();
         let key = path.clone();
-        let lost = Lost::Save(path.clone(), open);
         let gate = Arc::clone(&self.in_place);
         let save_ver = link_guard.2;
         let job = move || -> Done {
@@ -770,17 +769,14 @@ impl App {
                 app.saved(path, text, then, open, gen_key, save_ver, got, replaced_boundary);
             })
         };
-        if wait {
-            self.act(&key, lost, Box::new(job))
-        } else {
-            self.acts.push((Self::start(&key, Box::new(job)), lost))
-        }
+        let rx = Self::start(&key, Box::new(job));
+        let lost = Lost::Save(key, open);
+        if wait { self.act_rx(rx, lost) } else { self.acts.push((rx, lost)) }
     }
 
     /// The end of a save. The file counts as saved only when the text did not change after the key. The prompt and
     /// `then` go only to the open of the file that the key saved. A save with a note runs no `then` and drops the
-    /// waiting saves of the file, so the note stays on the screen. After a save error the buffer is unsaved
-    ///.
+    /// waiting saves of the file, so the note stays on the screen. After a save error the buffer is unsaved.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub(super) fn saved(
@@ -794,7 +790,6 @@ impl App {
         got: io::Result<Wrote>,
         replaced_boundary: bool,
     ) {
-        let name = crate::fsio::leaf_text(&path);
         let same_doc_boundary =
             self.doc.as_ref().is_some_and(|d| d.path == path && d.open == open && d.boundary_ver == save_ver);
         if replaced_boundary {
@@ -837,11 +832,16 @@ impl App {
                 None => self.bad_s(format!("{} changed on the disk, so it is not saved", self.rel(&path))),
             },
             Ok(Ok((disk, note, key, at))) => {
-                match note {
-                    // A waiting save would replace the note.
-                    Some(_) => self.saving.iter_mut().for_each(|w| w.retain(|s| s.0 != path)),
-                    // A save of the file that waits expects the disk that this save leaves.
-                    None => self.saving.iter_mut().flatten().filter(|s| s.0 == path).for_each(|s| s.2 = disk),
+                if let Some(waiting) = &mut self.saving {
+                    if note.is_some() {
+                        // A waiting save would replace the note.
+                        waiting.retain(|s| s.0 != path);
+                    } else {
+                        // A queued save expects the disk that this save leaves.
+                        for save in waiting.iter_mut().filter(|s| s.0 == path) {
+                            save.2 = disk;
+                        }
+                    }
                 }
                 // An overwrite prompt of an older save is out of date now. Its quit or open goes
                 // on through the checks of this save.
@@ -852,13 +852,20 @@ impl App {
                 if let Some(doc) = doc {
                     // An edit or auto-reload after the key keeps the file unsaved unless text still matches.
                     // Checking `(buf_id, edit_gen)` avoids rebuilding the full text in the common unedited case.
-                    if (doc.buf.buf_id == buf_id && doc.buf.edit_gen == edit_gen) || doc.buf.text() == text {
+                    if (doc.buf.buf_id == buf_id && doc.buf.edit_gen == edit_gen) || doc.buf.matches_text(&text) {
                         doc.buf.mark_saved()
                     } else {
                         doc.buf.saved = usize::MAX
                     }
                     // The row at the open path and the row of the file that the save replaced.
                     self.tree.saved(&path, &at, doc.key.zip(key));
+                    // A mark on the file that this save replaced takes its new key too, so Ctrl-V still moves it.
+                    if let (Some((was, now)), Some((p, Some(ids)))) = (doc.key.zip(key), &mut self.cut)
+                        && ids.1 == was
+                        && (*p == path || *p == at)
+                    {
+                        ids.1 = now;
+                    }
                     (doc.disk, doc.seen, doc.changed, doc.save_failed, doc.key) = (disk, disk.0, false, false, key);
                     // A check that started before this save does not reload after it.
                     doc.saves += 1;
@@ -866,7 +873,10 @@ impl App {
                 self.msg = Some(match &note {
                     Some((note, _)) => (note.clone(), Tone::Bad),
                     // The notice names the file first, as the delete and copy notices do.
-                    None => (format!("{name} saved"), Tone::Named(name.chars().count())),
+                    None => {
+                        let name = crate::fsio::leaf_text(&path);
+                        (format!("{name} saved"), Tone::Named(name.chars().count()))
+                    }
                 });
                 // An edit after the key asks again before frn quits or opens another file.
                 match then {
@@ -880,12 +890,11 @@ impl App {
             }
             Err(e) => {
                 if let Some(need) = e.get_ref().and_then(|r| r.downcast_ref::<LinkNeedsConfirm>()) {
-                    let (target, force) = (need.target.clone(), need.force.clone());
-                    self.saving.iter_mut().for_each(|w| {
-                        w.retain(|s| !(s.0 == path && s.5 == open && (s.7.2 == save_ver || replaced_boundary)))
-                    });
+                    if let Some(waiting) = &mut self.saving {
+                        waiting.retain(|s| !(s.0 == path && s.5 == open && (s.7.2 == save_ver || replaced_boundary)));
+                    }
                     self.quitting = false;
-                    if let Some(doc) = self.doc.as_mut().filter(|d| d.path == path && d.open == open) {
+                    if let Some(doc) = doc {
                         if !same_doc_boundary {
                             doc.buf.saved = usize::MAX;
                             doc.save_failed = true;
@@ -894,6 +903,7 @@ impl App {
                                 self.rel(&path)
                             ));
                         } else {
+                            let (target, force) = (need.target.clone(), need.force.clone());
                             doc.real_target = Some(target.clone());
                             doc.kernel_outside = true;
                             doc.out_link = Some(target.clone());

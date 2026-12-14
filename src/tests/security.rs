@@ -855,7 +855,7 @@ fn clip_cmd_size_cap_xattr_and_temp_retry() {
         let want = [("PATH", "/usr/bin:/bin"), ("HOME", "/home/u")].map(|(k, v)| (k.as_ref(), Some(v.as_ref())));
         assert_eq!(envs, want, "an unset PATH gives the default");
 
-        // 2. wl-copy byte cap matches preview::MAX_BYTES and CopyStatus carries the applicable limit string (NIT #1).
+        // 2. The `wl-copy` byte cap matches `preview::MAX_BYTES`, and `CopyStatus` carries the limit message.
         assert!(!crate::clip::wl_copy_too_large(preview::MAX_BYTES as usize));
         assert!(crate::clip::wl_copy_too_large(preview::MAX_BYTES as usize + 1));
         assert_eq!(
@@ -1026,7 +1026,7 @@ fn duplicate_write_cwd_cpr_drop_and_frn_cd() {
         assert!(err.contains("duplicate --write-cwd"), "expected duplicate --write-cwd rejection for {dup:?}: {err}");
     }
 
-    // 2. VtParser drops CPRs AND malformed F3 modifier fields (NIT #2) while decoding valid modified/SS3 F3.
+    // 2. VtParser drops CPRs and malformed F3 modifiers while decoding valid modified and SS3 forms of F3.
     let mut parser = crate::input::VtParser::new(1024);
     let now = Instant::now();
     for bad in [
@@ -1665,7 +1665,7 @@ fn dir_listing_cap_and_note_row() {
     let screen: String = (0..14).map(|y| screen_row(&term, y)).collect::<Vec<_>>().join("\n");
     assert!(screen.contains("capped: more entries not listed"), "note row missing from UI:\n{screen}");
 
-    // Clicking nested folder's cap note + pressing Ctrl-N or any tree action does nothing safely (NIT #3).
+    // Ctrl-N and other tree actions have no effect on a nested folder's limit notice.
     #[cfg(feature = "extras")]
     {
         let note_y = 1 + (note_idx - app.tree.top) as u16;
@@ -1947,7 +1947,7 @@ fn human_u64_exact_parity_and_edges() {
 
 #[test]
 fn ux_polish_indent_copy_find_and_hints() {
-    // U2: empty initial status row shows dim starter hint on a folder selection.
+    // Empty initial status row shows dim starter hint on a folder selection.
     let root = fs::canonicalize(fixture("ux-polish-set")).unwrap();
     let mut app = App::new(root.clone());
     assert!(until(&mut app, |a| !a.busy()));
@@ -1955,7 +1955,7 @@ fn ux_polish_indent_copy_find_and_hints() {
     let bottom = screen_row(&t, 9);
     assert!(bottom.contains("F1 keys · Ctrl-S save · Ctrl-Q quit"), "U2 starter hint missing: {bottom:?}");
 
-    // U8: responsive default tree width min(30, cols * 2 / 5) until divider dragged.
+    // Responsive default tree width min(30, cols * 2 / 5) until divider dragged.
     app.size = (50, 20);
     assert_eq!(app.tree_w(), 20, "U8 narrow terminal uses 2/5 width");
     app.size = (80, 20);
@@ -1986,7 +1986,7 @@ fn ux_polish_indent_copy_find_and_hints() {
         assert_eq!(app.tree_w(), 22, "U8 custom dragged width stays locked after resize");
     }
 
-    // U3: in-place rename reports `<old> renamed to <new>` in Tone::Named.
+    // In-place rename reports `<old> renamed to <new>` in Tone::Named.
     pick(&mut app, "z.toml");
     press(&mut app, KeyCode::F(2));
     press(&mut app, KeyCode::Home);
@@ -1995,7 +1995,7 @@ fn ux_polish_indent_copy_find_and_hints() {
     assert!(until(&mut app, |a| !a.busy()));
     assert_eq!(app.msg, Some(("z.toml renamed to my_z.toml".into(), Tone::Named(6))), "U3 rename notice");
 
-    // U4 + U7: Enter preserves leading spaces/tabs as one undoable edit; Ctrl-Shift-Z redoes.
+    // Enter preserves leading spaces/tabs as one undoable edit. Ctrl-Shift-Z redoes.
     fs::write(root.join("indent.rs"), "    let a = 1;\n\tlet b = 2;\n").unwrap();
     app.tree.refresh();
     assert!(until(&mut app, |a| !a.busy()));
@@ -2018,7 +2018,7 @@ fn ux_polish_indent_copy_find_and_hints() {
     app.paste("raw\nline");
     assert_eq!(app.doc.as_ref().unwrap().buf.lines[4], "line", "U4 paste untouched");
 
-    // U1: failed save leaves lasting red `not saved` span even after next keypress clears `app.msg`,
+    // Failed save leaves lasting red `not saved` span even after next keypress clears `app.msg`,
     // and clears once a subsequent save succeeds.
     use std::os::unix::fs::PermissionsExt;
     let ro_dir = root.join("ro");
@@ -2048,14 +2048,14 @@ fn ux_polish_indent_copy_find_and_hints() {
     let t_ok = draw_at(&mut app_ro, 120, 10);
     assert!(!screen_row(&t_ok, 9).contains("not saved"));
 
-    // U5: EXDEV error maps to plain English without raw os error 18.
+    // EXDEV error maps to plain English without raw os error 18.
     let exdev = crate::trash::format_move_err(std::io::Error::from_raw_os_error(libc::EXDEV));
     assert!(
         exdev.to_string().contains("across file systems") && !exdev.to_string().contains("os error 18"),
         "U5 plain-English EXDEV: {exdev}"
     );
 
-    // U6: all four read-only preview notes include `· Alt-O: external` when `desktop` is enabled.
+    // All four read-only preview notes include `· Alt-O: external` when `desktop` is enabled.
     fs::write(root.join("longline.txt"), "x".repeat(70_000)).unwrap();
     let expected = if cfg!(feature = "desktop") { "· Alt-O: external" } else { "longer than 64 KB" };
     assert!(matches!(
@@ -2185,22 +2185,27 @@ fn read_at_and_reload_fail_closed_on_replaced_and_unchecked() {
 }
 
 #[test]
-fn tree_compaction_never_follows_directory_symlink() {
-    let base = fs::canonicalize(fixture("compact-no-symlink")).unwrap();
+fn tree_rows_never_follow_a_directory_symlink_that_was_not_opened() {
+    let base = fs::canonicalize(fixture("tree-no-symlink")).unwrap();
     let root = base.join("root");
     let outside = base.join("outside");
     fs::create_dir_all(outside.join("secret_external_child")).unwrap();
     fs::create_dir_all(root.join("real_a/real_b")).unwrap();
-    fs::create_dir_all(root.join("chain_dir")).unwrap();
+    fs::create_dir_all(root.join("link_dir")).unwrap();
     std::os::unix::fs::symlink(&outside, root.join("ext_link")).unwrap();
-    std::os::unix::fs::symlink(&outside, root.join("chain_dir/nested_link")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("link_dir/nested_link")).unwrap();
 
     let mut app = App::new(root.clone());
     assert!(until(&mut app, |a| !a.tree.busy()));
+    assert_eq!(names(&app.tree), ["ext_link", "link_dir", "real_a"], "each folder and link has its own row");
+    // Open the plain folders down to the nested link: each shows on its own row, and no link is followed.
+    for dir in [root.join("real_a"), root.join("link_dir")] {
+        let i = app.tree.row_index(&dir).unwrap();
+        app.tree.open(i);
+        assert!(until(&mut app, |a| !a.tree.busy()));
+    }
     let listed = names(&app.tree);
-    assert!(listed.contains(&"ext_link"), "symlink row itself is listed: {listed:?}");
-    assert!(listed.contains(&"real_a/real_b"), "normal non-symlink chain still compacts: {listed:?}");
-    assert!(listed.contains(&"chain_dir"), "chain stops before nested symlink: {listed:?}");
+    assert_eq!(listed, ["ext_link", "link_dir", "nested_link", "real_a", "real_b"], "{listed:?}");
     assert!(
         !listed.iter().any(|n| n.contains("secret_external_child")),
         "external target child name must NEVER leak into tree rows: {listed:?}"

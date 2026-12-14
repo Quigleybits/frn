@@ -353,7 +353,7 @@ pub(crate) fn beneath(root: &RootPin, obj: &fs::File) -> Beneath {
         #[cfg(not(test))]
         let injected: Option<i32> = None;
         match injected {
-            Some(code) => Err(io::Error::from_raw_os_error(code)),
+            Some(code) => Err(crate::fsio::os_err(code)),
             None => openat2_raw(
                 libc::AT_FDCWD,
                 &c_root,

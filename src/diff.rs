@@ -6,6 +6,8 @@ pub const BYTES: usize = 2 << 20;
 pub const RECORDS: usize = 20_000;
 /// The most edits that Myers looks for. More marks both middles as one replacement.
 const EDITS: usize = 512;
+// The trace stores a record position plus at most one advance per edit.
+const _: () = assert!(RECORDS + EDITS <= u16::MAX as usize);
 /// The most frontier and match steps of Myers. More gives no result.
 const STEPS: usize = 2_000_000;
 
@@ -15,11 +17,16 @@ pub struct Hunks {
     pub stops: Vec<usize>,
 }
 
-/// True when `text` is UTF-8 with no NUL within the caps, checked before any record table is made.
-fn fits(text: &[u8]) -> bool {
-    let records =
-        text.iter().filter(|&&b| b == b'\n').count() + usize::from(!text.ends_with(b"\n") && !text.is_empty());
-    text.len() <= BYTES && records <= RECORDS && std::str::from_utf8(text).is_ok() && !text.contains(&0)
+/// Check both caps and the text before allocating any record tables.
+fn checked(text: &[u8]) -> Option<(&str, usize)> {
+    if text.len() > BYTES {
+        return None;
+    }
+    let count = crate::simd::newlines(text) + usize::from(!text.ends_with(b"\n") && !text.is_empty());
+    if count > RECORDS || crate::simd::find_byte(text, 0).is_some() {
+        return None;
+    }
+    Some((std::str::from_utf8(text).ok()?, count))
 }
 
 /// The records of a hunk: old start and end, new start and end.
@@ -29,34 +36,31 @@ pub type Row = (char, Option<usize>, Option<usize>, String);
 
 /// The hunks of `new` against `old`. None when a side passes a cap, Myers passes its step cap, or `cancel` holds.
 pub fn hunks(old: &[u8], new: &[u8], cancel: &dyn Fn() -> bool) -> Option<Hunks> {
-    align(old, new, cancel, None)
+    let changes = align(old, new, cancel)?;
+    // A pure deletion anchors at the next line, the last line at the end, or row 0 when empty.
+    let last = changes.new.len().saturating_sub(1);
+    let mut stops: Vec<_> = changes.edits.into_iter().map(|(_, _, start, _)| start.min(last)).collect();
+    stops.dedup();
+    Some(Hunks { stops })
 }
 
-/// The record ranges of the hunks of `rows`, in order.
-#[cfg(feature = "git-write")]
-pub fn edits(old: &[u8], new: &[u8]) -> Option<Vec<Edit>> {
-    let mut edits = Vec::new();
-    align(old, new, &|| false, Some(&mut edits)).map(|_| edits)
+/// Each edit indexes the same two record tables for alignment, display and staging.
+#[derive(Default)]
+pub struct Changes<'a> {
+    pub old: Vec<&'a str>,
+    pub new: Vec<&'a str>,
+    pub edits: Vec<Edit>,
 }
 
 /// The Alt-D rows of `new` against `old`: a header and the changed records of each hunk, with one context
 /// record before and after it where there is one. A record between two hunks goes to the earlier one.
 pub fn rows(old: &[u8], new: &[u8], cancel: &dyn Fn() -> bool) -> Option<Vec<Row>> {
-    let mut edits = Vec::new();
-    align(old, new, cancel, Some(&mut edits))?;
-    if edits.is_empty() {
-        return Some(Vec::new());
-    }
-    let (a, b): (Vec<_>, Vec<_>) =
-        (old.split_inclusive(|&b| b == b'\n').collect(), new.split_inclusive(|&b| b == b'\n').collect());
-    let text = |r: &[u8]| {
-        let s = r.strip_suffix(b"\n").map_or(r, |r| r.strip_suffix(b"\r").unwrap_or(r));
-        std::str::from_utf8(s).unwrap_or_default().to_owned()
-    };
+    let Changes { old: a, new: b, edits } = align(old, new, cancel)?;
+    let text = |r: &str| r.strip_suffix('\n').map_or(r, |r| r.strip_suffix('\r').unwrap_or(r)).to_owned();
     let mut rows = Vec::new();
     for (k, &(a0, a1, b0, b1)) in edits.iter().enumerate() {
         let pre = usize::from(a0 > 0 && (k == 0 || edits[k - 1].1 + 1 < a0));
-        let post = usize::from(a1 < a.len() && !old.is_empty());
+        let post = usize::from(a1 < a.len());
         // A range with no records starts at the record before it, as in `git diff`.
         let (oc, nc) = (a1 - a0 + pre + post, b1 - b0 + pre + post);
         let head = format!("@ -{},{oc} +{},{nc} @@", a0 - pre + usize::from(oc > 0), b0 - pre + usize::from(nc > 0));
@@ -77,65 +81,108 @@ pub fn rows(old: &[u8], new: &[u8], cancel: &dyn Fn() -> bool) -> Option<Vec<Row
     Some(rows)
 }
 
-fn align(old: &[u8], new: &[u8], cancel: &dyn Fn() -> bool, mut edits: Option<&mut Vec<Edit>>) -> Option<Hunks> {
-    let same = old == new;
-    if !fits(old) || (!same && !fits(new)) || cancel() {
+/// Retain terminators for exact comparisons and the missing-final-newline marker in patches.
+fn records((text, count): (&str, usize)) -> Vec<&str> {
+    let mut lines = Vec::with_capacity(count);
+    let mut rest = text;
+    while let Some(i) = crate::simd::find_byte(rest.as_bytes(), b'\n') {
+        let (line, tail) = rest.split_at(i + 1);
+        lines.push(line);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        lines.push(rest);
+    }
+    lines
+}
+
+pub fn align<'a>(old: &'a [u8], new: &'a [u8], cancel: &dyn Fn() -> bool) -> Option<Changes<'a>> {
+    let a = checked(old)?;
+    // A mode-only change can borrow the same blob for both slices.
+    if std::ptr::eq(old, new) || old == new {
+        return (!cancel()).then(Changes::default);
+    }
+    let b = checked(new)?;
+    if cancel() {
         return None;
     }
-    if same {
-        return Some(Hunks::default());
-    }
-    let ra: Vec<&[u8]> = old.split_inclusive(|&b| b == b'\n').collect();
-    let rb: Vec<&[u8]> = new.split_inclusive(|&b| b == b'\n').collect();
-    let p = ra.iter().zip(&rb).take_while(|(x, y)| x == y).count();
+    let (old, new) = (records(a), records(b));
+    let edits = edits(&old, &new, cancel)?;
+    Some(Changes { old, new, edits })
+}
+
+fn edits(ra: &[&str], rb: &[&str], cancel: &dyn Fn() -> bool) -> Option<Vec<Edit>> {
+    let p = ra.iter().zip(rb).take_while(|(x, y)| x == y).count();
     let s = ra[p..].iter().rev().zip(rb[p..].iter().rev()).take_while(|(x, y)| x == y).count();
     let (ma, mb) = (&ra[p..ra.len() - s], &rb[p..rb.len() - s]);
-    let mut ids: HashMap<&[u8], u32> = HashMap::new();
-    let mut id = |record| -> u32 {
-        let next = ids.len() as u32;
-        *ids.entry(record).or_insert(next)
-    };
-    let (mut a, mut b) = (Vec::with_capacity(ma.len()), Vec::with_capacity(mb.len()));
-    for &r in ma {
-        a.push(id(r));
+    let single = || Some(vec![(p, p + ma.len(), p, p + mb.len())]);
+    if ma.is_empty() || mb.is_empty() || (ma.len() == 1 && mb.len() == 1) {
+        return single();
     }
-    for &r in mb {
-        b.push(id(r));
+    // A shared record gets the same ID on both sides. Only IDs below `na` can match the old side.
+    fn intern<'a>(lines: &[&'a str], ids: &mut HashMap<&'a [u8], u32>) -> Vec<u32> {
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines {
+            let next = ids.len() as u32;
+            out.push(*ids.entry(line.as_bytes()).or_insert(next));
+        }
+        out
     }
-    let na = a.iter().copied().max().map_or(0, |m| m + 1);
-    let all = || (vec![true; a.len()], vec![true; b.len()]);
-    let (del, ins) = if b.iter().any(|&x| x < na) { myers(&a, &b, cancel)?.unwrap_or_else(all) } else { all() };
-    let (mut stops, last) = (Vec::new(), rb.len().saturating_sub(1));
+    let mut ids = crate::new_map();
+    let a = intern(ma, &mut ids);
+    let na = ids.len() as u32;
+    let b = intern(mb, &mut ids);
+    if !b.iter().any(|&x| x < na) {
+        return single();
+    }
+    let Some((del, ins)) = myers(&a, &b, cancel)? else { return single() };
+    let mut edits = Vec::new();
     let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && !del[i] && !ins[j] {
-            (i, j) = (i + 1, j + 1);
-            continue;
-        }
+    while i < del.len() || j < ins.len() {
         let (i0, j0) = (i, j);
-        while (i < a.len() && del[i]) || (j < b.len() && ins[j]) {
-            if i < a.len() && del[i] { i += 1 } else { j += 1 }
+        while i < del.len() && del[i] {
+            i += 1;
         }
-        edits.iter_mut().for_each(|e| e.push((p + i0, p + i, p + j0, p + j)));
-        // A pure deletion anchors at the first line after the hunk, the last line at the end, or row 0 when empty.
-        stops.push(if j > j0 { p + j0 } else { (p + j).min(last) });
+        while j < ins.len() && ins[j] {
+            j += 1;
+        }
+        if i != i0 || j != j0 {
+            edits.push((p + i0, p + i, p + j0, p + j));
+        }
+        // The next pair is unchanged, or we reached the ends of both sides.
+        i += 1;
+        j += 1;
     }
-    stops.dedup();
-    Some(Hunks { stops })
+    Some(edits)
+}
+
+/// Both passes choose the same predecessor, preferring a deletion on a tie. The previous
+/// frontier starts at (d-1)*d/2. Its two candidates are adjacent, except at the edges.
+fn previous(trace: &[u16], d: isize, k: isize) -> (isize, isize) {
+    let right = ((d - 1) * d / 2 + (k + d) / 2) as usize;
+    if k == -d || (k != d && trace[right - 1] < trace[right]) {
+        (trace[right] as isize, k + 1)
+    } else {
+        (trace[right - 1] as isize, k - 1)
+    }
 }
 
 /// The removed records of `a` and the added records of `b` by Myers: Some(None) at the edit cap, None at the step cap.
 #[allow(clippy::type_complexity)]
 fn myers(a: &[u32], b: &[u32], cancel: &dyn Fn() -> bool) -> Option<Option<(Vec<bool>, Vec<bool>)>> {
-    let (n, m, off) = (a.len() as isize, b.len() as isize, EDITS as isize + 1);
-    let (mut v, mut trace, mut steps) = (vec![0isize; 2 * off as usize + 1], Vec::new(), 0);
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let (mut trace, mut steps) = (Vec::new(), 0);
     for d in 0..=EDITS as isize {
         if cancel() {
             return None;
         }
         for k in (-d..=d).step_by(2) {
-            let down = k == -d || (k != d && v[(off + k - 1) as usize] < v[(off + k + 1) as usize]);
-            let mut x = if down { v[(off + k + 1) as usize] } else { v[(off + k - 1) as usize] + 1 };
+            let mut x = if d == 0 {
+                0
+            } else {
+                let (x, prev) = previous(&trace, d, k);
+                x + isize::from(prev < k)
+            };
             while steps < STEPS && x < n && x - k < m && x - k >= 0 && a[x as usize] == b[(x - k) as usize] {
                 (x, steps) = (x + 1, steps + 1);
             }
@@ -143,26 +190,22 @@ fn myers(a: &[u32], b: &[u32], cancel: &dyn Fn() -> bool) -> Option<Option<(Vec<
             if steps > STEPS {
                 return None;
             }
-            v[(off + k) as usize] = x;
             if x >= n && x - k >= m {
                 return Some(Some(back(&trace, d, (n, m), (a.len(), b.len()))));
             }
+            trace.push(x as u16);
         }
-        trace.extend((-d..=d).step_by(2).map(|k| v[(off + k) as usize]));
     }
     Some(None)
 }
 
-fn back(trace: &[isize], d: isize, (mut x, mut y): (isize, isize), lens: (usize, usize)) -> (Vec<bool>, Vec<bool>) {
+fn back(trace: &[u16], d: isize, (mut x, mut y): (isize, isize), lens: (usize, usize)) -> (Vec<bool>, Vec<bool>) {
     let (mut del, mut ins) = (vec![false; lens.0], vec![false; lens.1]);
-    // The frontier after edit count e starts at e(e+1)/2 in the trace, with diagonal k at (k + e) / 2.
-    let at = |e: isize, k: isize| trace[(e * (e + 1) / 2 + (k + e) / 2) as usize];
     for d in (1..=d).rev() {
         let k = x - y;
-        let down = k == -d || (k != d && at(d - 1, k - 1) < at(d - 1, k + 1));
-        let pk = if down { k + 1 } else { k - 1 };
-        (x, y) = (at(d - 1, pk), at(d - 1, pk) - pk);
-        if down { ins[y as usize] = true } else { del[x as usize] = true }
+        let (px, prev) = previous(trace, d, k);
+        (x, y) = (px, px - prev);
+        if prev > k { ins[y as usize] = true } else { del[x as usize] = true }
     }
     (del, ins)
 }

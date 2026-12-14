@@ -7,7 +7,7 @@ use crate::pathbar::Bar;
 use crate::preview::{Content, human};
 use crate::syntax::{Syntax, Token};
 use crate::term::{Buffer, Color, Frame, Modifier, Rect, Style};
-use crate::text::{Wraps, bounded_cluster, cell, cell_width, clean, clusters, columns, show, str_width, tail, wrap};
+use crate::text::{Wraps, bounded_cluster, cell, cell_width, clean, clusters, show, str_width, tail};
 use crate::trash;
 use crate::tree::{Row, ScanEnd};
 use std::borrow::Cow;
@@ -139,7 +139,7 @@ const fn fg(color: Color) -> Style {
     Style::new().fg(color)
 }
 
-/// The color of a tree name (spec section 6). File types use no yellow and no green.
+#[cfg(test)]
 pub fn file_color(name: &str, dir: bool) -> Color {
     file_color_with(palette(), name, dir)
 }
@@ -220,38 +220,44 @@ struct SeekPlan {
     max: u16,
 }
 
+/// Try the most informative counter that leaves room for the query and cursor.
+/// A counter with no separating space can only follow the cursor at the end.
+fn find_counter(n: usize, at: usize, capped: bool, at_end: bool, need: usize, room: usize) -> Option<String> {
+    let fits = |s: &str, query| s.len() + need.min(query) <= room;
+    let pos = if n == 0 { 0 } else { at + 1 };
+    let more = capped && n != 0;
+    let mut label = match n {
+        0 => "  no match".into(),
+        _ if more => format!("  {pos} of {n}+ (more than {n} matches)"),
+        _ => format!("  {pos} of {n}"),
+    };
+    if fits(&label, 12) {
+        return Some(label);
+    }
+    if more {
+        label = format!(" more than {n} matches");
+    } else {
+        label.remove(0);
+    }
+    if fits(&label, 4) {
+        return Some(label);
+    }
+    let suffix = if more { "+" } else { "" };
+    let mut short = format!(" {pos}/{n}{suffix}");
+    if at_end && !fits(&short, 2) {
+        short.remove(0);
+    }
+    fits(&short, 2).then_some(short)
+}
+
 fn seek_plan(avail: usize, name: &str, dirty: bool, ew: usize, seek: &Seek, bar: &Bar) -> SeekPlan {
     let label = if matches!(seek, Seek::Line) { "line: " } else { "find: " };
     let at_end = bar.at_end();
     let need = (bar.display_width_capped(avail) + usize::from(at_end)).max(1);
     let counter = match seek {
         Seek::Find { found, at, .. } if !bar.text().is_empty() => {
-            let (full, tight, compact, bare, red) = match found.len() {
-                0 => ("  no match".into(), " no match".into(), " 0/0".into(), "0/0".into(), true),
-                n if found.capped => (
-                    format!("  {} of {n}+ (more than {n} matches)", at + 1),
-                    format!(" more than {n} matches"),
-                    format!(" {}/{n}+", at + 1),
-                    format!("{}/{n}+", at + 1),
-                    false,
-                ),
-                n => (
-                    format!("  {} of {n}", at + 1),
-                    format!(" {} of {n}", at + 1),
-                    format!(" {}/{n}", at + 1),
-                    format!("{}/{n}", at + 1),
-                    false,
-                ),
-            };
-            [
-                (full, need.min(12), true),
-                (tight, need.min(4), true),
-                (compact, need.min(2), true),
-                (bare, need.min(2), at_end),
-            ]
-            .into_iter()
-            .find(|(s, q, ok)| *ok && label.len() + q + s.len() <= avail)
-            .map(|(s, _, _)| (s, red))
+            let n = found.len();
+            find_counter(n, *at, found.capped, at_end, need, avail.saturating_sub(label.len())).map(|s| (s, n == 0))
         }
         _ => None,
     };
@@ -282,9 +288,12 @@ pub fn seek_rect(app: &App) -> Option<FieldRect> {
     let (tw, tag) = (app.tree_w(), app.gutter_tag());
     let (ix, avail) =
         (tw.saturating_add(1).min(app.size.0), usize::from(app.size.0.saturating_sub(tw.saturating_add(1))));
-    let ew = format!("  ln {}, col {}", doc.buf.cur.line + 1, doc.buf.cur.col + 1).len()
+    let digits = |n: usize| n.ilog10() as usize + 1;
+    let ew = "  ln , col ".len()
+        + digits(doc.buf.cur.line + 1)
+        + digits(doc.buf.cur.col + 1)
         + doc.out_link.as_ref().map_or(0, |t| 12 + str_width(&clean(&crate::pathbar::shown(t))))
-        + if doc.links > 1 { format!("  {} links", doc.links).len() } else { 0 }
+        + if doc.links > 1 { "   links".len() + doc.links.ilog10() as usize + 1 } else { 0 }
         + usize::from(doc.changed) * 17
         + usize::from(app.git.gut(tag.as_ref()) == Some(&Gut::Off)) * 31
         + usize::from(doc.follow) * 19
@@ -314,6 +323,7 @@ fn draw_tree_row(
     (mark, letter): (Option<Mark>, Option<Mark>),
     loading: bool,
     unreadable: bool,
+    moving: bool,
 ) {
     let p = palette();
     let tone = |mark: Option<Mark>| match mark {
@@ -322,7 +332,7 @@ fn draw_tree_row(
         Some(Mark::Staged) => p.purple,
         Some(Mark::Conflict) => p.red,
         Some(Mark::Ahead) => p.dim,
-        None => file_color(&row.name, row.dir),
+        None => file_color_with(p, &row.name, row.dir),
     };
     let color = if row.note { p.dim } else { tone(mark) };
     let sel_mod = if selected && focused && rename.is_none() { Modifier::REVERSED } else { Modifier::EMPTY };
@@ -348,23 +358,27 @@ fn draw_tree_row(
         if selected && !focused {
             name_style = name_style.add_modifier(Modifier::BOLD);
         }
+        // The item that Ctrl-X marked or a drag moves shows faint.
+        if moving {
+            name_style = name_style.add_modifier(Modifier::DIM);
+        }
         // A long name is cut, so the git letter shows at the end of the row.
         let room = if letter.is_some() { usize::from(width).saturating_sub(depth * 2 + 4) } else { usize::MAX };
         let cleaned = row.display_name();
-        if room == usize::MAX {
+        if room == usize::MAX || cleaned.len() <= room && cleaned.is_ascii() {
             x = buf.put_str(x, y, width, cleaned, name_style);
         } else {
             let shown = fit(cleaned, room);
             x = buf.put_str(x, y, width, &shown, name_style);
         }
-        // The git letter sits at the end of the row, in its own color. Gap spaces stay unreversed (F8).
+        // The git letter sits at the end of the row, in its own color. Gap spaces stay unreversed.
         if let Some(m) = letter
             && x < width
         {
             x = buf.put_str(width - 1, y, width, m.letter(), fg(tone(Some(m))).add_modifier(sel_mod));
         }
     }
-    // Suffixes keep baseline unreversed styling and stay visible during F2 rename (C16, F8).
+    // Leave suffixes outside the selection and keep them visible during F2 rename.
     if loading {
         x = buf.put_str(x, y, width, " loading", fg(p.dim));
     }
@@ -373,7 +387,7 @@ fn draw_tree_row(
     }
 }
 
-/// The P1 syntax colors.
+/// The built-in syntax colors.
 #[inline]
 const fn token_style(token: Option<&Token>, p: Palette) -> Style {
     match token {
@@ -398,7 +412,7 @@ fn name_tone(git: &crate::git::Git, path: &std::path::Path, plain: Color) -> Col
 }
 
 /// Draws text directly into `buf` with line numbers, word wrap and syntax colors from row `row` of line `top`, and
-/// returns the layout with the rows for the mouse. The space after the line number stays blank: frn draws no gutter
+/// updates the layout with the rows for the mouse. The space after the line number stays blank: frn draws no gutter
 /// marks in the text, and the name on the bottom row takes the git color instead.
 fn draw_text(
     buf: &mut Buffer,
@@ -406,16 +420,17 @@ fn draw_text(
     lines: &[String],
     (top, row): (usize, usize),
     cursor: Option<(Pos, Option<(Pos, Pos)>)>,
-    syntax: &mut Syntax,
-    wraps: &mut Wraps,
-) -> Layout {
+    (syntax, wraps): (&mut Syntax, &mut Wraps),
+    layout: &mut Layout,
+) {
     let p = palette();
     let digits = lines.len().max(1).ilog10() as usize + 1;
     let w = usize::from(area.width).saturating_sub(digits + 1).max(1);
     let h = usize::from(area.height);
-    let text_x = area.x + digits as u16 + 1;
+    let text_x = area.x.saturating_add(digits as u16 + 1);
     let max_x = area.x + area.width;
-    let mut layout = Layout { x: text_x, y: area.y, w, h, rows: Vec::with_capacity(h) };
+    (layout.x, layout.y, layout.w, layout.h) = (text_x, area.y, w, h);
+    layout.rows.reserve(h);
     let (cur, sel) = (cursor.map(|c| c.0), cursor.and_then(|c| c.1));
     let mut scratch = String::new();
     let mut drawn = 0usize;
@@ -433,7 +448,15 @@ fn draw_text(
             let e = if i == b.line { b.col } else { usize::MAX };
             (s < e).then_some((s, e))
         });
-        let ascii = rows.ascii;
+        let style_at = |col: usize, here: bool| {
+            if here {
+                fg(p.blue).add_modifier(Modifier::REVERSED)
+            } else if line_sel.is_some_and(|(sa, sb)| col >= sa && col < sb) {
+                token_style(tokens.get(col), p).add_modifier(Modifier::REVERSED)
+            } else {
+                token_style(tokens.get(col), p)
+            }
+        };
         for (r, &start) in starts.iter().enumerate().skip(if i == top { row.min(starts.len() - 1) } else { 0 }) {
             if drawn >= h {
                 break;
@@ -447,49 +470,35 @@ fn draw_text(
                 buf.put_spaces(area.x, y, max_x, digits + 1, num_style);
             }
             let mut cx = text_x;
-            if ascii {
-                let bytes = line.as_bytes();
+            if rows.is_ascii() {
+                // Every byte except a tab takes one cell. A line without tabs needs only one clipped write per row.
                 let mut col = start;
                 while col < end {
-                    let here = cur_col == Some(col);
-                    let style = if here {
-                        fg(p.blue).add_modifier(Modifier::REVERSED)
-                    } else if line_sel.is_some_and(|(sa, sb)| col >= sa && col < sb) {
-                        token_style(tokens.get(col), p).add_modifier(Modifier::REVERSED)
+                    let bytes = &line.as_bytes()[col..end];
+                    let run = if rows.xs.is_empty() {
+                        bytes
                     } else {
-                        token_style(tokens.get(col), p)
+                        &bytes[..crate::simd::find_byte(bytes, b'\t').unwrap_or(bytes.len())]
                     };
-                    let b = bytes[col];
-                    if (0x20..=0x7e).contains(&b) {
-                        if cx < max_x {
-                            buf.put_ascii(cx, y, b, style);
-                        }
-                        cx += 1;
-                    } else if b == b'\t' {
+                    cx = buf.put_ascii_run(cx, y, max_x, run, |j| style_at(col + j, cur_col == Some(col + j)));
+                    col += run.len();
+                    if col < end {
                         let cols = (4 - rows.col(col) % 4).min(w);
-                        cx = buf.put_spaces(cx, y, max_x, cols, style);
-                    } else {
-                        cx = buf.put_char(cx, y, '\u{fffd}', style);
+                        cx = buf.put_spaces(cx, y, max_x, cols, style_at(col, cur_col == Some(col)));
+                        col += 1;
                     }
-                    col += 1;
                 }
                 if last && cur_col == Some(end) && cx < max_x {
                     buf.put_ascii(cx, y, b' ', fg(p.blue).add_modifier(Modifier::REVERSED));
                 }
             } else {
-                let mut gs = clusters(&line[rows.byte_at(r)..]);
+                let mut gs = clusters(crate::text::str_from(line, rows.byte_at(r)));
                 let mut col = start;
                 while col < end || (last && col == end) {
                     let g = gs.next();
                     let n = g.map_or(1, |g| g.chars().count());
                     let here = cur_col.is_some_and(|cc| (col..col + n).contains(&cc));
-                    let style = if here {
-                        fg(p.blue).add_modifier(Modifier::REVERSED)
-                    } else if line_sel.is_some_and(|(sa, sb)| col >= sa && col < sb) {
-                        token_style(tokens.get(col), p).add_modifier(Modifier::REVERSED)
-                    } else {
-                        token_style(tokens.get(col), p)
-                    };
+                    let style = style_at(col, here);
                     let Some(g) = g else {
                         if here && cx < max_x {
                             buf.put_ascii(cx, y, b' ', style);
@@ -522,7 +531,6 @@ fn draw_text(
             break;
         }
     }
-    layout
 }
 
 /// F1: the keys. A row with no tab is a heading, and an empty line is a gap. A key that starts with `*` is one of the
@@ -576,6 +584,7 @@ const HELP_CORE_EDIT: &str = concat!(
     "*F2 or Alt-R\trename; Up, Down or Ctrl-Right saves and moves\n",
     "*Right, Shift-Right\trename a file, a folder; again at end selects all\n",
     "Delete\tsend to the Trash\n",
+    "Ctrl-X, Ctrl-V\tmove: mark the item, then put it in the selected folder, beside the selected file, or in the root from its row. Esc cancels\n",
     "Ctrl-C\tcopy the full path of the item\n",
     "letters\tsearch the folder or file's parent recursively. * matches any text, / searches paths. Esc clears\n",
     "\n",
@@ -641,6 +650,7 @@ const HELP_MOUSE: &str = concat!(
     "click the top row\tedit the path bar; double click selects the full path\n",
     "double click\tedit a file, open an image, video or audio file, or select and copy a word\n",
     "drag\tselect and copy text, also in this help, select in a text field, or move the divider\n",
+    "drag in the tree\tmove the item into a folder, beside a file, or to the root on the top row. Release elsewhere to cancel\n",
     "wheel\tmove in the tree and path bar, or scroll the text or this help\n",
 );
 #[cfg(feature = "git")]
@@ -652,24 +662,17 @@ pub(crate) type HelpRow = (String, Color, String, bool);
 /// Cached wrapped F1 help rows keyed by `(pane_width, Theme)` so scrolling/dragging avoids rebuilds.
 pub(crate) type HelpCache = Option<(usize, Theme, Vec<HelpRow>)>;
 
-/// The help rows for a pane `width` columns wide. A long text wraps under itself, so nothing is cut off.
-/// `text` in rows of `room` columns, cut at the ends of words.
+/// Help and push notices wrap like editor text, including the empty row after a full one.
 fn rows_of(text: &str, room: usize) -> Vec<String> {
-    let starts = wrap(text, &columns(text), room);
+    let layout = crate::text::Rows::new(0, text, room);
+    let starts = layout.byte_starts();
     let mut rows = Vec::with_capacity(starts.len());
-    // `starts` holds character numbers, in order, from 0. A row ends at the byte where the next one starts.
-    let (mut from, mut next) = (0, 1);
-    for (n, (at, _)) in text.char_indices().enumerate() {
-        if starts.get(next) == Some(&n) {
-            rows.push(text[from..at].to_string());
-            (from, next) = (at, next + 1);
-        }
+    let mut from = 0;
+    for &end in starts.iter().skip(1) {
+        rows.push(crate::text::str_span(text, from, end).to_string());
+        from = end;
     }
-    rows.push(text[from..].to_string());
-    // A full last row has an empty row after it, which starts at the end of the text.
-    if next < starts.len() {
-        rows.push(String::new());
-    }
+    rows.push(crate::text::str_from(text, from).to_string());
     rows
 }
 
@@ -798,20 +801,24 @@ fn name_of(path: &std::path::Path) -> String {
 
 /// Window title for OSC 0: active file (with `+` when unsaved) or root folder name.
 pub fn window_title(app: &App) -> String {
-    if app.doc_shown()
-        && let Some(doc) = &app.doc
-    {
-        let name = name_of(&doc.path);
-        return if doc.buf.dirty() { format!("frn - {name} +") } else { format!("frn - {name}") };
-    }
-    if let Some(view) = &app.view {
-        let name = name_of(&view.path);
-        if !name.is_empty() {
-            return format!("frn - {name}");
+    let (name, dirty) = if let Some(doc) = app.doc.as_ref().filter(|_| app.doc_shown()) {
+        (doc.path.file_name(), doc.buf.dirty())
+    } else {
+        let name = app.view.as_ref().and_then(|v| v.path.file_name()).or_else(|| app.tree.root.file_name());
+        if name.is_none() {
+            return "frn".into();
         }
+        (name, false)
+    };
+    let mut title = String::with_capacity(8 + name.map_or(0, OsStr::len));
+    title.push_str("frn - ");
+    if let Some(name) = name {
+        crate::text::push_clean(&mut title, &name.to_string_lossy());
     }
-    let root = name_of(&app.tree.root);
-    if root.is_empty() { "frn".into() } else { format!("frn - {root}") }
+    if dirty {
+        title.push_str(" +");
+    }
+    title
 }
 
 type Status = Vec<(Cow<'static, str>, Style)>;
@@ -837,7 +844,7 @@ fn num_str(buf: &mut [u8; 20], mut n: usize) -> &str {
             break;
         }
     }
-    std::str::from_utf8(&buf[i..]).unwrap_or("")
+    std::str::from_utf8(crate::text::slice_from(buf, i)).unwrap_or("")
 }
 
 /// Walks grapheme clusters of `s`: when `at_least` is true, returns the first byte offset with width `>= limit`;
@@ -890,7 +897,7 @@ fn window_snippet(s: &str, m_start: usize, m_len: usize, avail: usize) -> (bool,
         (suf, m_end, right_room - 1, true)
     };
     let end_b = base + walk_cells(rsub, rlim, false);
-    let slice = &s[start_b..end_b];
+    let slice = crate::text::str_span(s, start_b, end_b);
     (lead && !slice.starts_with("…"), slice, trail && !slice.ends_with("…"))
 }
 
@@ -901,7 +908,7 @@ fn fit_tail(s: &str, room: usize) -> String {
         return s.to_string();
     }
     let mut out = String::from("…");
-    out.push_str(&s[walk_cells(s, w + 1 - room, true)..]);
+    out.push_str(crate::text::str_from(s, walk_cells(s, w + 1 - room, true)));
     out
 }
 
@@ -968,7 +975,7 @@ fn draw_psearch(
         let row_y = y + offset as u16;
         let sel_mod = if ps.top + offset == ps.sel { Modifier::REVERSED } else { Modifier::EMPTY };
         let (loc_st, txt_st) = (fg(p.blue).add_modifier(sel_mod), fg(p.text).add_modifier(sel_mod));
-        let rel = hit.display_path.as_str();
+        let rel = hit.display_path();
         let lnum = num_str(&mut nb, hit.line as usize);
         let fitted;
         let rel_show = if max_loc >= 8 && str_width(rel) + lnum.len() + 5 > usize::from(text.width) {
@@ -1187,6 +1194,11 @@ fn draw_diff(
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let p = palette();
     let area = frame.area();
+    // A new size moves the rows under a drag, so the drag ends.
+    #[cfg(feature = "extras")]
+    if app.size != (area.width, area.height) {
+        app.tree_drag = None;
+    }
     app.size = (area.width, area.height);
     app.field_rect = None;
     let tree_w = app.tree_w();
@@ -1203,10 +1215,18 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         }
         None => {
             let mut style = fg(p.blue);
-            if app.tree.root_selected {
+            #[cfg(feature = "extras")]
+            let target = app
+                .tree_drag
+                .as_ref()
+                .and_then(|d| d.dst.as_ref())
+                .is_some_and(|p| p.as_os_str() == app.tree.root.as_os_str());
+            #[cfg(not(feature = "extras"))]
+            let target = false;
+            if app.tree.root_selected || target {
                 style = style.add_modifier(if app.focus == Focus::Tree { Modifier::REVERSED } else { Modifier::BOLD });
             }
-            // Highlight only the path text, matching the tree rows (F8).
+            // Highlight only the path text, matching the tree rows.
             buf.put_str(0, 0, path_w, &clean(&crate::pathbar::shown(&app.tree.root)), style);
         }
     }
@@ -1244,6 +1264,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     } else {
         let start = app.tree.top.min(app.tree.rows.len());
         let end = start.saturating_add(tree_h).min(app.tree.rows.len());
+        // The item that Ctrl-X marked shows faint. During a drag, the dragged item does, and the target shows selected.
+        let sel = (app.bar.is_none() && !app.tree.root_selected).then_some(app.tree.sel);
+        let moving = app.cut.as_ref().map(|c| c.0.as_path());
+        #[cfg(feature = "extras")]
+        let drag = app.tree_drag.as_ref().filter(|d| d.active);
+        // One path buffer serves every row, and only the rows on screen are compared with the marked and dragged items.
+        let mut row_path = std::path::PathBuf::new();
         for (offset, i) in (start..end).enumerate() {
             let r = &app.tree.rows[i];
             let y = 1 + offset as u16;
@@ -1251,16 +1278,24 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 Some((Naming::Rename(path, _), bar)) if r.path_eq(path) => Some(bar),
                 _ => None,
             };
+            let rpath = r.path_in(&mut row_path);
+            // A file that Alt-G lists as deleted is not the item at its path: a folder there can be.
+            let gone = !r.dir && app.tree.deletions().is_some_and(|paths| paths.contains(rpath));
             // With the path bar open, the selector is on the path line, so no tree row shows as selected.
-            let selected = i == app.tree.sel && app.bar.is_none() && !app.tree.root_selected;
+            let is = |p: &std::path::Path| !r.note && !gone && rpath == p;
+            let (selected, moving) = (sel == Some(i), moving.is_some_and(is));
+            #[cfg(feature = "extras")]
+            let (selected, moving) = match drag {
+                Some(d) => (d.dst.as_deref().is_some_and(is), is(&d.src)),
+                None => (selected, moving),
+            };
             let shape @ (depth, open) = app.tree.rows.shape(i);
-            let rpath = r.path();
-            let shown = app.git.shown(&rpath, r.dir, open);
-            let shown = if app.tree.gone(r) { (Some(Mark::Ahead), shown.1) } else { shown };
-            let loading = !filtering && !pick && open && app.tree.loading(&rpath);
-            let unreadable = !filtering && !pick && open && app.tree.unreadable(&rpath);
+            let shown = app.git.shown(rpath, r.dir, open);
+            let shown = if gone { (Some(Mark::Ahead), shown.1) } else { shown };
+            let loading = !filtering && !pick && open && app.tree.loading(rpath);
+            let unreadable = !filtering && !pick && open && app.tree.unreadable(rpath);
             let is_ren = field.is_some();
-            draw_tree_row(buf, y, tree_w, r, shape, selected, focused, field, shown, loading, unreadable);
+            draw_tree_row(buf, y, tree_w, r, shape, selected, focused, field, shown, loading, unreadable, moving);
             if is_ren {
                 let fx = (depth.saturating_mul(2) + 2).min(usize::from(tree_w)) as u16;
                 app.field_rect = Some(FieldRect { kind: FieldKind::Rename, y, x: fx, max_x: tree_w });
@@ -1313,7 +1348,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 }
                 x = buf.put_str(x, last_y, tree_w, ": ", fg(p.dim));
             }
-            let visible = if start == query.len() { "…" } else { &query[start..] };
+            let visible = if start == query.len() { "…" } else { crate::text::str_from(&query, start) };
             let x = buf.put_str(x, last_y, tree_w, visible, fg(p.text));
             let suffix = match end {
                 _ if scanning => " …",
@@ -1344,7 +1379,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     // A message goes after the name and its mark, at `msg_at`.
     // An unsaved file during a preview takes the last two spans, its name and its mark.
     let (mut status, mut msg_at, mut unsaved): (Status, usize, bool) = (Vec::new(), 0, false);
-    let mut seek_doc: Option<(String, bool)> = None;
+    let mut seek_dirty = None;
     let shown = app.doc_shown();
     let tag = app.gutter_tag();
     // A pane that changed its size keeps the cursor row on the screen. The width is that of draw_text.
@@ -1389,7 +1424,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         doc.syntax.edited(std::mem::replace(&mut doc.buf.touched, usize::MAX));
         let (cursor, wraps) = (Some((doc.buf.cur, doc.buf.selection())), &mut doc.buf.wraps);
         let (lines, syntax) = (&doc.buf.lines, &mut doc.syntax);
-        app.layout = draw_text(buf, text, lines, (doc.top, doc.row), cursor, syntax, wraps);
+        draw_text(buf, text, lines, (doc.top, doc.row), cursor, (syntax, wraps), &mut app.layout);
         let b = &doc.buf;
         let plain = if app.focus == Focus::Edit { p.blue } else { p.text };
         push_own(&mut status, name_of(&doc.path), name_tone(&app.git, &doc.path, plain));
@@ -1417,7 +1452,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             push_lit(&mut status, "  following the end", p.teal);
         }
         if app.seek.is_some() {
-            seek_doc = Some((name_of(&doc.path), b.dirty()));
+            seek_dirty = Some(b.dirty());
         }
     } else if let Some(view) = &mut app.view {
         let size = view.size().map(human).unwrap_or_default();
@@ -1427,7 +1462,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         match &view.content {
             Content::Text { lines, partial, .. } => {
                 let (syntax, wraps) = (&mut view.syntax, &mut view.wraps);
-                app.layout = draw_text(buf, text, lines, (view.scroll, view.row), None, syntax, wraps);
+                draw_text(buf, text, lines, (view.scroll, view.row), None, (syntax, wraps), &mut app.layout);
                 let end = app.layout.rows.last().map_or(0, |r| r.0 + 1);
                 let more = if *partial { ", first 64 KB" } else { "" };
                 let range = format!("  lines {}-{end} of {}{more}", (view.scroll + 1).min(end), lines.len());
@@ -1470,10 +1505,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             unsaved = true;
         }
     }
-    let name = app.doc.as_ref().map(|d| name_of(&d.path)).unwrap_or_default();
-    let ask = match (&app.prompt, &app.msg) {
+    let doc_name = || app.doc.as_ref().map(|d| name_of(&d.path)).unwrap_or_default();
+    let (hint, over) = move_hint(app);
+    let ask = match (&app.prompt, app.msg.as_ref().filter(|_| !over)) {
         (Some(Prompt::Unsaved(_)), _) => {
-            Some(("", name, " has unsaved edits: S save, D discard, Esc cancel".into(), p.yellow))
+            Some(("", doc_name(), " has unsaved edits: S save, D discard, Esc cancel".into(), p.yellow))
         }
         (Some(Prompt::Delete(path, _)), _) => {
             Some(("delete ", name_of(path), format!("? Enter moves it to {}, Esc cancels", trash::BIN), p.red))
@@ -1484,7 +1520,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             let other = app.doc.as_ref().is_some_and(|d| crate::slow::key(&d.path) != crate::slow::key(real));
             // A long path loses its start, so the end that names the file shows.
             let room = usize::from(area.width).saturating_sub(after.len());
-            let name = if other { fit_tail(&clean(&crate::pathbar::shown(real)), room) } else { name };
+            let name = if other { fit_tail(&clean(&crate::pathbar::shown(real)), room) } else { doc_name() };
             Some(("", name, after.into(), p.yellow))
         }
         (Some(Prompt::LinkSave(_, _, target, _)), _) => {
@@ -1500,20 +1536,25 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 Tone::Named(n) => (n, p.green),
                 Tone::Copied(n) => (n, p.yellow),
             };
-            let n = msg.char_indices().nth(n).map_or(msg.len(), |(i, _)| i);
-            status.insert(msg_at, (Cow::Owned(clean(&msg[n..])), fg(color)));
-            status.insert(msg_at, (Cow::Owned(format!("  {}", clean(&msg[..n]))), fg(p.dim)));
+            let n = crate::text::byte_offset(msg, n);
+            put_notice(&mut status, msg_at, clean(crate::text::str_from(msg, n)), color);
+            put_notice(&mut status, msg_at, format!("  {}", clean(crate::text::str_to(msg, n))), p.dim);
             None
         }
-        (None, None) => None,
+        (None, None) => {
+            if let Some(hint) = hint {
+                put_notice(&mut status, msg_at, format!("  {}", clean(&hint)), p.blue);
+            }
+            None
+        }
     };
     let (status_y, status_max) = (text.y + text.height, inner.x + inner.width);
     if ask.is_none()
-        && let Some((doc_name, doc_dirty)) = seek_doc
+        && let Some(doc_dirty) = seek_dirty
         && let Some((seek, bar)) = &mut app.seek
     {
         let ew: usize = status[msg_at..].iter().map(|(s, _)| str_width(s)).sum();
-        let plan = seek_plan(usize::from(inner.width), &doc_name, doc_dirty, ew, seek, bar);
+        let plan = seek_plan(usize::from(inner.width), &status[0].0, doc_dirty, ew, seek, bar);
         if plan.name_room == 0 {
             status.clear();
             if plan.dirty_only {
@@ -1581,7 +1622,26 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     // In a very narrow window the start goes too, so the keys at the end still show.
     let ask = format!("{before}{name}{after}");
     buf.fill_row(py, 0, area.width, Style::default());
-    buf.put_str(0, py, area.width, &ask[tail(&ask, usize::from(area.width))..], fg(color));
+    buf.put_str(0, py, area.width, crate::text::str_from(&ask, tail(&ask, usize::from(area.width))), fg(color));
+}
+
+/// The bottom row of a tree move: the target of a drag, which goes over a notice (true), or the keys for the item
+/// that Ctrl-X marked while those keys reach the tree. Esc clears a filter before the mark.
+#[inline(never)]
+fn move_hint(app: &App) -> (Option<String>, bool) {
+    use crate::fsio::leaf_text;
+    #[cfg(feature = "extras")]
+    if let Some(d) = app.tree_drag.as_ref().filter(|d| d.active) {
+        let to = d.dst.as_ref().and_then(|p| p.strip_prefix(&app.tree.root).ok());
+        let (how, to) = to.map_or((": release to cancel", std::path::Path::new("")), |to| (" to ./", to));
+        return (Some(format!("move {}{how}{}", leaf_text(&d.src), to.display())), true);
+    }
+    let esc = if app.tree.filter.is_empty() { "Esc cancels" } else { "Esc twice cancels" };
+    let cut = app.cut.as_ref().filter(|_| app.tree_has_keys());
+    // A filter with no match leaves no row and no root row, so Ctrl-V has nowhere to move the item.
+    let paste =
+        if app.tree.root_selected || app.tree.selected().is_some_and(|r| !r.note) { "Ctrl-V here, " } else { "" };
+    (cut.map(|c| format!("move {}: {paste}{esc}", leaf_text(&c.0))), false)
 }
 
 /// `text` cut to `width` columns on whole grapheme clusters using renderer cell widths, with "…" when cut.
@@ -1593,4 +1653,10 @@ fn fit(text: &str, width: usize) -> String {
     let mut out = text[..walk_cells(text, width.saturating_sub(1), false)].to_string();
     out.push('…');
     out
+}
+
+/// Puts `text` in color `c` into the bottom row at part `n`, before the parts after it.
+#[inline(never)]
+fn put_notice(s: &mut Status, n: usize, text: String, c: Color) {
+    s.insert(n, (Cow::Owned(text), fg(c)));
 }

@@ -1,7 +1,7 @@
 //! Alt-C commits the disk version of one file or folder with one native `git commit --only`, or
 //! the staged changes with a plain `git commit`.
 
-use crate::git::{Deadline, OUTPUT_CAP, Source, command, finish_with, inside, monotonic, stdin_of};
+use crate::git::{Deadline, OUTPUT_CAP, Source, command, finish_with, inside, monotonic, stdin_of, text};
 use crate::spawn::{Output, Stdio};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -63,7 +63,6 @@ pub fn job(
     let rel = scope.0.strip_prefix(top).map_err(|_| "the scope is not in the repo")?.as_os_str().as_bytes();
     let below = |p: &[u8]| p.starts_with(rel) && p.get(rel.len()) == Some(&b'/');
     let within = |p: &[u8]| p == rel || scope.1 && (rel.is_empty() || below(p));
-    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let ok = |o: Output| if o.status.success() { Ok(o.stdout) } else { Err(why(&o)) };
     let git = |sandbox: &Arc<crate::sandbox::Sandbox>| {
         let mut git = command(sandbox, top, end);
@@ -81,8 +80,17 @@ pub fn job(
     let read = |args: &[&str], paths: &[&OsStr]| run(args, paths, None).and_then(ok);
     // git commit --only refuses a merge and a cherry-pick itself; a staged-only commit checks them here.
     let (stage, only) = (matches!(write, Some(Write::Stage(_))), matches!(write, Some(Write::Commit(_, _, true))));
-    let ops = ["commondir", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "MERGE_AUTOSTASH"];
-    let ops = [&ops[..], &["MERGE_HEAD", "CHERRY_PICK_HEAD"][..2 * usize::from(only)]].concat();
+    let ops = [
+        "commondir",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "MERGE_AUTOSTASH",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+    ];
+    let ops = if only { &ops[..] } else { &ops[..6] };
     if let Some(op) = ops.iter().find(|op| git_dir.join(op).symlink_metadata().is_ok()) {
         return Err(format!("frn does not commit while .git/{op} is there"));
     }
@@ -104,9 +112,9 @@ pub fn job(
         }
     }
     // Staging runs only the post-index-change hook.
+    let hooks = top.join(OsStr::from_bytes(hooks));
     for event in &EVENTS[if stage { 5 } else { 0 }..] {
-        if let Some(name) = self::hook(&|a| run(a, &[], None), &top.join(OsStr::from_bytes(hooks)).join(event), event)?
-        {
+        if let Some(name) = self::hook(&|a| run(a, &[], None), &hooks.join(event), event)? {
             return Err(format!("frn does not commit with the {event} hook {name}"));
         }
     }
@@ -114,12 +122,18 @@ pub fn job(
         let args = ["status", "--porcelain=v2", "--branch", "-z", "--no-renames", "-uall", "--ignore-submodules=none"];
         let mut snap = status(&read(&args, &[])?, &within)?;
         let path = |p: &[u8]| PathBuf::from(OsStr::from_bytes(p));
-        let args =
-            ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-relative", "--ignore-submodules=none"];
-        let rev = snap.head.as_deref().map_or(vec![], |oid| vec!["--end-of-options", oid]);
-        let staged = read(&[&args[..], &["--ita-invisible-in-index"], &rev, &["--"]].concat(), &[])?;
-        snap.staged.clear();
-        for p in staged.split(|&b| b == 0) {
+        let flags = [
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-relative",
+            "--ignore-submodules=none",
+            "--ita-invisible-in-index",
+        ];
+        let staged = read(&crate::stage::diff_args(&flags, snap.head.as_deref()), &[])?;
+        for p in crate::git::nul_fields(&staged) {
             if !p.is_empty() {
                 snap.staged.push(path(p));
             }
@@ -149,13 +163,13 @@ pub fn job(
         None => Vec::new(),
     };
     let index = read(&["ls-files", "--stage", "-v", "-z"], &[])?;
-    let mut all: HashMap<&[u8], u32> = HashMap::new();
-    for p in tree.split(|&b| b == 0) {
+    let mut all: HashMap<&[u8], u32> = crate::new_map();
+    for p in crate::git::nul_fields(&tree) {
         if !p.is_empty() {
             all.insert(p, 0);
         }
     }
-    for e in index.split(|&b| b == 0) {
+    for e in crate::git::nul_fields(&index) {
         if e.is_empty() {
             continue;
         }
@@ -259,14 +273,17 @@ pub fn why(o: &Output) -> String {
 /// every record ends with NUL, both branch headers are there, and no path is empty.
 #[inline(never)]
 pub fn status(out: &[u8], within: &dyn Fn(&[u8]) -> bool) -> Result<Snap, String> {
-    let (text, path) =
-        (|b: &[u8]| String::from_utf8_lossy(b).into_owned(), |p: &[u8]| PathBuf::from(OsStr::from_bytes(p)));
+    let path = |p: &[u8]| PathBuf::from(OsStr::from_bytes(p));
     let (mut snap, mut oid) = (Snap::default(), false);
-    for item in out.strip_suffix(b"\0").ok_or(UNREAD)?.split(|&b| b == 0) {
-        let f: Vec<&[u8]> = item.splitn(if item.starts_with(b"?") { 2 } else { 9 }, |&b| b == b' ').collect();
-        let link = |m: &[&[u8]]| m.iter().any(|m| m.starts_with(b"12") || m.starts_with(b"16"));
-        snap.mixed |= f.len() == 9 && f[0] == b"1" && within(f[8]) && !f[1].contains(&b'.');
-        match f[..] {
+    for item in crate::git::nul_fields(out.strip_suffix(b"\0").ok_or(UNREAD)?) {
+        // At most nine fields, with the entire path in the last one (including spaces).
+        let mut fields = [&[][..]; 9];
+        let mut count = 0;
+        for field in crate::git::status_fields(item, if item.starts_with(b"?") { 2 } else { fields.len() }) {
+            fields[count] = field;
+            count += 1;
+        }
+        match fields[..count] {
             [b"#", b"branch.oid", o] if !o.is_empty() => {
                 (snap.head, oid) = (Some(text(o)).filter(|o| o != "(initial)"), true)
             }
@@ -276,12 +293,20 @@ pub fn status(out: &[u8], within: &dyn Fn(&[u8]) -> bool) -> Result<Snap, String
             [b"#", ..] => {}
             [b"?" | b"1", .., b""] => return Err(UNREAD.into()),
             [b"?", p] if within(p) => snap.rows.push(('?', path(p))),
-            [b"1", _, _, mh, mi, mw, _, _, p] if within(p) && link(&[mh, mi, mw]) => {
-                return Err(format!("frn does not commit {}: a link or a nested repo", text(p)));
+            [b"1", xy, _, mh, mi, mw, _, _, p] if within(p) => {
+                if [mh, mi, mw].iter().any(|m| m.starts_with(b"12") || m.starts_with(b"16")) {
+                    return Err(format!("frn does not commit {}: a link or a nested repo", text(p)));
+                }
+                snap.mixed |= !xy.contains(&b'.');
+                let change = if mh == b"000000" {
+                    'A'
+                } else if mw == b"000000" {
+                    'D'
+                } else {
+                    'M'
+                };
+                snap.rows.push((change, path(p)));
             }
-            [b"1", _, _, b"000000", _, _, _, _, p] if within(p) => snap.rows.push(('A', path(p))),
-            [b"1", _, _, _, _, b"000000", _, _, p] if within(p) => snap.rows.push(('D', path(p))),
-            [b"1", _, _, _, _, _, _, _, p] if within(p) => snap.rows.push(('M', path(p))),
             [b"?", _] | [b"1", _, _, _, _, _, _, _, _] => {}
             [b"u", ..] => return Err("frn does not commit while the repo has a conflict".into()),
             _ => return Err(UNREAD.into()),
@@ -293,19 +318,32 @@ pub fn status(out: &[u8], within: &dyn Fn(&[u8]) -> bool) -> Result<Snap, String
     Ok(snap)
 }
 
-/// True when one of `paths` has a filter attribute. `attrs` is `git check-attr -z filter -- <paths>`.
-/// one whole record for each path, in order: the path as given, `filter`, and a value, each ending with NUL.
+/// True when one of the paths has a filter attribute.
 pub fn filtered(attrs: &[u8], paths: &[&OsStr]) -> Result<bool, String> {
-    let fields: Vec<&[u8]> = attrs.strip_suffix(b"\0").map_or(vec![], |a| a.split(|&b| b == 0).collect());
-    let whole = fields.len() == 3 * paths.len()
-        && fields.chunks(3).zip(paths).all(|(r, p)| r[0] == p.as_bytes() && r[1] == b"filter" && !r[2].is_empty());
-    if !whole {
-        return Err("git gave an attribute record that frn cannot read".into());
-    }
-    Ok(fields.chunks(3).any(|r| r[2] != b"unspecified" && r[2] != b"unset"))
+    attributes_set(attrs, paths, &["filter"])
 }
 
-/// D2: the effective `event` hook, if any. git lists the configured ones; frn checks the file `at` itself (noexec).
+/// Validate every NUL-terminated (path, name, value) in the order requested, even after a match.
+pub fn attributes_set(attrs: &[u8], paths: &[&OsStr], names: &[&str]) -> Result<bool, String> {
+    const INVALID: &str = "git gave an attribute record that frn cannot read";
+    let mut fields = crate::git::nul_fields(attrs);
+    let mut set = false;
+    for path in paths {
+        for name in names {
+            if fields.next() != Some(path.as_bytes()) || fields.next() != Some(name.as_bytes()) {
+                return Err(INVALID.into());
+            }
+            let value = fields.next().filter(|v| !v.is_empty()).ok_or(INVALID)?;
+            set |= !matches!(value, b"unspecified" | b"unset");
+        }
+    }
+    if fields.next() != Some(&[][..]) || fields.next().is_some() {
+        return Err(INVALID.into());
+    }
+    Ok(set)
+}
+
+/// Git lists the configured hooks for `event`. Check the hook file at `at` separately for noexec mounts.
 pub fn hook(run: &dyn Fn(&[&str]) -> Result<Output, String>, at: &Path, event: &str) -> Result<Option<String>, String> {
     let out = run(&["-c", "core.hooksPath=/dev/null", "hook", "list", "-z", event])?;
     let none = format!("warning: no hooks found for event '{event}'\n");
@@ -315,9 +353,9 @@ pub fn hook(run: &dyn Fn(&[&str]) -> Result<Output, String>, at: &Path, event: &
         _ => return Err(format!("frn cannot read the {event} hooks")),
     };
     let on = names.and_then(|n| {
-        n.split(|&b| b == 0).find(|n| !n.starts_with(b"disabled\t") && !n.starts_with(b"event-disabled\t"))
+        crate::git::nul_fields(n).find(|n| !n.starts_with(b"disabled\t") && !n.starts_with(b"event-disabled\t"))
     });
-    let name = on.map_or_else(|| at.display().to_string(), |n| String::from_utf8_lossy(n).into_owned());
+    let name = on.map_or_else(|| at.display().to_string(), text);
     Ok((on.is_some() || runs(at)).then_some(name))
 }
 

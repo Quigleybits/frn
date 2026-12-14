@@ -52,11 +52,78 @@ pub fn printable(bytes: &[u8]) -> usize {
 /// on the needle keeps the time linear in the text.
 const SHORT: usize = 32;
 
+/// The position of the first occurrence of a byte.
+#[inline]
+pub fn find_byte(hay: &[u8], byte: u8) -> Option<usize> {
+    if hay.is_empty() {
+        return None;
+    }
+    // SAFETY: `hay` is valid for `hay.len()` bytes; `memchr` returns null or a pointer within `hay`.
+    let p = unsafe { libc::memchr(hay.as_ptr().cast(), libc::c_int::from(byte), hay.len()) };
+    (!p.is_null()).then(|| p as usize - hay.as_ptr() as usize)
+}
+
+/// The first occurrence of `byte` ignoring ASCII case, including in non-UTF-8 input.
+#[inline(never)]
+pub fn find_ascii_case(bytes: &[u8], byte: u8) -> Option<usize> {
+    if !byte.is_ascii_alphabetic() {
+        return find_byte(bytes, byte);
+    }
+    // Setting bit 5 maps exactly the two cases of this ASCII letter to lowercase.
+    let lower = byte.to_ascii_lowercase();
+    if bytes.first().is_some_and(|b| b | 0x20 == lower) {
+        return Some(0);
+    }
+    let mut at = 0;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    for block in bytes.as_chunks().0 {
+        let hits = eq_bits(block, lower) | eq_bits(block, byte.to_ascii_uppercase());
+        if hits != 0 {
+            return Some(at + hits.trailing_zeros() as usize);
+        }
+        at += 16;
+    }
+    while let Some(&b) = bytes.get(at) {
+        if b | 0x20 == lower {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The first byte matching any of the three delimiters.
+#[cfg(feature = "extras")]
+#[inline]
+pub fn find_any3(bytes: &[u8], [a, b, c]: [u8; 3]) -> Option<usize> {
+    let mut at = 0;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    for block in bytes.as_chunks().0 {
+        let hits = eq_bits(block, a) | eq_bits(block, b) | eq_bits(block, c);
+        if hits != 0 {
+            return Some(at + hits.trailing_zeros() as usize);
+        }
+        at += 16;
+    }
+    while let Some(&x) = bytes.get(at) {
+        if x == a || x == b || x == c {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
 /// The first place of `needle` in `hay`, as `str::find`. One UTF-8 text is in another only at a character boundary, so
 /// the search of the bytes is exact.
 #[inline(never)]
 pub fn find(hay: &str, needle: &str) -> Option<usize> {
-    let (hay, needle) = (hay.as_bytes(), needle.as_bytes());
+    find_bytes(hay.as_bytes(), needle.as_bytes())
+}
+
+/// The first place of `needle` in `hay`.
+#[inline(never)]
+pub fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let (Some(&first), Some(&last)) = (needle.first(), needle.last()) else { return Some(0) };
     let end = hay.len().checked_sub(needle.len())?;
     if needle.len() > SHORT {
@@ -123,9 +190,73 @@ pub fn newlines(bytes: &[u8]) -> usize {
     n
 }
 
+/// The place of the last space in `bytes`, as `rposition`. Blocks of 16 bytes from the end come first.
+#[inline(never)]
+pub fn last_space(bytes: &[u8]) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let bytes = {
+        let (head, blocks) = bytes.as_rchunks::<16>();
+        for (k, block) in blocks.iter().enumerate().rev() {
+            let spaces = eq_bits(block, b' ');
+            if spaces != 0 {
+                return Some(head.len() + k * 16 + (31 - spaces.leading_zeros()) as usize);
+            }
+        }
+        head
+    };
+    bytes.iter().rposition(|&b| b == b' ')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_byte_matches_the_first_position() {
+        let bytes: Vec<_> = (0..=255u8).cycle().take(512).collect();
+        for start in 0..32 {
+            for len in 0..=257 {
+                let s = &bytes[start..start + len];
+                for target in 0..=255u8 {
+                    assert_eq!(find_byte(s, target), s.iter().position(|&b| b == target));
+                    assert_eq!(find_ascii_case(s, target), s.iter().position(|b| b.eq_ignore_ascii_case(&target)));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "extras")]
+    #[test]
+    fn three_delimiters_find_the_first_match_at_every_block_edge() {
+        let bytes: Vec<_> = (0..=255u8).cycle().take(512).collect();
+        for start in 0..32 {
+            for len in 0..=65 {
+                let s = &bytes[start..start + len];
+                for value in 0..=255u8 {
+                    let targets = [value, value.wrapping_add(17), value.wrapping_sub(33)];
+                    assert_eq!(find_any3(s, targets), s.iter().position(|b| targets.contains(b)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn last_space_is_the_scalar_scan() {
+        for len in 0..=279usize {
+            let mut text = vec![b'x'; len];
+            let check = |b: &[u8]| assert_eq!(last_space(b), b.iter().rposition(|&c| c == b' '), "len {len}");
+            aligned(&text, check);
+            for at in 0..len {
+                text[at] = b' ';
+                aligned(&text, check);
+                text[at] = b'x';
+            }
+            for at in (0..len).rev().step_by(7) {
+                text[at] = b' ';
+                aligned(&text, check);
+            }
+        }
+    }
 
     /// Runs `check` on `bytes` at 16 alignments, each time at the end of its own heap block.
     fn aligned(bytes: &[u8], mut check: impl FnMut(&[u8])) {

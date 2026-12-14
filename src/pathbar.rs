@@ -52,11 +52,18 @@ fn next_folded(chars: &mut std::str::Chars<'_>, cur: &mut Option<std::char::ToLo
 /// Returns the remaining suffix slice of `name` on match (never slices mid-character), streaming `partial` lazily
 /// with zero allocations so mismatched long inputs reject in O(1).
 pub(crate) fn strip_prefix_ci<'a>(name: &'a str, partial: &str) -> Option<&'a str> {
-    if partial.is_empty() {
-        return Some(name);
-    }
-    if partial.len() <= name.len() && name.is_ascii() && partial.is_ascii() {
-        return name[..partial.len()].eq_ignore_ascii_case(partial).then(|| &name[partial.len()..]);
+    let Some(&want) = partial.as_bytes().first() else { return Some(name) };
+    let first = *name.as_bytes().first()?;
+    if first.is_ascii() && want.is_ascii() {
+        if !first.eq_ignore_ascii_case(&want) {
+            return None;
+        }
+        if let Some((start, rest)) = name.split_at_checked(partial.len())
+            && start.is_ascii()
+            && partial.is_ascii()
+        {
+            return start.eq_ignore_ascii_case(partial).then_some(rest);
+        }
     }
     let mut p_chars = partial.chars();
     let mut p_cur = None;
@@ -185,12 +192,12 @@ fn folders(dir: &Path) -> DirEntries {
 }
 
 /// The longest case-insensitive start that all `names` share, preserving the casing of `names[0]`.
-fn common(names: &[String]) -> String {
+fn common(names: &[String]) -> &str {
     let mut prefix = names[0].as_str();
     for name in &names[1..] {
         if prefix.is_ascii() && name.is_ascii() {
             let end = prefix.bytes().zip(name.bytes()).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();
-            prefix = &prefix[..end];
+            prefix = crate::text::str_to(prefix, end);
         } else {
             let mut end = 0;
             let mut b_chars = name.chars();
@@ -214,13 +221,13 @@ fn common(names: &[String]) -> String {
                     end = at + a.len_utf8();
                 }
             }
-            prefix = &prefix[..end];
+            prefix = crate::text::str_to(prefix, end);
         }
         if prefix.is_empty() {
             break;
         }
     }
-    prefix.to_string()
+    prefix
 }
 
 type Dirs = (PathBuf, Option<DirEntries>, OneRx<DirEntries>);
@@ -231,7 +238,7 @@ fn is_plain(b: u8) -> bool {
 }
 
 fn plain_ascii(s: &str) -> bool {
-    s.bytes().all(is_plain)
+    crate::simd::printable(s.as_bytes()) == s.len()
 }
 
 #[inline]
@@ -256,7 +263,7 @@ struct TextCache {
 impl TextCache {
     fn from_str(s: &str) -> Self {
         let ascii = s.is_ascii();
-        let plain = ascii && s.bytes().all(is_plain);
+        let plain = ascii && plain_ascii(s);
         let len_chars = if ascii { s.len() } else { s.chars().count() };
         Self { len_chars, ascii, plain, marks: [(0, 0), (len_chars, s.len()), (0, 0)] }
     }
@@ -337,6 +344,15 @@ impl Bar {
         }
     }
 
+    /// The text from byte `start` up to byte `end`.
+    fn segment(&self, start: usize, end: usize) -> &str {
+        crate::text::str_span(&self.text, start, end)
+    }
+
+    /// The text from byte `start`.
+    fn suffix(&self, start: usize) -> &str {
+        crate::text::str_from(&self.text, start)
+    }
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -550,8 +566,8 @@ impl Bar {
             return (ci, ci);
         }
         let (_, start_b, end_b) = self.grapheme_bounds_at(b);
-        let start_c = ci - count_chars(&self.text[start_b..b]);
-        let end_c = start_c + count_chars(&self.text[start_b..end_b]);
+        let start_c = ci - count_chars(self.segment(start_b, b));
+        let end_c = start_c + count_chars(self.segment(start_b, end_b));
         (start_c, end_c)
     }
 
@@ -578,9 +594,9 @@ impl Bar {
         }
         let (ci, b) = self.char_to_byte(col);
         let (mut gc, st_b, en_b) = self.grapheme_bounds_at(b);
-        let st = ci - count_chars(&self.text[st_b..b]);
+        let st = ci - count_chars(self.segment(st_b, b));
         if forward {
-            return st + count_chars(&self.text[st_b..en_b]);
+            return st + count_chars(self.segment(st_b, en_b));
         }
         if st == 0 {
             return 0;
@@ -590,7 +606,7 @@ impl Bar {
         }
         let prev_b = gc.prev_boundary(&self.text, 0).ok().flatten().unwrap_or(0);
         self.save_gcur(gc);
-        st - count_chars(&self.text[prev_b..st_b])
+        st - count_chars(self.segment(prev_b, st_b))
     }
 
     fn snap_anchor(&self, col: usize) -> usize {
@@ -611,7 +627,7 @@ impl Bar {
     }
 
     pub fn selected_text(&self) -> Option<&str> {
-        self.selection().map(|(a, b)| &self.text[self.byte_at(a)..self.byte_at(b)])
+        self.selection().map(|(a, b)| self.segment(self.byte_at(a), self.byte_at(b)))
     }
 
     pub fn select_all(&mut self) {
@@ -675,7 +691,7 @@ impl Bar {
         while cut > 0 && !self.text.is_char_boundary(cut) {
             cut -= 1;
         }
-        let end = count_chars(&self.text[..cut]);
+        let end = count_chars(crate::text::str_to(&self.text, cut));
         let all = self.len_chars();
         self.del(end, all)
     }
@@ -683,13 +699,13 @@ impl Bar {
     #[cfg(any(feature = "extras", test))]
     pub fn word_at(&self, col: usize) -> (usize, usize) {
         let (st, st_b) = self.char_to_byte(self.snap(col));
-        let Some(first) = clusters(&self.text[st_b..]).next() else { return (st, st) };
+        let Some(first) = clusters(self.suffix(st_b)).next() else { return (st, st) };
         let c = word_class(first);
         let mut left = 0;
         let mut gc = self.gcur_at_boundary(st_b);
         let mut end_b = st_b;
         while let Some(prev_b) = gc.prev_boundary(&self.text, 0).ok().flatten() {
-            let g = &self.text[prev_b..end_b];
+            let g = self.segment(prev_b, end_b);
             if word_class(g) != c {
                 break;
             }
@@ -697,7 +713,7 @@ impl Bar {
             end_b = prev_b;
         }
         self.save_gcur(gc);
-        let right: usize = clusters(&self.text[st_b..]).take_while(|g| word_class(g) == c).map(count_chars).sum();
+        let right: usize = clusters(self.suffix(st_b)).take_while(|g| word_class(g) == c).map(count_chars).sum();
         (st - left, st + right)
     }
 
@@ -734,7 +750,7 @@ impl Bar {
     fn word_target(&self, forward: bool) -> usize {
         let (cur, cur_b) = self.char_to_byte(self.snap(self.cur));
         if forward {
-            let mut it = clusters(&self.text[cur_b..]).peekable();
+            let mut it = clusters(self.suffix(cur_b)).peekable();
             let mut n = 0;
             while let Some(&g) = it.peek() {
                 if word_class(g) != 0 {
@@ -756,7 +772,7 @@ impl Bar {
             let mut n = 0;
             let mut target_class = None;
             while let Some(prev_b) = gc.prev_boundary(&self.text, 0).ok().flatten() {
-                let g = &self.text[prev_b..end_b];
+                let g = self.segment(prev_b, end_b);
                 let wc = word_class(g);
                 match target_class {
                     None if wc == 0 => {}
@@ -785,13 +801,18 @@ impl Bar {
     }
 
     pub fn insert(&mut self, s: &str) {
-        let mut clean = String::with_capacity(s.len());
-        for c in s.chars() {
-            if !c.is_control() {
-                clean.push(c);
+        let mut clean;
+        let s = if plain_ascii(s) || !s.contains(char::is_control) {
+            s
+        } else {
+            clean = String::with_capacity(s.len());
+            for c in s.chars() {
+                if !c.is_control() {
+                    clean.push(c);
+                }
             }
-        }
-        let s = clean;
+            clean.as_str()
+        };
         if s.is_empty() {
             return;
         }
@@ -801,7 +822,7 @@ impl Bar {
         });
         let (_, ab) = self.char_to_byte(a);
         let (_, bb) = if a == b { (a, ab) } else { self.char_to_byte(b) };
-        if a < b && &self.text[ab..bb] == s.as_str() {
+        if a < b && self.segment(ab, bb) == s {
             (self.cur, self.anchor) = (b, None);
             return;
         }
@@ -809,15 +830,15 @@ impl Bar {
         let old_len = c.len_chars;
         let (dc, db) = (b - a, bb - ab);
         let s_ascii = s.is_ascii();
-        let s_plain = s_ascii && s.bytes().all(is_plain);
+        // After removing controls, every remaining ASCII byte is printable.
         let added = if s_ascii { s.len() } else { s.chars().count() };
-        crate::text::replace(&mut self.text, ab..bb, &s);
+        crate::text::replace(&mut self.text, ab..bb, s);
         c.len_chars = c.len_chars - dc + added;
         if a == 0 && b == old_len {
-            (c.ascii, c.plain) = (s_ascii, s_plain);
+            (c.ascii, c.plain) = (s_ascii, s_ascii);
         } else {
             c.ascii &= s_ascii;
-            c.plain &= s_plain;
+            c.plain &= s_ascii;
         }
         for m in &mut c.marks {
             if m.0 >= b {
@@ -919,7 +940,7 @@ impl Bar {
         }
         let (scroll, scroll_b) = self.char_to_byte(scroll);
         let (mut cx, mut ci, mut drawn_b, mut scratch) = (0, scroll, scroll_b, String::new());
-        for g in clusters(&self.text[scroll_b..]) {
+        for g in clusters(self.suffix(scroll_b)) {
             let n = g.chars().count();
             let (_, cw) = cluster_cell(g, cx, width, cur >= ci && cur < ci + n, &mut scratch);
             if cx + cw > width {
@@ -946,7 +967,7 @@ impl Bar {
         scratch: &mut String,
     ) -> (bool, Option<usize>, bool) {
         let (mut cx, mut ci, mut cur_fits, mut has_tab) = (0usize, sc, false, false);
-        for g in clusters(&self.text[sb..]) {
+        for g in clusters(self.suffix(sb)) {
             let n = g.chars().count();
             let is_cur = cur >= ci && cur < ci + n;
             has_tab |= g == "\t";
@@ -995,13 +1016,13 @@ impl Bar {
             let mut suf = if cur_b == len_b {
                 [ew; 4]
             } else {
-                let g = clusters(&self.text[cur_b..]).next().unwrap();
+                let g = clusters(self.suffix(cur_b)).next().unwrap();
                 dp_step([0; 4], g, width, true, &mut scratch)
             };
             let mut gc = self.gcur_at_boundary(cur_b);
             let (mut sb, mut sc) = (cur_b, cur);
             while let Some(prev_b) = gc.prev_boundary(&self.text, 0).ok().flatten() {
-                let g = &self.text[prev_b..sb];
+                let g = self.segment(prev_b, sb);
                 let next = dp_step(suf, g, width, false, &mut scratch);
                 if next[0] > width {
                     break;
@@ -1022,7 +1043,7 @@ impl Bar {
                 let (mut end_b, mut suf) = (len_b, [ew; 4]);
                 while end_b > scroll_b {
                     let Some(prev_b) = gc.prev_boundary(&self.text, 0).ok().flatten() else { break };
-                    let g = &self.text[prev_b..end_b];
+                    let g = self.segment(prev_b, end_b);
                     suf = dp_step(suf, g, width, prev_b == cur_b && cur_b < len_b, &mut scratch);
                     end_b = prev_b;
                 }
@@ -1032,7 +1053,7 @@ impl Bar {
                 (self.gcur_at_boundary(scroll_b), [tail_w + ew; 4])
             };
             while let Some(prev_b) = gc.prev_boundary(&self.text, 0).ok().flatten() {
-                let g = &self.text[prev_b..scroll_b];
+                let g = self.segment(prev_b, scroll_b);
                 let next = dp_step(suf, g, width, false, &mut scratch);
                 if next[0] > width {
                     break;
@@ -1066,13 +1087,13 @@ impl Bar {
             let len = self.text.len();
             let s = self.scroll.min(len);
             let e = (s + width).min(len);
-            (s..e).for_each(|i| emit(&self.text[i..i + 1], st_of(i, i + 1)));
+            (s..e).for_each(|i| emit(self.segment(i, i + 1), st_of(i, i + 1)));
             (cx, ci) = (e - s, e);
             e >= len
         } else {
             let scroll_b = self.byte_at(self.scroll);
             let mut drawn_b = scroll_b;
-            for g in clusters(&self.text[scroll_b..]) {
+            for g in clusters(self.suffix(scroll_b)) {
                 let n = g.chars().count();
                 let (shown, cw) = cluster_cell(g, cx, width, cur >= ci && cur < ci + n, &mut scratch);
                 if cx + cw > width {
@@ -1092,7 +1113,7 @@ impl Bar {
                 let (s, _) = cluster_cell(first, 0, width - cx, true, &mut scratch);
                 emit(s, 2);
                 if first.len() < self.hint.len() {
-                    emit(&crate::text::clean(&self.hint[first.len()..]), 3);
+                    emit(&crate::text::clean(crate::text::str_from(&self.hint, first.len())), 3);
                 }
             } else {
                 emit(" ", 2);
@@ -1121,7 +1142,7 @@ impl Bar {
         } else {
             let (scroll, scroll_b) = self.char_to_byte(scroll);
             let (mut cx, mut ci, mut hit_at, mut more_right, mut scratch) = (0, scroll, None, false, String::new());
-            for g in clusters(&self.text[scroll_b..]) {
+            for g in clusters(self.suffix(scroll_b)) {
                 let n = g.chars().count();
                 let (_, cw) = cluster_cell(g, cx, width, cur >= ci && cur < ci + n, &mut scratch);
                 if cx + cw > width {
@@ -1138,7 +1159,7 @@ impl Bar {
             }
             (hit_at.unwrap_or(ci), ci, more_right)
         };
-        let phys_right = drag && max_x >= term_w && term_w > 0 && col_x + 1 >= term_w && more_right;
+        let phys_right = drag && max_x >= term_w && term_w > 0 && col_x >= term_w - 1 && more_right;
         if (drag && col_x >= max_x) || phys_right {
             if drawn <= cur { self.step(cur, true) } else { drawn }
         } else {
@@ -1146,11 +1167,10 @@ impl Bar {
         }
     }
 
-    /// The corrected base before the last name, the byte offset of the last name in `self.text`, and the first
-    /// `most` matching folders: exact-case prefix matches take priority, falling back to case-insensitive matches
-    /// only when there are zero exact-case matches. The folder is read on a thread, one read at a time: while it
-    /// runs there is no match, and `poll` shows the hint when it ends.
-    fn matches(&mut self, root: &Path, most: usize) -> (String, usize, Vec<String>) {
+    /// The corrected base, partial name, and matching folders. Prefer exact case
+    /// across the whole listing before trying case-insensitive matches. The iterator
+    /// borrows the cached names, so a hint needs no list of its own.
+    fn matches(&mut self, root: &Path) -> (String, &str, impl Iterator<Item = &String>) {
         let cut = self.text.rfind('/').map_or(0, |i| i + 1);
         let (base, partial) = self.text.split_at(cut);
         let dir = if base.is_empty() { root.to_path_buf() } else { expand(base, root) };
@@ -1164,29 +1184,17 @@ impl Bar {
             Some((resolved, names)) => (resolved.as_deref(), names.as_slice()),
             None => (None, &[][..]),
         };
-        let mut found = Vec::new();
-        for name in all {
-            if found.len() == most {
-                break;
-            }
-            if name.starts_with(partial) {
-                found.push(name.clone());
-            }
-        }
-        if found.is_empty() {
-            for name in all {
-                if found.len() == most {
-                    break;
-                }
-                if strip_prefix_ci(name, partial).is_some() {
-                    found.push(name.clone());
-                }
-            }
-        }
+        let initial = partial.as_bytes().first();
+        let first = all
+            .iter()
+            .position(|name| initial.is_none() || (initial == name.as_bytes().first() && name.starts_with(partial)));
+        let found = all[first.unwrap_or(0)..].iter().filter(move |name| {
+            if first.is_some() { name.starts_with(partial) } else { strip_prefix_ci(name, partial).is_some() }
+        });
         let home = (resolved.is_some() && base.trim_start().trim_start_matches('"').starts_with('~'))
             .then(|| std::env::var_os("HOME").map(PathBuf::from))
             .flatten();
-        (effective_base(base, root, resolved, home.as_deref()), cut, found)
+        (effective_base(base, root, resolved, home.as_deref()), partial, found)
     }
 
     /// Takes the folder read when it ends, and shows the hint. Returns true when it ended.
@@ -1227,16 +1235,16 @@ impl Bar {
         }
         // Tab reads the folder again, so a folder made after the last read is a match.
         self.dirs = self.dirs.take().filter(|d| d.1.is_none());
-        let (effective_base, cut, names) = self.matches(root, usize::MAX);
+        let (effective_base, partial, matched) = self.matches(root);
+        let names: Vec<_> = matched.cloned().collect();
         if names.is_empty() {
             return;
         }
-        let partial = &self.text[cut..];
         if names.len() == 1 {
             self.set(format!("{effective_base}{}/", names[0]));
         } else {
             let shared = common(&names);
-            if strip_prefix_ci(&shared, partial).is_some_and(|rest| !rest.is_empty()) {
+            if strip_prefix_ci(shared, partial).is_some_and(|rest| !rest.is_empty()) {
                 self.set(format!("{effective_base}{shared}"));
             } else {
                 self.set(format!("{effective_base}{}", names[0]));
@@ -1251,17 +1259,23 @@ impl Bar {
             self.cycle = None;
         }
         self.clear_hint();
-        if self.at_end() && self.selection().is_none() && !self.text.is_empty() {
-            let (effective_base, cut, names) = self.matches(root, 1);
-            let partial = &self.text[cut..];
-            if !partial.is_empty()
-                && let Some(first) = names.first()
-                && let Some(rest) = strip_prefix_ci(first, partial)
-                && !rest.is_empty()
-            {
-                self.hint = rest.to_string();
-                self.hint_target = Some(format!("{effective_base}{first}/"));
-            }
+        if self.at_end()
+            && self.selection().is_none()
+            && !self.text.is_empty()
+            && let Some((hint, target)) = self.suggestion(root)
+        {
+            self.hint = hint;
+            self.hint_target = Some(target);
         }
+    }
+
+    fn suggestion(&mut self, root: &Path) -> Option<(String, String)> {
+        let (base, partial, mut names) = self.matches(root);
+        if partial.is_empty() {
+            return None;
+        }
+        let first = names.next()?;
+        let rest = strip_prefix_ci(first, partial)?;
+        (!rest.is_empty()).then(|| (rest.to_string(), format!("{base}{first}/")))
     }
 }

@@ -86,7 +86,7 @@ pub enum InputEvent {
     Mouse(MouseEvent),
     Paste(String),
     PasteTooLarge,
-    /// Number of key events dropped because they arrived after a paste end marker in the same `feed()` call.
+    /// Number of key and mouse events dropped because they arrived after a paste end marker in the same `feed()` call.
     PasteKeysIgnored(usize),
     FocusGained,
     FocusLost,
@@ -98,13 +98,11 @@ enum State {
         buf: Vec<u8>,
         esc_since: Option<Instant>,
     },
-    /// Inside `ESC [ 200 ~... ESC [ 201 ~`. Holds at most `max_paste` bytes; on overflow, drops `data` immediately
-    /// and scans only a 6-byte sliding tail window until `ESC [ 201 ~` arrives.
+    /// Inside a bracketed paste. Keep a possible terminator separate from the payload.
+    /// On overflow, release the data and keep looking for the same terminator.
     Paste {
-        data: Vec<u8>,
-        tail: [u8; 6],
-        tail_len: usize,
-        overflow: bool,
+        data: Option<Vec<u8>>,
+        matched: usize,
     },
     /// An OSC/DCS/APC/PM introducer (`ESC ]`, `ESC P`, `ESC _` or `ESC ^`) with no body byte yet.
     ///
@@ -132,6 +130,18 @@ enum State {
     CsiSkip,
 }
 
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+fn append_paste(data: &mut Option<Vec<u8>>, bytes: &[u8], max: usize) {
+    if let Some(out) = data {
+        if bytes.len() > max - out.len() {
+            *data = None;
+        } else {
+            out.extend_from_slice(bytes);
+        }
+    }
+}
+
 impl State {
     fn normal() -> Self {
         State::Normal { buf: Vec::with_capacity(32), esc_since: None }
@@ -154,12 +164,7 @@ pub struct VtParser {
 
 impl VtParser {
     pub fn new(max_paste: usize) -> Self {
-        Self {
-            max_paste,
-            state: State::Normal { buf: Vec::with_capacity(32), esc_since: None },
-            queue: VecDeque::new(),
-            behind: false,
-        }
+        Self { max_paste, state: State::normal(), queue: VecDeque::new(), behind: false }
     }
 
     pub fn next_event(&mut self) -> Option<InputEvent> {
@@ -237,7 +242,7 @@ impl VtParser {
         let _ = self.feed_inner(bytes, now, false);
     }
 
-    /// Feeds trailing bytes from a tainted post-paste burst, dropping every `Key` event while keeping non-key events
+    /// Feeds trailing bytes from a tainted post-paste burst, dropping key and mouse events while keeping the rest
     /// and returning how many keys were dropped.
     pub(crate) fn feed_tainted(&mut self, bytes: &[u8], now: Instant) -> usize {
         self.feed_inner(bytes, now, true).1
@@ -281,8 +286,20 @@ impl VtParser {
         // Resolve an expired Escape or introducer before later bytes are interpreted as its chord or body
         self.flush_esc(now);
         let start = if tainted { tainted_start } else { self.queue.len() };
-        for &b in bytes {
-            self.push_byte(b, now);
+        let mut rest = bytes;
+        while let Some((&b, tail)) = rest.split_first() {
+            if let State::Paste { data, matched: 0 } = &mut self.state
+                && b != PASTE_END[0]
+            {
+                // Everything up to the next Escape is paste data, even across input reads.
+                let n = crate::simd::find_byte(rest, PASTE_END[0]).unwrap_or(rest.len());
+                let (plain, next) = rest.split_at(n);
+                append_paste(data, plain, self.max_paste);
+                rest = next;
+            } else {
+                self.push_byte(b, now);
+                rest = tail;
+            }
         }
         let saw_paste =
             self.queue.iter().skip(start).position(|e| matches!(e, InputEvent::Paste(_) | InputEvent::PasteTooLarge));
@@ -301,15 +318,13 @@ impl VtParser {
 
     #[inline(never)]
     fn drop_tainted_from(&mut self, from: usize) -> usize {
-        let mut dropped = 0;
-        for ev in self.queue.split_off(from) {
-            if matches!(ev, InputEvent::Key(_) | InputEvent::Mouse(_)) {
-                dropped += 1;
-            } else {
-                self.queue.push_back(ev);
-            }
-        }
-        dropped
+        let mut seen = 0;
+        let len = self.queue.len();
+        self.queue.retain(|ev| {
+            seen += 1;
+            seen <= from || !matches!(ev, InputEvent::Key(_) | InputEvent::Mouse(_))
+        });
+        len - self.queue.len()
     }
 
     /// Starts the Escape wait again for a lone Escape that came behind keys, once those keys have run. frn reads no
@@ -372,33 +387,21 @@ impl VtParser {
 
     fn push_byte(&mut self, b: u8, now: Instant) {
         match &mut self.state {
-            State::Paste { data, tail, tail_len, overflow } => {
-                if *tail_len < 6 {
-                    tail[*tail_len] = b;
-                    *tail_len += 1;
-                } else {
-                    let out = tail[0];
-                    tail.copy_within(1..6, 0);
-                    tail[5] = b;
-                    if !*overflow {
-                        if data.len() >= self.max_paste {
-                            *overflow = true;
-                            data.clear();
-                            data.shrink_to_fit();
-                        } else {
-                            data.push(out);
-                        }
-                    }
-                }
-                if *tail_len == 6 && tail == b"\x1b[201~" {
-                    let ov = *overflow;
-                    let raw = std::mem::take(data);
-                    self.state = State::Normal { buf: Vec::with_capacity(32), esc_since: None };
-                    if ov {
-                        self.queue.push_back(InputEvent::PasteTooLarge);
-                    } else {
-                        let text = decode_paste(raw, self.max_paste);
+            State::Paste { data, matched } => {
+                if b == PASTE_END[*matched] {
+                    *matched += 1;
+                    if *matched == PASTE_END.len() {
+                        let text = data.take().and_then(|v| decode_paste(v, self.max_paste));
+                        self.state = State::normal();
                         self.queue.push_back(text.map_or(InputEvent::PasteTooLarge, InputEvent::Paste));
+                    }
+                } else {
+                    // The only Escape in the marker is its first byte. A mismatch
+                    // releases the whole prefix, and this byte can start a new one.
+                    append_paste(data, &PASTE_END[..*matched], self.max_paste);
+                    *matched = usize::from(b == PASTE_END[0]);
+                    if *matched == 0 {
+                        append_paste(data, &[b], self.max_paste);
                     }
                 }
             }
@@ -406,12 +409,11 @@ impl VtParser {
                 if b == 0x1b {
                     self.state = State::pending_esc(now);
                 } else if (0x40..=0x7e).contains(&b) {
-                    self.state = State::Normal { buf: Vec::with_capacity(32), esc_since: None };
+                    self.state = State::normal();
                 }
             }
             State::Intro { intro, .. } => {
-                // A first byte that starts no reply is typing, so the chord and the byte run at once
-                //. Else `Held` holds it.
+                // When the first byte cannot start a reply, handle the chord and the byte immediately.
                 let intro = *intro;
                 self.state = State::Held { intro, bytes: Vec::new(), saw_esc: false, last: now };
                 if !may_start_reply(intro, b) {
@@ -455,7 +457,7 @@ impl VtParser {
                 match action {
                     ParseAction::More => {}
                     ParseAction::StartPaste => {
-                        self.state = State::Paste { data: Vec::new(), tail: [0; 6], tail_len: 0, overflow: false };
+                        self.state = State::Paste { data: Some(Vec::new()), matched: 0 };
                     }
                     ParseAction::SkipString => {
                         // `b` is the introducer of `ESC ]`, `ESC P`, `ESC _` or `ESC ^`.
@@ -491,7 +493,7 @@ impl VtParser {
 /// `intro`: a number (OSC colours and clipboard, DCS DECRQSS and XTGETTCAP), `>` or `!` (DCS XTVERSION and DA3) or
 /// `G` (APC kitty graphics). PM has no reply, and no reply has an empty body, so a BEL (also a legacy `Ctrl-G`) or an
 /// `Esc` right after the introducer is typing. Other replies, such as a title
-/// report (`OSC l`) or a kitty remote-control answer (`DCS @kitty-cmd`), become keys (limit L3).
+/// report (`OSC l`) or a kitty remote-control answer (`DCS @kitty-cmd`), become keys.
 fn may_start_reply(intro: u8, b: u8) -> bool {
     match intro {
         b']' => b.is_ascii_digit(),
@@ -514,15 +516,18 @@ enum ParseAction {
 
 /// Lossily decodes a paste like `String::from_utf8_lossy` (one U+FFFD per invalid chunk), rejecting it as soon as the
 /// decoded length would exceed `max` without allocating the converted text, then allocating exactly once.
-fn decode_paste(raw: Vec<u8>, max: usize) -> Option<String> {
+pub(crate) fn decode_paste(raw: Vec<u8>, max: usize) -> Option<String> {
+    if raw.len() > max {
+        return None;
+    }
     let raw = match String::from_utf8(raw) {
-        Ok(text) => return (text.len() <= max).then_some(text),
+        Ok(text) => return Some(text),
         Err(e) => e.into_bytes(),
     };
     let replacement = char::REPLACEMENT_CHARACTER.len_utf8();
     let mut len = 0usize;
     for chunk in raw.utf8_chunks() {
-        len += chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { replacement };
+        len = len.checked_add(chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { replacement })?;
         if len > max {
             return None;
         }
@@ -537,39 +542,37 @@ fn decode_paste(raw: Vec<u8>, max: usize) -> Option<String> {
     Some(text)
 }
 
+/// Final bytes shared by SS3 and CSI cursor and function keys. CSI R
+/// has a separate, stricter check because it can be a cursor report.
+fn cursor_or_function(b: u8) -> Option<KeyCode> {
+    Some(match b {
+        b'P'..=b'S' => KeyCode::F(b - b'P' + 1),
+        b'A' => KeyCode::Up,
+        b'B' => KeyCode::Down,
+        b'C' => KeyCode::Right,
+        b'D' => KeyCode::Left,
+        b'H' => KeyCode::Home,
+        b'F' => KeyCode::End,
+        _ => return None,
+    })
+}
+
 #[inline(never)]
 fn parse_normal(buf: &[u8]) -> ParseAction {
-    if buf[0] != 0x1b {
-        return parse_single(buf, KeyModifiers::NONE);
-    }
-    if buf.len() == 1 {
-        return ParseAction::More;
-    }
-    match buf[1] {
-        b'[' => parse_csi(buf),
-        b'O' => {
-            if buf.len() < 3 {
-                return ParseAction::More;
-            }
-            let code = match buf[2] {
-                b'P' => KeyCode::F(1),
-                b'Q' => KeyCode::F(2),
-                b'R' => KeyCode::F(3),
-                b'S' => KeyCode::F(4),
-                b'A' => KeyCode::Up,
-                b'B' => KeyCode::Down,
-                b'C' => KeyCode::Right,
-                b'D' => KeyCode::Left,
-                b'H' => KeyCode::Home,
-                b'F' => KeyCode::End,
-                _ => return ParseAction::Drop,
-            };
-            ParseAction::Emit(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+    match buf {
+        [0x1b] | [0x1b, b'O'] => ParseAction::More,
+        [0x1b, b'[', ..] => parse_csi(buf),
+        [0x1b, b'O', last, ..] => match cursor_or_function(*last) {
+            Some(code) => ParseAction::Emit(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))),
+            None => ParseAction::Drop,
+        },
+        [0x1b, b']' | b'P' | b'_' | b'^', ..] => ParseAction::SkipString,
+        [0x1b, 0x1b, ..] => ParseAction::EmitEscKeepEsc,
+        [0x1b, 0x7f | 0x08, ..] => {
+            ParseAction::Emit(InputEvent::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT)))
         }
-        b']' | b'P' | b'_' | b'^' => ParseAction::SkipString,
-        0x1b => ParseAction::EmitEscKeepEsc,
-        0x7f | 0x08 => ParseAction::Emit(InputEvent::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT))),
-        _ => parse_single(&buf[1..], KeyModifiers::ALT),
+        [0x1b, rest @ ..] => parse_single(rest, KeyModifiers::ALT),
+        _ => parse_single(buf, KeyModifiers::NONE),
     }
 }
 
@@ -610,7 +613,7 @@ fn parse_single(slice: &[u8], extra: KeyModifiers) -> ParseAction {
     }
 }
 
-#[inline(never)]
+#[inline]
 fn parse_csi(buf: &[u8]) -> ParseAction {
     if buf.len() < 3 {
         return ParseAction::More;
@@ -661,34 +664,23 @@ fn parse_csi(buf: &[u8]) -> ParseAction {
     match last {
         b'u' => parse_csi_u(body).map_or(ParseAction::Drop, ParseAction::Emit),
         b'~' => parse_csi_tilde(body).map_or(ParseAction::Drop, ParseAction::Emit),
-        b'A' | b'B' | b'C' | b'D' | b'H' | b'F' | b'P' | b'Q' | b'R' | b'S' => {
-            if last == b'R' {
-                // `ESC [ <row>; <col> R` is a cursor position report (CPR). Only `1;<mod>` (modified xterm F3, or
-                // kitty `1;<mod>:<kind>`) decodes as F3; unmodified F3 arrives as SS3 `ESC O R`.
-                let mut parts = body.split(';');
-                let (Some("1"), Some(second), None) = (parts.next(), parts.next(), parts.next()) else {
-                    return ParseAction::Drop;
-                };
-                let Some((mods, kind)) = parse_strict_mod_kind(second) else {
-                    return ParseAction::Drop;
-                };
-                if mods == KeyModifiers::NONE && !second.as_bytes().contains(&b':') {
-                    return ParseAction::Drop;
-                }
-                return ParseAction::Emit(InputEvent::Key(KeyEvent::new_with_kind(KeyCode::F(3), mods, kind)));
-            }
-            let code = match last {
-                b'A' => KeyCode::Up,
-                b'B' => KeyCode::Down,
-                b'C' => KeyCode::Right,
-                b'D' => KeyCode::Left,
-                b'H' => KeyCode::Home,
-                b'F' => KeyCode::End,
-                b'P' => KeyCode::F(1),
-                b'Q' => KeyCode::F(2),
-                b'S' => KeyCode::F(4),
-                _ => return ParseAction::Drop,
+        b'R' => {
+            // `ESC [ <row>; <col> R` is a cursor position report (CPR). Only `1;<mod>` (modified xterm F3, or
+            // kitty `1;<mod>:<kind>`) decodes as F3; unmodified F3 arrives as SS3 `ESC O R`.
+            let mut parts = body.split(';');
+            let (Some("1"), Some(second), None) = (parts.next(), parts.next(), parts.next()) else {
+                return ParseAction::Drop;
             };
+            let Some((mods, kind)) = parse_strict_mod_kind(second) else {
+                return ParseAction::Drop;
+            };
+            if mods == KeyModifiers::NONE && !second.as_bytes().contains(&b':') {
+                return ParseAction::Drop;
+            }
+            ParseAction::Emit(InputEvent::Key(KeyEvent::new_with_kind(KeyCode::F(3), mods, kind)))
+        }
+        _ => {
+            let Some(code) = cursor_or_function(last) else { return ParseAction::Drop };
             let (mods, kind) = if body.is_empty() {
                 (KeyModifiers::NONE, KeyEventKind::Press)
             } else {
@@ -704,7 +696,6 @@ fn parse_csi(buf: &[u8]) -> ParseAction {
             };
             ParseAction::Emit(InputEvent::Key(KeyEvent::new_with_kind(code, mods, kind)))
         }
-        _ => ParseAction::Drop,
     }
 }
 
@@ -2079,7 +2070,7 @@ mod unix_io {
         pub(crate) fn set_taint_quiet_for_test(&mut self, d: Duration) {
             self.taint_quiet_for_test = d;
             if let Some(until) = self.paste_quiet_until {
-                self.paste_quiet_until = Some(until.min(Instant::now() + d));
+                self.paste_quiet_until = Some(until.min(crate::slow::deadline(d)));
             }
         }
 
@@ -2246,7 +2237,7 @@ mod unix_io {
                         }
                         let now = Instant::now();
                         self.note_tainted_read(now);
-                        let d = self.parser.feed_tainted(&buf[..m], now);
+                        let d = self.parser.feed_tainted(crate::text::slice_to(buf, m), now);
                         self.paste_dropped = self.paste_dropped.saturating_add(d);
                     }
                 }
@@ -2408,7 +2399,7 @@ mod unix_io {
                 None => return Ok(false),
             }
             let allow_wait = wait_limit.is_some();
-            let pass_end = Some(Instant::now() + wait_limit.unwrap_or(MAX_DRAIN_PASS));
+            let pass_end = Some(crate::slow::deadline(wait_limit.unwrap_or(MAX_DRAIN_PASS)));
             let mut buf = [0u8; 4096];
             let (tty, wake, timer) = (self.tty, self.wake_fd, self.timer.as_raw_fd());
             let Some(n) = Self::read_keys(tty, &mut buf)? else { return Ok(true) };
@@ -2423,11 +2414,11 @@ mod unix_io {
             let now = Instant::now();
             let was_tainted = self.paste_tainted;
             let saw_paste = if was_tainted {
-                let d = self.parser.feed_tainted(&buf[..n], now);
+                let d = self.parser.feed_tainted(crate::text::slice_to(&buf, n), now);
                 self.paste_dropped = self.paste_dropped.saturating_add(d);
                 true
             } else {
-                self.parser.feed_seen_paste(&buf[..n], now, seen)
+                self.parser.feed_seen_paste(crate::text::slice_to(&buf, n), now, seen)
             };
             if saw_paste {
                 self.paste_tainted = true;
@@ -2956,7 +2947,7 @@ mod parser_regressions {
     #[test]
     fn a_string_drops_only_when_its_parts_come_within_the_escape_wait_and_end_with_bel_or_st() {
         // frn drops a reply only at its BEL or ST. A part that comes after a gap of more than
-        // `ESC_WAIT` shows typing, so the bytes come back as keys after the Alt chord (limit L3).
+        // `ESC_WAIT` shows typing, so the bytes come back as keys after the Alt chord.
         let y = one(b"y");
         assert_eq!(timed(&[(0, b"\x1b]11;rgb"), (20, b":0/0"), (40, b"/0\x1b"), (45, b"\\y")]), [y]);
         assert_eq!(timed(&[(0, b"\x1bP1$r"), (20, b"0m"), (40, b"\x07y")]), [y]);
@@ -2988,7 +2979,7 @@ mod parser_regressions {
     #[test]
     fn an_overlong_string_comes_back_as_keys() {
         // A body longer than `MAX_SEQ_BYTES` shows typing, so the bytes come back as keys after
-        // the Alt chord, and the bytes after the cap are keys too (limit L3).
+        // the Alt chord, and the bytes after the cap are keys too.
         let got = keys(&[&framed(b"\x1b]1", b'a', 300, b"\x07x")]);
         assert_eq!(
             (got.len(), got[0], got[1], got[2], got[303]),
@@ -3005,6 +2996,27 @@ mod parser_regressions {
     #[test]
     fn linux_console_function_keys() {
         assert_eq!(keys(&[b"\x1b[[Ax\x1b[[E"]), [KeyCode::F(1), KeyCode::Char('x'), KeyCode::F(5)]);
+    }
+
+    #[test]
+    fn partial_paste_markers_are_data_at_every_read_boundary() {
+        let text = "ab\x1b[20x\x1b\x1b[201";
+        let bytes = format!("\x1b[200~{text}\x1b[201~");
+        for i in 0..=bytes.len() {
+            let parts = [&bytes.as_bytes()[..i], &bytes.as_bytes()[i..]];
+            assert_eq!(events(text.len(), &parts), [InputEvent::Paste(text.into())]);
+            assert_eq!(events(text.len() - 1, &parts), [InputEvent::PasteTooLarge]);
+        }
+        // Discard keys after either paste, but retain the second paste and focus change.
+        assert_eq!(
+            events(1, &[b"\x1b[200~ab\x1b[201~x\x1b[200~z\x1b[201~y\x1b[I"]),
+            [
+                InputEvent::PasteTooLarge,
+                InputEvent::Paste("z".into()),
+                InputEvent::FocusGained,
+                InputEvent::PasteKeysIgnored(2)
+            ]
+        );
     }
 
     #[test]

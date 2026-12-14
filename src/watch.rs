@@ -58,9 +58,10 @@ impl WatchHit {
 #[cfg(feature = "watch")]
 mod imp {
     use super::WatchHit;
+    use std::borrow::Cow;
     use std::collections::{HashMap, HashSet};
-    use std::ffi::{CString, OsStr, OsString};
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::ffi::{OsStr, OsString};
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::{Component, Path, PathBuf};
     use std::sync::{
@@ -171,7 +172,10 @@ mod imp {
         )
     }
 
-    fn unescape_mount_path(raw: &str) -> String {
+    fn unescape_mount_path(raw: &str) -> Cow<'_, str> {
+        if !raw.as_bytes().contains(&b'\\') {
+            return Cow::Borrowed(raw);
+        }
         let mut out = String::with_capacity(raw.len());
         let bytes = raw.as_bytes();
         let mut i = 0;
@@ -187,17 +191,22 @@ mod imp {
                 i += ch.len_utf8();
             }
         }
-        out
+        Cow::Owned(out)
     }
 
-    fn parse_mountinfo(info: &str) -> Vec<(PathBuf, bool)> {
+    /// Admission checks the path and the prefixes built by walking its components, including any `..`.
+    /// A mount covering any of those prefixes also covers the full path in this lexical comparison.
+    fn parse_mountinfo(path: &Path, info: &str) -> Vec<(PathBuf, bool)> {
         let mut out = Vec::new();
         for line in info.lines() {
             let Some(sep) = crate::simd::find(line, " - ") else { continue };
             let (left, right) = (&line[..sep], &line[sep + 3..]);
             let Some(raw_mp) = left.split(' ').nth(4) else { continue };
             let Some(fs_type) = right.split(' ').next() else { continue };
-            out.push((PathBuf::from(unescape_mount_path(raw_mp)), is_local_fs_name(fs_type)));
+            let mp = unescape_mount_path(raw_mp);
+            if path.starts_with(mp.as_ref()) {
+                out.push((PathBuf::from(mp.into_owned()), is_local_fs_name(fs_type)));
+            }
         }
         out
     }
@@ -208,7 +217,7 @@ mod imp {
         }
         let mut best: Option<(usize, bool)> = None;
         for (mp, local) in mounts {
-            if path == mp || path.starts_with(mp) {
+            if path.starts_with(mp) {
                 let len = mp.as_os_str().len();
                 if best.is_none_or(|(b, _)| len >= b) {
                     best = Some((len, *local));
@@ -220,12 +229,27 @@ mod imp {
 
     #[cfg(test)]
     pub fn mountinfo_local_in(path: &Path, info: &str) -> bool {
-        mountinfo_local_entries(path, &parse_mountinfo(info))
+        mountinfo_local_entries(path, &parse_mountinfo(path, info))
+    }
+
+    #[test]
+    fn mount_hints_keep_each_parent_and_the_last_mount_at_a_given_path() {
+        let info = r"1 0 0:1 / / rw - ext4 root rw
+2 1 0:2 / /mnt/data\040set rw - nfs remote rw
+3 2 0:3 / /mnt/data\040set/local rw - proc proc rw
+4 2 0:4 / /mnt/data\040set/local rw - tmpfs local rw
+5 1 0:5 / /mnt/data rw - ext4 other rw";
+        let path = Path::new("/mnt//data set/./local/file");
+        let mounts = parse_mountinfo(path, info);
+        assert!(mountinfo_local_entries(path, &mounts));
+        assert!(!mountinfo_local_entries(Path::new("/mnt/data set"), &mounts));
+        assert!(mountinfo_local_entries(Path::new("/mnt"), &mounts));
+        assert!(!mountinfo_local_in(Path::new("/mnt/data set/../data"), info));
     }
 
     /// No-follow, no-automount `statx`-only probe returning `(dev, mode)` without invoking `name_to_handle_at`.
     fn statx_dev_mode(dir: i32, rel: &Path) -> Option<(u64, u32)> {
-        let c = CString::new(rel.as_os_str().as_bytes()).ok()?;
+        let c = crate::fsio::cstring(rel).ok()?;
         let empty = if rel.as_os_str().is_empty() { libc::AT_EMPTY_PATH } else { 0 };
         let flags = empty | libc::AT_NO_AUTOMOUNT | libc::AT_SYMLINK_NOFOLLOW;
         // SAFETY: `statx` is plain data and all zero bytes is valid; `c` stays live for the syscall.
@@ -246,18 +270,9 @@ mod imp {
     }
 
     fn openat2_flags(base: i32, rel: &Path, flags: libc::c_int) -> Option<std::fs::File> {
-        let c = CString::new(rel.as_os_str().as_bytes()).ok()?;
-        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-        how.flags = (flags | libc::O_CLOEXEC) as u64;
-        how.resolve = libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS;
-        // SAFETY: `base` is an open directory descriptor and `c`/`how` stay live for the syscall.
-        let fd = unsafe { libc::syscall(libc::SYS_openat2, base, c.as_ptr(), &how, size_of_val(&how)) };
-        if fd < 0 {
-            None
-        } else {
-            // SAFETY: `openat2` returned a newly opened owned descriptor.
-            Some(unsafe { std::fs::File::from_raw_fd(fd as i32) })
-        }
+        let c = crate::fsio::cstring(rel).ok()?;
+        let resolve = libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS;
+        crate::fsio::openat2_raw(base, &c, (flags | libc::O_CLOEXEC) as u64, resolve).ok()
     }
 
     fn openat2_no_xdev(base: i32, rel: &Path) -> Option<std::fs::File> {
@@ -271,7 +286,8 @@ mod imp {
     fn open_local_dir(path: &Path, anchor: Option<&Path>) -> Option<std::fs::File> {
         #[cfg(test)]
         crate::tests::wait_if_held(&path.join(".frn-watch-admit"));
-        let mounts = crate::fsio::read_to_string(Path::new("/proc/self/mountinfo")).ok().map(|s| parse_mountinfo(&s));
+        let mounts =
+            crate::fsio::read_to_string(Path::new("/proc/self/mountinfo")).ok().map(|s| parse_mountinfo(path, &s));
         let local_hint = |p: &Path| mounts.as_deref().is_none_or(|m| mountinfo_local_entries(p, m));
         if !local_hint(path) {
             return None;
@@ -429,10 +445,10 @@ mod imp {
         pub fn new() -> Option<Self> {
             let mut w = Self {
                 fd: -1,
-                by_path: HashMap::new(),
+                by_path: crate::new_map(),
                 by_wd: Vec::new(),
                 ignoring: Vec::new(),
-                owed: HashSet::new(),
+                owed: crate::new_set(),
                 admitting: Vec::new(),
                 admit_live: Arc::new(AtomicUsize::new(0)),
                 #[cfg(test)]
@@ -531,7 +547,7 @@ mod imp {
 
         fn drop_under(&mut self, roots: &HashSet<PathBuf>) -> HashSet<PathBuf> {
             self.invalidate_admitting(roots);
-            let mut doomed = HashSet::new();
+            let mut doomed = crate::new_set();
             for p in self.by_path.keys() {
                 if p.ancestors().any(|a| roots.contains(a)) {
                     doomed.insert(p.clone());
@@ -654,13 +670,13 @@ mod imp {
         #[cfg(test)]
         pub fn sync(&mut self, dirs: impl IntoIterator<Item = PathBuf>) -> bool {
             let dirs: Vec<PathBuf> = dirs.into_iter().collect();
-            self.sync_with_budget(&dirs, Duration::from_millis(200))
+            self.sync_with_budget(dirs, Duration::from_millis(200))
         }
 
         /// Bounded off-thread UI-thread variant of `sync`: shares a tiny total deadline across the batch (5 ms in
         /// production) so fast local filesystems attach watches on the first pass while any stalled mount falls back
         /// to polling without freezing the UI thread.
-        pub fn sync_nonblocking(&mut self, dirs: &[PathBuf]) -> bool {
+        pub fn sync_nonblocking(&mut self, dirs: Vec<PathBuf>) -> bool {
             const BUDGET: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5 });
             self.sync_with_budget(dirs, BUDGET)
         }
@@ -669,7 +685,7 @@ mod imp {
         #[cfg(test)]
         pub fn sync_nowait(&mut self, dirs: impl IntoIterator<Item = PathBuf>) -> bool {
             let dirs: Vec<PathBuf> = dirs.into_iter().collect();
-            self.sync_with_budget(&dirs, Duration::ZERO)
+            self.sync_with_budget(dirs, Duration::ZERO)
         }
 
         fn attach_watch(&mut self, path: PathBuf, dir: &std::fs::File) -> Result<bool, ()> {
@@ -679,7 +695,7 @@ mod imp {
                 return Err(());
             }
             let fd_path = crate::fsio::fd_path(dir);
-            let Ok(c) = CString::new(fd_path.as_os_str().as_bytes()) else { return Ok(false) };
+            let Ok(c) = crate::fsio::cstring(&fd_path) else { return Ok(false) };
             // SAFETY: `self.fd` is valid and `c` names the verified local `O_PATH` directory handle.
             let wd = unsafe { libc::inotify_add_watch(self.fd, c.as_ptr(), MASK) };
             if wd < 0 {
@@ -694,7 +710,7 @@ mod imp {
         }
 
         #[inline(never)]
-        fn sync_with_budget(&mut self, dirs: &[PathBuf], wait_budget: Duration) -> bool {
+        fn sync_with_budget(&mut self, dirs: Vec<PathBuf>, wait_budget: Duration) -> bool {
             if crate::input::job_pending() {
                 self.all_local = false;
                 return false;
@@ -702,20 +718,23 @@ mod imp {
             if self.fd < 0 && !self.reset() {
                 return true;
             }
-            let mut want_order = Vec::new();
-            let mut want = HashSet::new();
+            // Reuse the caller's paths for membership. Only new admissions need a second
+            // owned path, in the caller's priority order.
+            let anchor = dirs.first().cloned();
+            let mut missing = Vec::new();
+            let mut want = HashSet::with_capacity(dirs.len().min(MAX_WATCHES));
             let mut capped = false;
             for dir in dirs {
-                if want.len() >= MAX_WATCHES && !want.contains(dir) {
+                if want.len() >= MAX_WATCHES && !want.contains(&dir) {
                     capped = true;
                     break;
                 }
-                if want.insert(dir.clone()) {
-                    want_order.push(dir.clone());
+                if !self.by_path.contains_key(&dir) && !want.contains(&dir) {
+                    missing.push(dir.clone());
                 }
+                want.insert(dir);
             }
-            let anchor = want_order.first().cloned();
-            let mut stale = HashSet::new();
+            let mut stale = crate::new_set();
             for p in self.by_path.keys() {
                 if !want.contains(p) {
                     stale.insert(p.clone());
@@ -723,12 +742,9 @@ mod imp {
             }
             self.drop_paths(&stale);
             self.admitting.retain(|(p, _)| want.contains(p));
-            let deadline = (!wait_budget.is_zero()).then(|| Instant::now() + wait_budget);
-            let mut ok_all = !capped && !want_order.is_empty();
-            for path in want_order {
-                if self.by_path.contains_key(path.as_path()) {
-                    continue;
-                }
+            let deadline = (!wait_budget.is_zero()).then(|| crate::slow::deadline(wait_budget));
+            let mut ok_all = !capped && !want.is_empty();
+            for path in missing {
                 if crate::input::job_pending() {
                     self.all_local = false;
                     return false;
@@ -753,8 +769,7 @@ mod imp {
                     }
                     continue;
                 }
-                // Acquire a live-worker RAII permit and launch via `try_spawn_bg` (never queueing behind a stalled
-                // tree listing on the same key).
+                // Never queue an admission behind a stalled listing on the same path.
                 let mut rx_opt = None;
                 let mut tries = 0u8;
                 loop {
@@ -763,18 +778,17 @@ mod imp {
                     };
                     let (tx, rx) = crate::slow::once();
                     let (p, anc) = (path.clone(), anchor.clone());
-                    if crate::slow::try_spawn_bg(&path, move || {
+                    if crate::slow::try_spawn_bg_then(&path, move || {
                         let res = open_local_dir(&p, anc.as_deref());
-                        // Drop the permit before signaling `tx` so sequential fast admits see the freed slot at once;
-                        // RAII drop still releases the permit if `open_local_dir` ever unwinds.
+                        // A replacement can need another admission immediately after the first one.
+                        // Release both the permit and the worker's claim on the path before waking the caller.
                         drop(permit);
-                        tx.send(res);
+                        move || tx.send(res)
                     }) {
                         rx_opt = Some(rx);
                         break;
                     }
-                    // If a previous fast watch worker on this key just signaled `tx` microseconds ago and is clearing
-                    // `slow::QUEUE`, yield briefly within budget before giving up (never blocking on stalled mounts).
+                    // A different read may be finishing on this path. Yield briefly within the same budget.
                     tries += 1;
                     if deadline.is_none_or(|end| tries >= 8 || Instant::now() >= end) {
                         break;
@@ -842,14 +856,14 @@ mod imp {
                 hit.deferred = true;
                 return hit;
             }
-            let mut seen = HashSet::new();
+            let mut seen = crate::new_set();
             // Descriptors of structurally changed folders, and encoded `(wd, name)` keys for entry renames (`named`)
             // and file content-only events (`content_named`), reusing `HashSet<PathBuf>` with zero extra table types.
             let mut touched: Vec<i32> = Vec::new();
-            let mut named: HashSet<PathBuf> = HashSet::new();
-            let mut content_named: HashSet<PathBuf> = HashSet::new();
+            let mut named: HashSet<PathBuf> = crate::new_set();
+            let mut content_named: HashSet<PathBuf> = crate::new_set();
             // The spellings of the descriptors that the drain forgot.
-            let mut removed: HashSet<PathBuf> = HashSet::new();
+            let mut removed: HashSet<PathBuf> = crate::new_set();
             let mut reads = 0;
             let mut buf = [0u8; 4096];
             let hdr_len = std::mem::size_of::<libc::inotify_event>();
@@ -918,7 +932,7 @@ mod imp {
                             wd_insert(&mut touched, ev.wd);
                         } else if ev.mask & libc::IN_ATTRIB != 0 && ((ev.mask & libc::IN_ISDIR) != 0 || name.is_empty())
                         {
-                            // Directory permission/metadata changes can affect readability or chain probing.
+                            // Directory permission/metadata changes can affect whether frn can read the folder.
                             wd_insert(&mut touched, ev.wd);
                         } else if ev.mask & CONTENT != 0 && !name.is_empty() {
                             // Content-only file events never trigger a folder re-list.
@@ -961,7 +975,7 @@ mod imp {
                 }
             }
             if !content_named.is_empty() {
-                let mut seen_files: HashSet<PathBuf> = HashSet::new();
+                let mut seen_files: HashSet<PathBuf> = crate::new_set();
                 for encoded in &content_named {
                     let Some((wd, name)) = decode_wd_name(encoded) else { continue };
                     let file_name = OsStr::from_bytes(name);
@@ -1568,7 +1582,7 @@ mod imp {
         pub fn drop_subtrees(&mut self, _roots: &mut HashSet<PathBuf>) -> bool {
             true
         }
-        pub fn sync_nonblocking(&mut self, _dirs: &[PathBuf]) -> bool {
+        pub fn sync_nonblocking(&mut self, _dirs: Vec<PathBuf>) -> bool {
             true
         }
     }

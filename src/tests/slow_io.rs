@@ -107,7 +107,7 @@ fn ctrl_n_up_and_down_step_from_the_new_row_when_the_root_listing_comes_late() {
 
 #[test]
 fn the_end_of_a_background_call_wakes_the_main_loop() {
-    // O01: a sent result and a lost sender both make the eventfd readable, so the loop needs no poll timer. The channel
+    // A sent result and a lost sender both make the eventfd readable, so the loop needs no poll timer. The channel
     // writes an eventfd of this test only, so no other test can cause the wake.
     use std::sync::mpsc::TryRecvError;
     // SAFETY: `eventfd` takes no pointers; the test closes the descriptor at the end.
@@ -160,7 +160,7 @@ fn a_slow_root_and_a_slow_first_file_share_one_wait_before_the_first_frame() {
     assert!(took < crate::slow::WAIT + Duration::from_millis(300), "the start took {took:?}");
     assert_eq!(app.tree.selected().map(|r| r.name.as_str()), Some("inner.md"));
     assert!(app.view.as_ref().is_some_and(|v| v.content == Content::Note("loading".into())), "the preview loads");
-    // R10 of the speed review with the wake eventfd (O01): the main loop sleeps in poll(2) until a background call ends,
+    // The main loop sleeps in poll(2) until a background call ends,
     // so the preview shows when its read ends, with no timer and no spin.
     let loading = |a: &App| a.view.as_ref().is_some_and(|v| v.content == Content::Note("loading".into()));
     assert!(loading(&app));
@@ -407,8 +407,7 @@ fn word_moves_find_and_a_double_click_stop_only_between_clusters() {
     assert_eq!(Buffer::new("ee").find("e").len(), 2);
 }
 
-// Fix batch 7: file actions run on their own threads (R-F5-1 of fix 5), and frn reads each path once at a time
-// (R-F5-2 and R-F5-3 of fix 5).
+// File actions run on their own threads. Only one read per path can run at a time.
 
 #[test]
 fn an_open_that_hangs_shows_loading_and_a_newer_open_drops_it() {
@@ -563,8 +562,8 @@ fn the_read_of_a_folder_does_not_read_a_child_folder_that_another_read_reads() {
 
 #[test]
 fn a_save_that_waits_keeps_its_own_text_and_file_and_an_old_save_does_not_close_a_new_file() {
-    // V1: the second save writes the text of its key to its own file, also after a discard. V2: the close that waited
-    // for a save of a.rs does not close z.toml.
+    // The second save keeps the text and file it started with, even after a discard.
+    // Closing a.rs after its save must leave z.toml open.
     let root = fixture("savequeue");
     let file = root.join("a.rs");
     let mut app = App::new(root.clone());
@@ -593,7 +592,7 @@ fn a_save_that_waits_keeps_its_own_text_and_file_and_an_old_save_does_not_close_
 
 #[test]
 fn a_late_check_does_not_reload_a_file_that_opened_again() {
-    // V3: the check read the old text before the file closed and opened again.
+    // The check read the old text before the file closed and opened again.
     let root = fixture("latecheck");
     let file = root.join("a.rs");
     let mut app = App::new(root.clone());
@@ -615,7 +614,7 @@ fn a_late_check_does_not_reload_a_file_that_opened_again() {
 
 #[test]
 fn the_newest_of_two_opens_of_one_file_wins() {
-    // V4: the first read took the old text, the second read the new text.
+    // The first read took the old text, the second read the new text.
     let root = fixture("twoopens");
     let file = root.join("z.toml");
     let mut app = App::new(root.clone());
@@ -634,7 +633,6 @@ fn the_newest_of_two_opens_of_one_file_wins() {
 
 #[test]
 fn a_new_file_that_comes_after_a_newer_open_does_not_open() {
-    // V5.
     let root = fixture("lateopen");
     let mut app = App::new(root.clone());
     let made = root.join("A").join("n.md");
@@ -653,7 +651,7 @@ fn a_new_file_that_comes_after_a_newer_open_does_not_open() {
 
 #[test]
 fn calls_that_wait_for_a_path_run_in_order_after_the_call_that_uses_it() {
-    // V7: the hand-off from `now` to the calls that `spawn` puts in the queue.
+    // The hand-off from `now` to the calls that `spawn` puts in the queue.
     let key = fixture("queue").join("q");
     let (tx, rx) = std::sync::mpsc::channel();
     let got = crate::slow::now(&key, || {
@@ -678,8 +676,8 @@ fn calls_that_wait_for_a_path_run_in_order_after_the_call_that_uses_it() {
 // Freeze, crash, and stale-file regression tests.
 
 #[test]
-fn a_late_rename_moves_the_preview_with_the_selection() {
-    // X5: Enter then opens the selected file.
+fn a_late_rename_keeps_the_selection_made_while_it_ran_and_the_preview_shows_it() {
+    // Enter then opens the selected file. A selection made while the rename ran is not taken from the user.
     let root = fixture("laterename");
     let a = root.join("a.rs");
     let mut app = App::new(root.clone());
@@ -691,9 +689,9 @@ fn a_late_rename_moves_the_preview_with_the_selection() {
     press(&mut app, KeyCode::Enter);
     pick(&mut app, "z.toml");
     release(&a);
-    assert!(until(&mut app, |a| !a.busy()));
-    assert_eq!(app.tree.selected().map(|r| r.name.as_str()), Some("c.rs"));
-    assert_eq!(shown(&app), "c.rs", "the preview shows the selected file");
+    assert!(until(&mut app, |a| !a.busy() && names(&a.tree).contains(&"c.rs")));
+    assert_eq!(app.tree.selected().map(|r| r.name.as_str()), Some("z.toml"));
+    assert_eq!(shown(&app), "z.toml", "the preview shows the selected file");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -720,7 +718,7 @@ fn ctrl_n_and_f2_keep_a_final_space() {
 
 #[test]
 fn the_wheel_after_an_open_of_a_file_that_got_shorter_does_not_panic() {
-    // X9: the open file starts at the scroll of the preview only while that line is in the text.
+    // The open file starts at the scroll of the preview only while that line is in the text.
     let root = fixture("shorter");
     let f = root.join("long.txt");
     fs::write(&f, (0..200).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
@@ -742,7 +740,6 @@ fn the_wheel_after_an_open_of_a_file_that_got_shorter_does_not_panic() {
 
 #[test]
 fn a_late_ctrl_n_leaves_the_edit_pane_on_the_file_that_opened_after_it() {
-    // X15.
     let root = fixture("latenewpane");
     let mut app = App::new(root.clone());
     let made = root.join("A").join("n.md");
@@ -763,7 +760,6 @@ fn a_late_ctrl_n_leaves_the_edit_pane_on_the_file_that_opened_after_it() {
 #[cfg(feature = "extras")]
 #[test]
 fn a_slow_open_keeps_the_ctrl_f_field_and_the_click_place() {
-    // X16.
     let root = fixture("slowseek");
     let z = root.join("z.toml");
     let mut app = App::new(root.clone());
@@ -793,7 +789,6 @@ fn a_slow_open_keeps_the_ctrl_f_field_and_the_click_place() {
 
 #[test]
 fn a_save_after_the_file_passed_16_mb_does_not_ask_again() {
-    // X19.
     let root = fixture("over16");
     let f = root.join("big.txt");
     fs::write(&f, format!("{}\n", "a".repeat(63)).repeat(16 * 1024 * 1024 / 64)).unwrap();
@@ -814,7 +809,7 @@ fn a_save_after_the_file_passed_16_mb_does_not_ask_again() {
 
 #[test]
 fn f2_on_the_open_file_with_edits_gives_no_changed_on_disk() {
-    // X20: on Linux the rename moves the change time of the file.
+    // On Linux the rename moves the change time of the file.
     let root = fixture("renameedited");
     let mut app = App::new(root.clone());
     open_file(&mut app, "a.rs");
@@ -835,7 +830,7 @@ fn f2_on_the_open_file_with_edits_gives_no_changed_on_disk() {
 
 #[test]
 fn a_link_is_checked_as_a_slow_call_on_the_link() {
-    // X30: the check of a link follows it, so it takes the link path like any other slow call.
+    // The check of a link follows it, so it takes the link path like any other slow call.
     let root = fixture("linkdir");
     let (file, dir) = (root.join("F"), root.join("L"));
     let made = std::os::unix::fs::symlink(root.join("a.rs"), &file)
@@ -857,7 +852,6 @@ fn a_link_is_checked_as_a_slow_call_on_the_link() {
 
 #[test]
 fn ctrl_n_finds_the_letter_case_also_while_another_call_uses_the_root() {
-    // X31.
     let root = std::fs::canonicalize(fixture("newcasebusy")).unwrap();
     let mut app = App::new(root.clone());
     app.tree.sel = 2;
@@ -876,7 +870,6 @@ fn ctrl_n_finds_the_letter_case_also_while_another_call_uses_the_root() {
 
 #[test]
 fn a_path_bar_move_to_the_folder_of_the_open_file_keeps_it_in_the_edit_pane() {
-    // X32.
     let root = std::fs::canonicalize(fixture("barkeeps")).unwrap();
     fs::create_dir_all(root.join("sub")).unwrap();
     fs::write(root.join("sub").join("a.txt"), "a\n").unwrap();
@@ -896,7 +889,6 @@ fn a_path_bar_move_to_the_folder_of_the_open_file_keeps_it_in_the_edit_pane() {
 
 #[test]
 fn a_start_folder_that_does_not_answer_ends_frn_with_an_error() {
-    // X21.
     let root = fixture("startslow");
     hold(&root);
     let got = crate::start(root.as_os_str(), Duration::from_millis(100));

@@ -456,7 +456,7 @@ fn an_arriving_batch_does_not_undo_a_deliberate_root_selection() {
 }
 
 #[test]
-fn warm_cache_finds_late_entries_and_unpacks_compact_rows() {
+fn warm_cache_finds_late_entries_and_the_rows_of_open_folders() {
     let root = fixture("t3137-hard-warm");
     for n in 0..550 {
         fs::write(root.join(format!("entry-{n:03}.txt")), "").unwrap();
@@ -464,7 +464,12 @@ fn warm_cache_finds_late_entries_and_unpacks_compact_rows() {
     fs::create_dir_all(root.join("c/d/end")).unwrap();
     let gate = root.join(".frn-filter");
     let mut app = App::new(root.clone());
-    assert!(until(&mut app, |a| !a.tree.busy() && names(&a.tree).contains(&"c/d/end")));
+    assert!(until(&mut app, |a| !a.tree.busy() && names(&a.tree).contains(&"c")));
+    for dir in ["c", "c/d"] {
+        app.tree.open(app.tree.row_index(&root.join(dir)).unwrap());
+        assert!(until(&mut app, |a| !a.tree.busy()));
+    }
+    assert!(names(&app.tree).contains(&"end"));
     hold(&gate);
     let _unhold = Unhold(gate.clone());
     app.tree.select_root();
@@ -522,7 +527,9 @@ fn a_closed_result_opens_by_enter_right_and_mouse() {
         if let Some(key) = action {
             press(&mut app, key);
         } else {
+            // A click opens a folder on the release, so a drag from it moves the folder instead.
             mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 2, 1);
+            mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 2, 1);
         }
         assert!(until(&mut app, |a| a.tree.filter.is_empty() && names(&a.tree).contains(&"guide.md")));
         assert!(app.tree.selected().is_some_and(|r| r.name == "docs" && r.open));
@@ -533,8 +540,9 @@ fn a_closed_result_opens_by_enter_right_and_mouse() {
     app.tree.set_filter("parent".into());
     wait_filter(&mut app.tree);
     press(&mut app, KeyCode::Enter);
-    assert!(until(&mut app, |a| names(&a.tree).contains(&"file")));
-    assert!(app.tree.selected().is_some_and(|r| r.name == "parent/terminal" && r.open));
+    assert!(until(&mut app, |a| names(&a.tree).contains(&"terminal")));
+    assert!(app.tree.selected().is_some_and(|r| r.name == "parent" && r.open));
+    assert!(!names(&app.tree).contains(&"file"), "the only child folder stays closed on its own row");
 }
 
 #[cfg(feature = "git")]

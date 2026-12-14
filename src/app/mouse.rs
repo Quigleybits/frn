@@ -38,9 +38,14 @@ impl App {
         if !matches!(m.kind, MouseEventKind::Moved) {
             self.cancel_pending();
         }
-        // Any new press ends a text drag, so its release copies nothing.
-        if matches!(m.kind, MouseEventKind::Down(_)) {
-            (self.select_drag, self.bar_drag, self.chord) = (false, None, false);
+        // Any new press ends a text drag or a tree move, so its release copies or moves nothing. The wheel moves the
+        // rows under a tree move, so it ends the move too.
+        match m.kind {
+            MouseEventKind::Down(_) => {
+                (self.select_drag, self.bar_drag, self.chord, self.tree_drag) = (false, None, false, None);
+            }
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => self.tree_drag = None,
+            _ => {}
         }
         if self.prompt.is_some() {
             return;
@@ -145,8 +150,11 @@ impl App {
                 } else if m.column > tree_w {
                     self.click_text(m.column, m.row);
                 } else if usize::from(m.row) <= self.tree_h() {
-                    self.click_tree(self.tree.top + usize::from(m.row - 1));
+                    self.click_tree(self.tree.top + usize::from(m.row - 1), m.row);
                 }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.tree_drag.is_some() => {
+                self.drag_tree(m.column, m.row, tree_w)
             }
             MouseEventKind::Drag(MouseButton::Left) if self.drag => {
                 self.tree_width = clamp_tree(self.size.0, m.column);
@@ -160,14 +168,17 @@ impl App {
                 }
             }
             // Releasing the button copies a drag or a double-clicked word, clears the highlight and shows the notice
-            // for one second (F10, F11).
+            // for one second.
             MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(d) = self.tree_drag.take() {
+                    self.drop_tree(d, m.column, m.row, tree_w);
+                }
                 if let Some(Replay::Click(.., up)) = &mut self.replay {
                     *up = true;
                 }
                 if self.select_drag && self.doc.as_ref().is_some_and(|d| d.buf.selection().is_some()) {
                     self.copy_selection();
-                    self.msg_until = Some(Instant::now() + Duration::from_millis(1000));
+                    self.msg_until = Some(crate::slow::deadline(Duration::from_millis(1000)));
                     if let Some(doc) = &mut self.doc {
                         doc.buf.anchor = None;
                     }
@@ -297,7 +308,7 @@ impl App {
                     .unwrap_or_default();
                 if !text.is_empty() {
                     self.copy(text, Some(("copied".into(), Tone::Copied(0))));
-                    self.msg_until = Some(Instant::now() + Duration::from_millis(1000));
+                    self.msg_until = Some(crate::slow::deadline(Duration::from_millis(1000)));
                 }
             }
             _ => {}
@@ -336,7 +347,9 @@ impl App {
         self.select_drag = true;
     }
 
-    pub(super) fn click_tree(&mut self, i: usize) {
+    /// A press on tree row `i`, at screen row `y`. A folder opens or closes on the release, so the rows under a drag
+    /// that starts on it stay where they are.
+    pub(super) fn click_tree(&mut self, i: usize, y: u16) {
         self.focus = Focus::Tree;
         let Some(row) = self.tree.rows.get(i) else { return };
         if row.note {
@@ -346,18 +359,70 @@ impl App {
             return;
         }
         let double = self.last_click.as_ref().is_some_and(|(t, p)| row.path_eq(p) && t.elapsed() < DOUBLE_CLICK);
-        self.last_click = Some((Instant::now(), row.path()));
+        let (src, listed) = (row.path(), row.ident().map(|i| (i.parent, i.key)));
+        self.last_click = Some((Instant::now(), src.clone()));
         let (dir, open) = (row.dir, self.tree.rows.shape(i).1);
         self.tree.root_selected = false;
         self.tree.forget_want();
         self.tree.sel = i;
-        if dir && (self.tree.filter.is_empty() || !open) {
-            self.tree.toggle(i);
-        } else {
+        let toggle = dir && (self.tree.filter.is_empty() || !open);
+        if !toggle {
             self.preview();
             if double && !dir {
-                self.open_selected_file();
+                return self.open_selected_file();
             }
+        }
+        self.tree_drag = Some(TreeDrag { src, listed, at: (y, true), toggle, active: false, dst: None, dst_key: None });
+    }
+
+    /// The folder that a drag of `src` targets with the pointer at `x`, `y`: the folder under the pointer (the root on
+    /// the path row, the folder of a file), or none outside the tree, on a note, on the item or in its own folder.
+    fn drag_target(&self, src: &Path, x: u16, y: u16, tree_w: u16) -> Option<PathBuf> {
+        let dst = match y {
+            _ if x >= tree_w => None,
+            0 => self.drop_dir(None),
+            y if usize::from(y) <= self.tree_h() => {
+                self.tree.rows.get(self.tree.top + usize::from(y) - 1).and_then(|r| self.drop_dir(Some(r)))
+            }
+            _ => None,
+        }?;
+        let is = |b: Option<&Path>| b.is_some_and(|b| dst.as_os_str() == b.as_os_str());
+        (!is(Some(src)) && !is(src.parent())).then_some(dst)
+    }
+
+    /// A drag from a tree row becomes a move on the first other row, with the target under the pointer.
+    pub(super) fn drag_tree(&mut self, x: u16, y: u16, tree_w: u16) {
+        let at = (y, x < tree_w);
+        let Some(d) = self.tree_drag.as_ref().filter(|d| if d.active { d.at != at } else { d.at.0 != y }) else {
+            return;
+        };
+        if self.tree.picking() {
+            return;
+        }
+        let dst = self.drag_target(&d.src, x, y, tree_w);
+        // The folder that shows now: a release moves only into it, not into one that took its name since.
+        let dst_key = dst.as_deref().and_then(|dir| self.tree.folder_key(dir));
+        // A press that became a drag is not the first half of a double click.
+        self.last_click = None;
+        if let Some(d) = &mut self.tree_drag {
+            (d.active, d.at, d.dst, d.dst_key) = (true, at, dst, dst_key);
+        }
+    }
+
+    /// The release at `x`, `y` of a press on a tree row. A click on the row opens or closes its folder. A drag moves the
+    /// item only when the release is on the target that the screen shows, so a release anywhere else moves nothing.
+    fn drop_tree(&mut self, d: TreeDrag, x: u16, y: u16, tree_w: u16) {
+        if d.active {
+            let hit = self.drag_target(&d.src, x, y, tree_w);
+            if let Some(dir) = d.dst.filter(|dst| hit.is_some_and(|h| h.as_os_str() == dst.as_os_str())) {
+                _ = self.move_into((d.src, d.listed), dir, Some(d.dst_key));
+            }
+        // A listing that came after the press can move the row, so the folder is found again by its path.
+        } else if d.toggle
+            && d.at == (y, x < tree_w)
+            && let Some(i) = self.tree.rows.exact_index(&d.src)
+        {
+            self.tree.toggle(i);
         }
     }
 }

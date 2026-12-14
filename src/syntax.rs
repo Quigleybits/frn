@@ -1,4 +1,4 @@
-//! The P1 syntax colors: a small built-in set for Rust, Python, Markdown, JSON, TOML and shell, with no crate.
+//! Built-in syntax colors for Rust, Python, Markdown, JSON, TOML and shell.
 //! Each line starts in the state that the line before it ends in, so a block comment or a code fence can span lines.
 #[cfg(not(feature = "extras"))]
 use std::path::Path;
@@ -20,6 +20,7 @@ pub enum Token {
 #[cfg(feature = "extras")]
 mod imp {
     use super::Token;
+    use crate::text::{NON_ASCII_WORD, WordClass, word_class, word_code};
     use std::path::Path;
     use std::rc::Rc;
 
@@ -188,6 +189,19 @@ mod imp {
         b.is_ascii_whitespace() || b == 0x0b
     }
 
+    /// Find the next triple quote, respecting escapes in double-quoted strings.
+    fn triple_end(b: &[u8], mut i: usize, q: u8) -> Option<usize> {
+        let escape = if q == b'"' { b'\\' } else { q };
+        while let Some(rest) = b.get(i..) {
+            i += crate::simd::find_any3(rest, [q, escape, q])?;
+            if b[i..].starts_with(&[q; 3]) {
+                return Some(i + 3);
+            }
+            i += if b[i] == b'\\' { 2 } else { 1 };
+        }
+        None
+    }
+
     /// Zero-allocation ending `State` scanner for skipped lines, with rules hoisted by `advance_states`.
     #[inline(never)]
     fn state_after_code(lang: Lang, rules: &Rules, cmt: &[u8], cmt0: u8, text: &str, mut state: State) -> State {
@@ -197,9 +211,8 @@ mod imp {
         }
         let mut i = 0;
         while i < b.len() {
-            let ch = b[i];
             match state {
-                State::Block => match b[i..].windows(2).position(|w| w == b"*/") {
+                State::Block => match crate::simd::find_bytes(crate::text::slice_from(b, i), b"*/") {
                     Some(rel) => {
                         state = State::Normal;
                         i += rel + 2;
@@ -207,20 +220,14 @@ mod imp {
                     None => break,
                 },
                 State::Triple(q) => {
-                    let qb = q as u8;
-                    if b[i..].starts_with(&[qb; 3]) {
-                        state = State::Normal;
-                        i += 3;
-                    } else if ch == b'\\' && qb == b'"' {
-                        i = (i + 2).min(b.len());
-                    } else {
-                        i += 1;
-                    }
+                    let Some(end) = triple_end(b, i, q as u8) else { break };
+                    (state, i) = (State::Normal, end);
                 }
-                State::Raw(n) => match b[i..].iter().position(|&x| x == b'"') {
+                State::Raw(n) => match crate::simd::find_byte(crate::text::slice_from(b, i), b'"') {
                     Some(rel) => {
                         let q = i + rel;
-                        let closes = b[q + 1..].iter().take(n).take_while(|&&x| x == b'#').count() == n;
+                        let closes =
+                            crate::text::slice_from(b, q + 1).iter().take(n).take_while(|&&x| x == b'#').count() == n;
                         if closes {
                             state = State::Normal;
                             i = q + n + 1;
@@ -246,15 +253,23 @@ mod imp {
                 }
                 State::Normal | State::Fence(..) => {
                     let span = i;
-                    let Some(rel) = b[i..].iter().position(|&c| c == cmt0 || c == b'"' || c == b'\'') else { break };
-                    i += rel;
+                    if b[i] != cmt0 && b[i] != b'"' && b[i] != b'\'' {
+                        let Some(rel) = crate::simd::find_any3(&b[i + 1..], [cmt0, b'"', b'\'']) else {
+                            break;
+                        };
+                        i += 1 + rel;
+                    }
                     let ch = b[i];
                     if ch == cmt0 {
                         if cmt.len() == 1 || (i + 1 < b.len() && b[i + 1] == cmt[1]) {
                             let space = !rules.comment_after_space
                                 || i == 0
                                 || is_ascii_ws(b[i - 1])
-                                || (b[i - 1] >= 0x80 && text[..i].chars().next_back().is_some_and(char::is_whitespace));
+                                || (b[i - 1] >= 0x80
+                                    && crate::text::str_to(text, i)
+                                        .chars()
+                                        .next_back()
+                                        .is_some_and(char::is_whitespace));
                             if space {
                                 break;
                             }
@@ -267,11 +282,11 @@ mod imp {
                         (state, i) = (State::Triple(char::from(ch)), i + 3);
                     } else if lang == Lang::Rust && ch == b'\'' {
                         if b.get(i + 1) == Some(&b'\\') {
-                            let mut chars = text[i + 2..].char_indices();
+                            let mut chars = crate::text::str_from(text, i + 2).char_indices();
                             let close = chars.next().and_then(|_| chars.take(9).find(|&(_, c)| c == '\''));
                             i = close.map_or(i + 1, |(rel, _)| i + 2 + rel + 1);
                         } else {
-                            let mut chars = text[i + 1..].chars();
+                            let mut chars = crate::text::str_from(text, i + 1).chars();
                             let close = chars.next().filter(|_| chars.next() == Some('\''));
                             i += close.map_or(1, |c| 2 + c.len_utf8());
                         }
@@ -298,13 +313,16 @@ mod imp {
     /// advancing multi-line lexer state accurately via zero-allocation byte scanning.
     pub(super) const MAX_LEX_LINE: usize = 65_536;
 
-    #[inline]
-    fn state_after_markdown(l: &str, st: State) -> State {
-        let trimmed = l.trim_start();
+    /// A fence closes only at a matching mark of at least the opening length, followed by whitespace alone.
+    fn state_after_markdown(trimmed: &str, st: State) -> State {
         let mark = trimmed.as_bytes().first().copied().filter(|&m| m == b'`' || m == b'~').map(char::from);
         let run = mark.map_or(0, |m| trimmed.bytes().take_while(|&x| x == m as u8).count());
         match (st, mark) {
-            (State::Fence(m, n), _) if mark == Some(m) && run >= n && trimmed[run..].trim().is_empty() => State::Normal,
+            (State::Fence(m, n), _)
+                if mark == Some(m) && run >= n && crate::text::str_from(trimmed, run).trim().is_empty() =>
+            {
+                State::Normal
+            }
             (State::Fence(..), _) => st,
             (_, Some(m)) if run >= 3 => State::Fence(m, run),
             _ => State::Normal,
@@ -314,7 +332,7 @@ mod imp {
     fn state_after_line(lang: Lang, l: &str, st: State) -> State {
         match lang {
             Lang::Json => State::Normal,
-            Lang::Markdown => state_after_markdown(l, st),
+            Lang::Markdown => state_after_markdown(l.trim_start(), st),
             _ => {
                 let rules = rules_for(lang);
                 let cmt = rules.comment.as_bytes();
@@ -334,7 +352,7 @@ mod imp {
         let mut st = starts[from];
         if lang == Lang::Markdown {
             for l in &lines[from..upto] {
-                st = state_after_markdown(l, st);
+                st = state_after_markdown(l.trim_start(), st);
                 starts.push(st);
             }
             return;
@@ -373,81 +391,35 @@ mod imp {
             if prev.is_ascii() {
                 !prev.is_ascii_alphanumeric() && prev != b'_'
             } else {
-                text[span..start].chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '_')
+                crate::text::str_span(text, span, start)
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '_')
             }
         };
         (boundary, hashes)
     }
 
-    enum Source<'a> {
-        Ascii(&'a [u8]),
-        Unicode(Vec<char>),
+    /// One byte per token position. The original text is always used for display.
+    fn code_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
+        if text.is_ascii() {
+            return std::borrow::Cow::Borrowed(text.as_bytes());
+        }
+        // The UTF-8 byte count bounds the number of scalars. Fill a single allocation.
+        let mut bytes = vec![0; text.len()];
+        let mut len = 0;
+        for (out, c) in bytes.iter_mut().zip(text.chars()) {
+            *out = word_code(c);
+            len += 1;
+        }
+        bytes.truncate(len);
+        std::borrow::Cow::Owned(bytes)
     }
 
-    impl Source<'_> {
-        fn get(&self, i: usize) -> Option<char> {
-            match self {
-                Self::Ascii(s) => s.get(i).copied().map(char::from),
-                Self::Unicode(s) => s.get(i).copied(),
-            }
-        }
-
-        fn at(&self, i: usize, p: &[u8]) -> bool {
-            match self {
-                Self::Ascii(s) => s[i..].starts_with(p),
-                Self::Unicode(s) => p.iter().enumerate().all(|(j, &b)| s.get(i + j) == Some(&char::from(b))),
-            }
-        }
-
-        fn is_ws(&self, i: usize) -> bool {
-            match self {
-                Self::Ascii(s) => is_ascii_ws(s[i]),
-                Self::Unicode(s) => s[i].is_whitespace(),
-            }
-        }
-
-        fn ident_end(&self, mut i: usize) -> usize {
-            match self {
-                Self::Ascii(s) => {
-                    while i < s.len() && (s[i].is_ascii_alphanumeric() || s[i] == b'_') {
-                        i += 1;
-                    }
-                }
-                Self::Unicode(s) => {
-                    while i < s.len() && (s[i].is_alphanumeric() || s[i] == '_') {
-                        i += 1;
-                    }
-                }
-            }
-            i
-        }
-
-        fn plain_end(&self, mut i: usize, cmt0: u8) -> usize {
-            if let Self::Ascii(s) = self {
-                while i < s.len() {
-                    let b = s[i];
-                    if b == cmt0 || b == b'"' || b == b'\'' || b.is_ascii_alphanumeric() || b == b'_' {
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            i
-        }
-
-        fn keyword(&self, start: usize, end: usize) -> Option<u64> {
-            match self {
-                Self::Ascii(s) => key(&s[start..end]),
-                Self::Unicode(s) => {
-                    let mut buf = [0; 8];
-                    let dst = buf.get_mut(..end - start)?;
-                    for (d, &c) in dst.iter_mut().zip(&s[start..end]) {
-                        *d = u8::try_from(c).ok().filter(u8::is_ascii)?;
-                    }
-                    key(dst)
-                }
-            }
-        }
+    /// Gives the tokens from `start` up to `end` the kind `value`. The fills share this one checked range.
+    #[inline(never)]
+    fn paint(t: &mut [Token], start: usize, end: usize, value: Token) {
+        t[start..end].fill(value);
     }
 
     const RAW_KEYS: [u64; 3] = keys(["br", "cr", "r"]);
@@ -462,112 +434,119 @@ mod imp {
             let len = if text.is_ascii() { text.len() } else { text.chars().count() };
             return (vec![Token::Word; len], state);
         }
-        let source =
-            if text.is_ascii() { Source::Ascii(text.as_bytes()) } else { Source::Unicode(text.chars().collect()) };
-        let len = match &source {
-            Source::Ascii(s) => s.len(),
-            Source::Unicode(s) => s.len(),
-        };
+        let source = code_bytes(text);
+        let b = source.as_ref();
+        let len = b.len();
         let rules = rules_for(lang);
         let (cmt, quotes) = (rules.comment.as_bytes(), rules.quotes.as_bytes());
         let cmt0 = cmt.first().copied().unwrap_or(0);
         let mut t = vec![Token::Plain; len];
         let mut i = 0;
-        while let Some(ch) = source.get(i) {
+        while let Some(&ch) = b.get(i) {
+            let rest = &b[i..];
             match state {
                 State::Block => {
-                    let close = match &source {
-                        Source::Ascii(s) => s[i..].windows(2).position(|w| w == b"*/"),
-                        Source::Unicode(s) => s[i..].windows(2).position(|w| w == ['*', '/']),
-                    };
+                    let close = crate::simd::find_bytes(rest, b"*/");
                     let end = close.map_or(len, |rel| i + rel + 2);
-                    t[i..end].fill(Token::Comment);
+                    paint(&mut t, i, end, Token::Comment);
                     (state, i) = (if close.is_some() { State::Normal } else { state }, end);
                 }
                 State::Triple(q) => {
-                    let closes = source.at(i, &[q as u8; 3]);
-                    let end = (i + if closes { 3 } else { 1 + usize::from(ch == '\\' && q == '"') }).min(len);
-                    t[i..end].fill(Token::Str);
-                    (state, i) = (if closes { State::Normal } else { state }, end);
+                    let close = triple_end(b, i, q as u8);
+                    let end = close.unwrap_or(len);
+                    paint(&mut t, i, end, Token::Str);
+                    (state, i) = (if close.is_some() { State::Normal } else { state }, end);
                 }
                 State::Raw(n) => {
-                    let quote = match &source {
-                        Source::Ascii(s) => s[i..].iter().position(|&b| b == b'"'),
-                        Source::Unicode(s) => s[i..].iter().position(|&c| c == '"'),
-                    };
-                    let Some(q) = quote.map(|rel| i + rel) else {
-                        t[i..].fill(Token::Str);
+                    let Some(pos) = crate::simd::find_byte(rest, b'"') else {
+                        paint(&mut t, i, len, Token::Str);
                         break;
                     };
-                    let closes = (q + 1..len).take(n).take_while(|&j| source.get(j) == Some('#')).count() == n;
-                    let end = if closes { q + n + 1 } else { q + 1 };
-                    t[i..end].fill(Token::Str);
+                    let after = i + pos + 1;
+                    let closes =
+                        crate::text::slice_from(b, after).iter().take(n).take_while(|&&c| c == b'#').count() == n;
+                    let end = if closes { after + n } else { after };
+                    paint(&mut t, i, end, Token::Str);
                     (state, i) = (if closes { State::Normal } else { state }, end);
                 }
                 State::Str(q) => {
-                    t[i] = Token::Str;
-                    if ch == '\\' && (q == '"' || lang == Lang::Python) && i + 1 < len {
-                        t[i + 1] = Token::Str;
+                    let start = i;
+                    while let Some(&c) = b.get(i) {
                         i += 1;
-                    } else if ch == q {
-                        state = State::Normal;
+                        if c == b'\\' && (q == '"' || lang == Lang::Python) && i < len {
+                            i += 1;
+                        } else if char::from(c) == q {
+                            state = State::Normal;
+                            break;
+                        }
                     }
-                    i += 1;
+                    paint(&mut t, start, i, Token::Str);
                 }
                 State::Normal | State::Fence(..) => {
-                    if !cmt.is_empty()
-                        && ch == char::from(cmt0)
-                        && source.at(i, cmt)
-                        && (!rules.comment_after_space || i == 0 || source.is_ws(i - 1))
-                    {
-                        t[i..].fill(Token::Comment);
-                        break;
-                    }
-                    if rules.block && ch == '/' && source.get(i + 1) == Some('*') {
-                        state = State::Block;
-                        t[i..i + 2].fill(Token::Comment);
-                        i += 2;
-                    } else if rules.triple && (ch == '"' || ch == '\'') && source.at(i, &[ch as u8; 3]) {
-                        t[i..i + 3].fill(Token::Str);
-                        state = State::Triple(ch);
-                        i += 3;
-                    } else if lang == Lang::Rust && ch == '\'' {
-                        let close = if source.get(i + 1) == Some('\\') {
-                            (i + 3..len.min(i + 12)).find(|&j| source.get(j) == Some('\''))
-                        } else {
-                            Some(i + 2).filter(|&j| source.get(j) == Some('\''))
-                        };
-                        let end = close.map_or(i + 1, |j| j + 1);
-                        if close.is_some() {
-                            t[i..end].fill(Token::Str);
-                        }
-                        i = end;
-                    } else if (ch == '"' || ch == '\'') && quotes.contains(&(ch as u8)) {
-                        t[i] = Token::Str;
-                        state = State::Str(ch);
-                        i += 1;
-                    } else if ch.is_ascii_alphanumeric() || ch == '_' || (!ch.is_ascii() && ch.is_alphanumeric()) {
+                    if word_class(ch) == WordClass::Identifier {
                         let start = i;
-                        i = source.ident_end(i + 1);
-                        if ch.is_ascii_digit() {
+                        i += 1;
+                        while i < len && word_class(b[i]) == WordClass::Identifier {
+                            i += 1;
+                        }
+                        if ch.is_ascii_digit() || ch == NON_ASCII_WORD {
                             continue;
                         }
-                        let key = source.keyword(start, i);
+                        let key = key(&b[start..i]);
                         if lang == Lang::Rust && i - start <= 2 && key.is_some_and(|k| RAW_KEYS.contains(&k)) {
-                            let n = (i..len).take(255).take_while(|&j| source.get(j) == Some('#')).count();
-                            if source.get(i + n) == Some('"') {
-                                t[start..i + n + 1].fill(Token::Str);
+                            let n = crate::text::slice_from(b, i).iter().take(255).take_while(|&&c| c == b'#').count();
+                            if b.get(i + n) == Some(&b'"') {
+                                paint(&mut t, start, i + n + 1, Token::Str);
                                 (state, i) = (State::Raw(n), i + n + 1);
                                 continue;
                             }
                         }
-                        if (start == 0 || source.get(start - 1) != Some('$'))
+                        if (start == 0 || b[start - 1] != b'$')
                             && key.is_some_and(|k| rules.words.binary_search(&k).is_ok())
                         {
-                            t[start..i].fill(Token::Word);
+                            paint(&mut t, start, i, Token::Word);
                         }
+                        continue;
+                    }
+                    if !cmt.is_empty()
+                        && ch == cmt0
+                        && rest.starts_with(cmt)
+                        && (!rules.comment_after_space || i == 0 || is_ascii_ws(b[i - 1]))
+                    {
+                        paint(&mut t, i, len, Token::Comment);
+                        break;
+                    }
+                    if rules.block && ch == b'/' && rest.get(1) == Some(&b'*') {
+                        state = State::Block;
+                        paint(&mut t, i, i + 2, Token::Comment);
+                        i += 2;
+                    } else if rules.triple && (ch == b'"' || ch == b'\'') && rest.starts_with(&[ch; 3]) {
+                        paint(&mut t, i, i + 3, Token::Str);
+                        state = State::Triple(char::from(ch));
+                        i += 3;
+                    } else if lang == Lang::Rust && ch == b'\'' {
+                        let close = if rest.get(1) == Some(&b'\\') {
+                            (i + 3..len.min(i + 12)).find(|&j| b.get(j) == Some(&b'\''))
+                        } else {
+                            Some(i + 2).filter(|&j| b.get(j) == Some(&b'\''))
+                        };
+                        let end = close.map_or(i + 1, |j| j + 1);
+                        if close.is_some() {
+                            paint(&mut t, i, end, Token::Str);
+                        }
+                        i = end;
+                    } else if (ch == b'"' || ch == b'\'') && quotes.contains(&ch) {
+                        t[i] = Token::Str;
+                        state = State::Str(char::from(ch));
+                        i += 1;
                     } else {
-                        i = source.plain_end(i + 1, cmt0);
+                        i += 1;
+                        while let Some(&c) = b.get(i) {
+                            if c == cmt0 || c == b'"' || c == b'\'' || word_class(c) == WordClass::Identifier {
+                                break;
+                            }
+                            i += 1;
+                        }
                     }
                 }
             }
@@ -581,129 +560,90 @@ mod imp {
     /// Markdown: headings are keywords, code fences and `code` are code.
     fn markdown(text: &str, state: State) -> (Vec<Token>, State) {
         let trimmed = text.trim_start();
-        let mark = trimmed.as_bytes().first().copied().filter(|&m| m == b'`' || m == b'~').map(char::from);
-        let run = mark.map_or(0, |m| trimmed.bytes().take_while(|&x| x == m as u8).count());
+        let next = state_after_markdown(trimmed, state);
         let char_len = || if text.is_ascii() { text.len() } else { text.chars().count() };
-        // A fence ends only at a fence of the same mark, at least as long, with nothing after it.
-        match (state, mark) {
-            (State::Fence(m, n), _) => {
-                let closes = mark == Some(m) && run >= n && trimmed[run..].trim().is_empty();
-                return (vec![Token::Code; char_len()], if closes { State::Normal } else { state });
-            }
-            (_, Some(m)) if run >= 3 => return (vec![Token::Code; char_len()], State::Fence(m, run)),
-            _ => {}
+        if matches!(state, State::Fence(..)) || matches!(next, State::Fence(..)) {
+            return (vec![Token::Code; char_len()], next);
         }
         let hashes = trimmed.bytes().take_while(|&ch| ch == b'#').count();
-        if (1..=6).contains(&hashes) && trimmed[hashes..].chars().next().is_none_or(char::is_whitespace) {
+        if (1..=6).contains(&hashes)
+            && crate::text::str_from(trimmed, hashes).chars().next().is_none_or(char::is_whitespace)
+        {
             return (vec![Token::Word; char_len()], State::Normal);
         }
-        if text.is_ascii() {
-            let b = text.as_bytes();
-            let mut t = vec![Token::Plain; b.len()];
-            let mut i = 0;
-            while let Some(at) = b[i..].iter().position(|&ch| ch == b'`').map(|p| i + p) {
-                let n = ticks_bytes(&b[at..]);
-                let mut j = at + n;
-                let close = loop {
-                    let Some(k) = b[j..].iter().position(|&ch| ch == b'`').map(|p| j + p) else { break None };
-                    match ticks_bytes(&b[k..]) {
-                        m if m == n => break Some(k + m),
-                        m => j = k + m,
-                    }
-                };
-                let Some(end) = close else {
-                    counted_bytes(&b[at + n..], &mut t[at + n..]);
-                    break;
-                };
-                t[at..end].fill(Token::Code);
-                i = end;
-            }
-            return (t, State::Normal);
+        if crate::simd::find_byte(text.as_bytes(), b'`').is_none() {
+            return (vec![Token::Plain; char_len()], State::Normal);
         }
-        let c: Vec<char> = text.chars().collect();
-        let mut t = vec![Token::Plain; c.len()];
-        // A run of n backticks ends at the next run of exactly n backticks. Each run searches for its end, as before, until
-        // a run has no end. Then a count of the runs that are still to come ends each search at once, so a line of runs
-        // with no end is not read again for each run.
-        let mut i = 0;
-        while let Some(at) = c[i..].iter().position(|&ch| ch == '`').map(|p| i + p) {
-            let n = ticks(&c[at..]);
-            let mut j = at + n;
-            let close = loop {
-                let Some(k) = c[j..].iter().position(|&ch| ch == '`').map(|p| j + p) else { break None };
-                match ticks(&c[k..]) {
-                    m if m == n => break Some(k + m),
-                    m => j = k + m,
+        // Inline code needs only the positions of backticks. Keep each scalar's
+        // first byte so a non-ASCII character still takes exactly one token slot.
+        let mut mapped;
+        let b = if text.is_ascii() {
+            text.as_bytes()
+        } else {
+            mapped = Vec::with_capacity(text.len());
+            for byte in text.bytes() {
+                if !matches!(byte, 0x80..=0xbf) {
+                    mapped.push(byte);
                 }
-            };
-            let Some(end) = close else {
-                counted(&c[at + n..], &mut t[at + n..]);
-                break;
-            };
-            t[at..end].fill(Token::Code);
-            i = end;
+            }
+            &mapped
+        };
+        let mut t = vec![Token::Plain; b.len()];
+        let mut i = 0;
+        while let Some((start, n)) = next_run(b, i) {
+            let mut end = start + n;
+            loop {
+                let Some((at, m)) = next_run(b, end) else {
+                    // The opener has no close. Count remaining runs once to avoid rescanning for each one.
+                    counted(&b[start + n..], &mut t[start + n..]);
+                    return (t, State::Normal);
+                };
+                end = at + m;
+                if m == n {
+                    paint(&mut t, start, end, Token::Code);
+                    i = end;
+                    break;
+                }
+            }
         }
         (t, State::Normal)
     }
 
-    fn ticks_bytes(b: &[u8]) -> usize {
-        let mut n = 0;
-        while n < b.len() && b[n] == b'`' {
-            n += 1;
+    /// First run of backticks at or after `i`, as a start and a length.
+    #[inline]
+    fn next_run(b: &[u8], i: usize) -> Option<(usize, usize)> {
+        let mut start = i;
+        while *b.get(start)? != b'`' {
+            start += 1;
         }
-        n
+        let mut end = start + 1;
+        while b.get(end) == Some(&b'`') {
+            end += 1;
+        }
+        Some((start, end - start))
     }
 
-    fn ticks(c: &[char]) -> usize {
-        let mut n = 0;
-        while n < c.len() && c[n] == '`' {
-            n += 1;
-        }
-        n
-    }
-
-    #[inline(never)]
-    fn counted_dyn(len: usize, is_tick: &dyn Fn(usize) -> bool, t: &mut [Token]) {
-        let next_run = |mut i: usize| -> Option<(usize, usize)> {
-            while i < len && !is_tick(i) {
-                i += 1;
-            }
-            if i >= len {
-                return None;
-            }
-            let start = i;
-            while i < len && is_tick(i) {
-                i += 1;
-            }
-            Some((start, i - start))
-        };
+    fn counted(b: &[u8], t: &mut [Token]) {
         let (mut short, mut long) = ([0; 64], Vec::new());
         let mut i = 0;
-        while let Some((start, n)) = next_run(i) {
+        while let Some((start, n)) = next_run(b, i) {
             *left(&mut short, &mut long, n) += 1;
             i = start + n;
         }
         let (mut open, mut i) = (None, 0);
-        while let Some((start, n)) = next_run(i) {
+        while let Some((start, n)) = next_run(b, i) {
             let more = left(&mut short, &mut long, n);
             *more -= 1;
             match open {
-                Some((from, m)) if m == n => (t[from..start + n].fill(Token::Code), open = None).1,
+                Some((from, m)) if m == n => {
+                    paint(t, from, start + n, Token::Code);
+                    open = None;
+                }
                 None if *more > 0 => open = Some((start, n)),
                 _ => {}
             }
             i = start + n;
         }
-    }
-
-    fn counted_bytes(b: &[u8], t: &mut [Token]) {
-        counted_dyn(b.len(), &|i| b[i] == b'`', t);
-    }
-
-    /// The code spans of `c`, from a count of the runs of each length that are still to come. The count keeps no list of
-    /// the runs, so a line of many runs takes no more memory.
-    fn counted(c: &[char], t: &mut [Token]) {
-        counted_dyn(c.len(), &|i| c[i] == '`', t);
     }
 
     /// The count of the runs of `n` backticks: in a fixed array for short runs, in a tiny linear `Vec` for >= 64.
@@ -806,6 +746,20 @@ mod tests {
     use super::imp::MAX_LEX_LINE;
     use super::{Syntax, Token};
     use std::path::Path;
+
+    #[test]
+    fn unicode_identifiers_spaces_and_inline_code_keep_scalar_positions() {
+        use super::{Lang, State, line};
+        use Token::{Code, Comment, Plain, Word};
+        let (tokens, _) = line(Lang::Rust, "πif if界 if🙂if $if", State::Normal);
+        assert_eq!(tokens[..8], [Plain; 8]);
+        assert_eq!(tokens[8..13], [Word, Word, Plain, Word, Word]);
+        assert_eq!(tokens[13..], [Plain; 4]);
+        let (tokens, _) = line(Lang::Shell, "α#x\u{2003}#y", State::Normal);
+        assert_eq!(tokens, [Plain, Plain, Plain, Plain, Comment, Comment]);
+        let (tokens, _) = line(Lang::Markdown, "é`👩‍💻`界", State::Normal);
+        assert_eq!(tokens, [Plain, Code, Code, Code, Code, Code, Plain]);
+    }
 
     #[test]
     fn overlong_line_closing_block_comment_preserves_next_line_state() {

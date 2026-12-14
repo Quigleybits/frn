@@ -2,12 +2,32 @@ use super::*;
 
 #[test]
 fn git_skips_the_old_path_of_a_rename_in_either_column() {
-    // B42: a rename in the work tree column (an intent-to-add file) also has the old path in the next item.
+    // A rename in the work tree column (an intent-to-add file) also has the old path in the next item.
     let top = PathBuf::from("top");
     let out = b"2 .R N... 100644 100644 100644 h h R100 moved.txt\0ab c.txt\x002 RM N... 100644 100644 100644 h h R90 x.txt\0de f.txt\0";
     let marks = git::parse(&top, out).0;
     assert!(!marks.contains_key(&top.join("c.txt")) && !marks.contains_key(&top.join("f.txt")), "B42: {marks:?}");
     assert!(marks.contains_key(&top.join("moved.txt")) && marks.contains_key(&top.join("x.txt")));
+}
+
+#[test]
+fn a_path_is_gone_only_if_every_status_record_says_so() {
+    let top = Path::new("top");
+    let path = top.join("a b");
+    let deleted = "1 .D N... 100644 100644 000000 h h a b\0";
+    let unmerged = "u DD N... 100644 000000 000000 000000 h h h a b\0";
+    let renamed = "2 R. N... 100644 100644 100644 h h R100 a b\0old\0";
+    for rows in [[deleted, deleted, deleted], [unmerged, deleted, unmerged]] {
+        let (marks, _, gone) = git::parse(top, rows.concat().as_bytes());
+        assert_eq!(marks.len(), 1);
+        assert!(gone.contains(&path));
+    }
+    for live in ["? a b\0", renamed] {
+        for rows in [[live, deleted, unmerged], [deleted, live, deleted], [deleted, unmerged, live]] {
+            let (marks, _, gone) = git::parse(top, rows.concat().as_bytes());
+            assert!(marks.contains_key(&path) && gone.is_empty(), "{rows:?}");
+        }
+    }
 }
 
 #[test]
@@ -31,27 +51,6 @@ fn git_marks_match_a_name_that_is_not_utf8() {
     git_idle(&mut app);
     assert_eq!(app.git.mark(&root.join(name), false), Some(Mark::New), "B41: {:?}", app.git.marks);
     let _ = fs::remove_dir_all(root.parent().unwrap());
-}
-
-#[test]
-fn a_closed_chain_refreshes_when_a_folder_in_it_changes() {
-    let root = fixture("closedchain");
-    fs::create_dir_all(root.join("c").join("d")).unwrap();
-    let mut tree = Tree::new(root.clone());
-    assert_eq!(names(&tree), ["A", "b", "c/d", "a.rs", "z.toml"]);
-    // Wait past filesystem mtime tick granularity so each change bumps mtime reliably.
-    let tick = || std::thread::sleep(std::time::Duration::from_millis(40));
-    tick();
-    fs::write(root.join("c").join("g.txt"), "").unwrap();
-    assert!(tree.refresh(), "B54: a new file in c");
-    assert_eq!(names(&tree), ["A", "b", "c", "a.rs", "z.toml"]);
-    tick();
-    fs::remove_file(root.join("c").join("g.txt")).unwrap();
-    assert!(tree.refresh());
-    tick();
-    fs::write(root.join("c").join("d").join("h.txt"), "").unwrap();
-    assert!(tree.refresh(), "B54: a new file in d");
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

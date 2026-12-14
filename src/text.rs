@@ -4,6 +4,53 @@ use crate::width_table;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// One code per scalar for syntax, or per cluster member for word motion.
+/// Keep ASCII literal. A non-ASCII code cannot complete a keyword or be a delimiter.
+pub const NON_ASCII_WORD: u8 = 0x80;
+const OTHER: u8 = 0x81;
+
+#[inline]
+pub fn word_code(c: char) -> u8 {
+    if c.is_ascii() {
+        c as u8
+    } else if c.is_alphanumeric() {
+        NON_ASCII_WORD
+    } else if c.is_whitespace() {
+        b' '
+    } else {
+        OTHER
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WordClass {
+    Space,
+    Identifier,
+    Punctuation,
+}
+
+#[inline]
+pub fn word_class(code: u8) -> WordClass {
+    use WordClass::*;
+    const CLASSES: [WordClass; 256] = {
+        let mut table = [Punctuation; 256];
+        let mut i = 0;
+        while i < 128 {
+            let b = i as u8;
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                table[i] = Identifier;
+            } else if b.is_ascii_whitespace() || b == 0x0b {
+                // char::is_whitespace also includes vertical tab.
+                table[i] = Space;
+            }
+            i += 1;
+        }
+        table[NON_ASCII_WORD as usize] = Identifier;
+        table
+    };
+    CLASSES[usize::from(code)]
+}
+
 /// Terminal display width of a non-control grapheme cluster. Each halfwidth voiced or semi-voiced katakana mark
 /// (U+FF9E, U+FF9F) in the cluster adds one column.
 #[inline]
@@ -23,7 +70,7 @@ pub const MAX_CELL_BYTES: usize = 64;
 pub const MAX_CELL_SCALARS: usize = 16;
 
 pub fn cap_cluster(g: &str) -> &str {
-    if g.len() <= MAX_CELL_BYTES && g.chars().count() <= MAX_CELL_SCALARS {
+    if g.len() <= MAX_CELL_BYTES && (g.len() <= MAX_CELL_SCALARS || g.chars().count() <= MAX_CELL_SCALARS) {
         return g;
     }
     let mut end = 0;
@@ -41,8 +88,9 @@ pub fn cap_cluster(g: &str) -> &str {
 pub fn bounded_cluster(g: &str) -> std::borrow::Cow<'_, str> {
     let g = cap_cluster(g);
     if g.chars().any(bad_char) {
-        let clean = sanitize_cluster(g);
-        std::borrow::Cow::Owned(cap_cluster(&clean).to_string())
+        let mut clean = sanitize_cluster(g);
+        clean.truncate(cap_cluster(&clean).len());
+        std::borrow::Cow::Owned(clean)
     } else {
         std::borrow::Cow::Borrowed(g)
     }
@@ -83,7 +131,7 @@ pub fn bad_char(c: char) -> bool {
 /// The character that shows for `c`, and its width at display column `x` of its line.
 pub fn cell(c: char, x: usize) -> (char, usize) {
     match c {
-        // Printable ASCII, most of the text, takes one column with no further check, so the X34 check costs it nothing.
+        // Printable ASCII takes one column without a width lookup.
         ' '..='~' => (c, 1),
         '\t' => (' ', 4 - x % 4),
         _ if bad_char(c) => ('\u{fffd}', 1),
@@ -107,7 +155,7 @@ pub fn columns(line: &str) -> Vec<usize> {
     let mut xs = Vec::with_capacity((if ascii { line.len() } else { line.chars().count() }) + 1);
     let mut x = 0;
     // An ASCII line has one character in each cluster, and the cluster scan is slow on a long line. Each ASCII
-    // character takes one column, as `cell` gives it, except a tab (fix 10 timing: a key in a 1 MB line).
+    // character takes one column, as `cell` gives it, except a tab.
     if ascii {
         for b in line.bytes() {
             xs.push(x);
@@ -137,38 +185,31 @@ pub fn wrap(line: &str, xs: &[usize], width: usize) -> Vec<usize> {
     starts.push(0);
     let mut space = None;
     let mut start = 0;
+    // One step at character `i`, the same for ASCII bytes and for other characters. `blank` is a space or a tab.
+    let mut step = |i: usize, blank: bool| {
+        let next = xs[i + 1];
+        if next > xs[i] && next - xs[start] > width && i > start {
+            let s = space.filter(|&s| s > start && xs[s + 1] > xs[s]).unwrap_or(i);
+            starts.push(s);
+            start = s;
+            // The word after the space can still be too wide for the new row: then it breaks before `i` too.
+            if next - xs[s] > width && i > s {
+                starts.push(i);
+                start = i;
+            }
+            space = None;
+        }
+        if blank {
+            space = Some(i + 1);
+        }
+    };
     if line.is_ascii() {
         for (i, &b) in line.as_bytes().iter().enumerate() {
-            if xs[i + 1] > xs[i] && xs[i + 1] - xs[start] > width && i > start {
-                let s = space.filter(|&s| s > start && xs[s + 1] > xs[s]).unwrap_or(i);
-                starts.push(s);
-                start = s;
-                if xs[i + 1] - xs[s] > width && i > s {
-                    starts.push(i);
-                    start = i;
-                }
-                space = None;
-            }
-            if b == b' ' || b == b'\t' {
-                space = Some(i + 1);
-            }
+            step(i, b == b' ' || b == b'\t');
         }
     } else {
         for (i, c) in line.chars().enumerate() {
-            if xs[i + 1] > xs[i] && xs[i + 1] - xs[start] > width && i > start {
-                let s = space.filter(|&s| s > start && xs[s + 1] > xs[s]).unwrap_or(i);
-                starts.push(s);
-                start = s;
-                // The word after the space can still be too wide for the new row: then it breaks before `i` too.
-                if xs[i + 1] - xs[s] > width && i > s {
-                    starts.push(i);
-                    start = i;
-                }
-                space = None;
-            }
-            if c == ' ' || c == '\t' {
-                space = Some(i + 1);
-            }
+            step(i, c == ' ' || c == '\t');
         }
     }
     // A full last row gets an empty row after it, for the cursor at the end of the line.
@@ -184,19 +225,39 @@ pub fn wrap_plain_ascii(bytes: &[u8], width: usize) -> Vec<usize> {
     let width = width.max(1);
     let mut starts = Vec::with_capacity(bytes.len() / width + 2);
     starts.push(0);
-    let mut start = 0;
-    while start + width < bytes.len() {
-        let next = match bytes[start..start + width].iter().rposition(|&b| b == b' ') {
-            Some(rel) => start + rel + 1,
-            None => start + width,
-        };
-        starts.push(next);
-        start = next;
+    wrap_more(bytes, width, &mut starts);
+    starts
+}
+
+fn wrap_more(bytes: &[u8], width: usize, starts: &mut Vec<usize>) {
+    let mut start = *starts.last().unwrap();
+    while bytes.len() - start > width {
+        if let Some(space) = crate::simd::last_space(&bytes[start..start + width]) {
+            start += space + 1;
+            starts.push(start);
+        } else {
+            // A long word fills whole rows up to its next space.
+            let rest = &bytes[start + width..];
+            let extra = crate::simd::find_byte(rest, b' ').unwrap_or(rest.len());
+            for _ in 0..=extra / width {
+                start += width;
+                starts.push(start);
+            }
+        }
     }
-    if bytes.len() - start >= width {
+    if bytes.len() - start == width {
         starts.push(bytes.len());
     }
-    starts
+}
+
+/// Byte offset after `count` Unicode scalar values, or the end of a shorter string.
+pub fn byte_offset(text: &str, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let mut chars = text.chars();
+    let _ = chars.nth(count - 1);
+    text.len() - chars.as_str().len()
 }
 
 /// The first character of the cluster that holds character `col`.
@@ -204,17 +265,49 @@ pub fn cluster_start(xs: &[usize], col: usize) -> usize {
     (0..=col).rev().find(|&i| i == 0 || i + 1 >= xs.len() || xs[i + 1] > xs[i]).unwrap_or(0)
 }
 
-/// The columns of one line, and the first character and the first byte of each display row. Tab-free ASCII lines leave
-/// `xs` and `bytes` empty (since `col(i) == i` and `byte_at(r) == starts[r]`), saving ~8x memory on long lines.
+/// Display rows for one line. ASCII lines need no byte offsets because each character occupies one byte.
+/// Only tab-free ASCII leaves `xs` empty, since every character then takes exactly one column.
 pub struct Rows {
+    line_no: usize,
     pub chars: usize,
-    pub ascii: bool,
     pub xs: Vec<usize>,
     pub starts: Vec<usize>,
-    pub bytes: Vec<usize>,
+    bytes: Vec<usize>,
 }
 
 impl Rows {
+    /// Lay out one line, including an empty cursor row when the last row is full.
+    pub fn new(line_no: usize, line: &str, width: usize) -> Self {
+        let ascii = line.is_ascii();
+        if ascii && crate::simd::find_byte(line.as_bytes(), b'\t').is_none() {
+            let starts = wrap_plain_ascii(line.as_bytes(), width);
+            return Self { line_no, chars: line.len(), xs: Vec::new(), starts, bytes: Vec::new() };
+        }
+        let xs = columns(line);
+        let starts = wrap(line, &xs, width);
+        let mut bytes = Vec::new();
+        if !ascii {
+            bytes.reserve(starts.len());
+            let (mut byte, mut col) = (0, 0);
+            for &start in &starts {
+                byte += byte_offset(str_from(line, byte), start - col);
+                col = start;
+                bytes.push(byte);
+            }
+        }
+        Self { line_no, chars: xs.len() - 1, xs, starts, bytes }
+    }
+
+    /// Non-ASCII lines have a byte offset for every display row, including the first.
+    pub fn is_ascii(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Starting byte of each display row. ASCII uses one byte per character.
+    pub fn byte_starts(&self) -> &[usize] {
+        if self.is_ascii() { &self.starts } else { &self.bytes }
+    }
+
     #[inline]
     pub fn col(&self, i: usize) -> usize {
         if self.xs.is_empty() { i } else { self.xs[i] }
@@ -222,7 +315,7 @@ impl Rows {
 
     #[inline]
     pub fn byte_at(&self, r: usize) -> usize {
-        if self.ascii { self.starts[r] } else { self.bytes[r] }
+        self.byte_starts()[r]
     }
 
     #[inline]
@@ -236,65 +329,60 @@ impl Rows {
     }
 }
 
-/// The rows of the lines that a draw or a key needed, kept in a direct-mapped 512-slot table until the line or width
-/// changes, so a long line is measured once and never triggers a full cache reset.
+/// Cache display rows until the line or width changes. Short documents need only one slot per line.
+/// Longer documents share a bounded direct-mapped table, so a long line never triggers a full cache reset.
 #[derive(Default)]
 pub struct Wraps {
     width: usize,
-    lines: Vec<Option<(usize, Arc<Rows>)>>,
+    // The line number lives in the layout, so each slot holds only a pointer.
+    lines: Vec<Option<Arc<Rows>>>,
 }
 
 impl Wraps {
+    const SLOTS: usize = 512;
+
     pub fn get(&mut self, lines: &[String], i: usize, width: usize) -> Arc<Rows> {
         if width != self.width {
             self.width = width;
             self.lines.clear();
         }
-        if self.lines.is_empty() {
-            self.lines.resize_with(512, || None);
+        let slot = i % Self::SLOTS;
+        if slot >= self.lines.len() {
+            self.lines.resize_with(lines.len().min(Self::SLOTS), || None);
         }
-        let slot = i & 511;
-        if let Some((k, rows)) = &self.lines[slot]
-            && *k == i
+        let entry = &mut self.lines[slot];
+        if let Some(rows) = entry
+            && rows.line_no == i
         {
             return rows.clone();
         }
-        let line = &lines[i];
-        let rows = {
-            let ascii = line.is_ascii();
-            if ascii && !line.as_bytes().contains(&b'\t') {
-                let starts = wrap_plain_ascii(line.as_bytes(), width);
-                Arc::new(Rows { chars: line.len(), ascii: true, xs: Vec::new(), starts, bytes: Vec::new() })
-            } else {
-                let xs = columns(line);
-                let starts = wrap(line, &xs, width);
-                let bytes = if ascii {
-                    Vec::new()
-                } else {
-                    let mut bytes = Vec::with_capacity(starts.len());
-                    let mut si = 0;
-                    for (ci, (b, _)) in line.char_indices().enumerate() {
-                        if starts.get(si) == Some(&ci) {
-                            bytes.push(b);
-                            si += 1;
-                        }
-                    }
-                    if si < starts.len() {
-                        bytes.push(line.len());
-                    }
-                    bytes
-                };
-                Arc::new(Rows { chars: xs.len() - 1, ascii, bytes, xs, starts })
-            }
-        };
-        self.lines[slot] = Some((i, rows.clone()));
+        let rows = Arc::new(Rows::new(i, &lines[i], width));
+        *entry = Some(rows.clone());
         rows
+    }
+
+    /// A tab-free ASCII suffix was appended. Only the last row can reflow. If the last
+    /// row was empty after an exact-width fit, the preceding row can now break at a space.
+    pub fn append_ascii(&mut self, i: usize, line: &str) {
+        let Some(slot) = self.lines.get_mut(i % Self::SLOTS) else { return };
+        let Some(cached) = slot.as_mut().filter(|rows| rows.line_no == i) else { return };
+        if cached.xs.is_empty()
+            && let Some(rows) = Arc::get_mut(cached)
+        {
+            if rows.starts.len() > 1 {
+                rows.starts.pop();
+            }
+            wrap_more(line.as_bytes(), self.width.max(1), &mut rows.starts);
+            rows.chars = line.len();
+        } else {
+            *slot = None;
+        }
     }
 
     /// Line `i` changed, so its rows are made again at the next use.
     pub fn forget(&mut self, i: usize) {
-        if let Some(slot) = self.lines.get_mut(i & 511)
-            && slot.as_ref().is_some_and(|(k, _)| *k == i)
+        if let Some(slot) = self.lines.get_mut(i % Self::SLOTS)
+            && slot.as_ref().is_some_and(|rows| rows.line_no == i)
         {
             *slot = None;
         }
@@ -345,7 +433,6 @@ pub fn has(hay: &str, needle: &str) -> bool {
 }
 
 /// Replaces every non-overlapping occurrence of non-empty `from` in `s` with `to`, without `core::str::pattern`.
-#[cfg(feature = "git-write")]
 #[inline(never)]
 pub fn replace_str(s: &str, from: &str, to: &str) -> String {
     if from.is_empty() {
@@ -373,19 +460,57 @@ pub fn replace(s: &mut String, range: std::ops::Range<usize>, with: &str) {
     }
 }
 
+// Checked slices that many places share. Each still panics on a bad index, as the slice syntax does, but from one
+// place, so the callers keep no panic location of their own.
+
+/// `text` from byte `at`.
+#[inline(never)]
+pub fn str_from(text: &str, at: usize) -> &str {
+    &text[at..]
+}
+
+/// `text` up to byte `at`.
+#[inline(never)]
+pub fn str_to(text: &str, at: usize) -> &str {
+    &text[..at]
+}
+
+/// `text` from byte `from` up to byte `to`.
+#[inline(never)]
+pub fn str_span(text: &str, from: usize, to: usize) -> &str {
+    &text[from..to]
+}
+
+/// `items` from index `at`.
+#[inline(never)]
+pub fn slice_from<T>(items: &[T], at: usize) -> &[T] {
+    &items[at..]
+}
+
+/// `items` up to index `at`.
+#[inline(never)]
+pub fn slice_to<T>(items: &[T], at: usize) -> &[T] {
+    &items[..at]
+}
+
 /// Expands tabs and replaces control and bidi characters, for one row of text such as a name. A `\r` is a control
 /// character like any other, so a Linux name that ends with one shows it.
 pub fn clean(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    push_clean(&mut out, line);
+    out
+}
+
+/// Append one independently sanitized field. Tab stops start at column zero for each field.
+pub fn push_clean(out: &mut String, line: &str) {
     // Each printable ASCII character shows as it is, in one column.
     let mut x = crate::simd::printable(line.as_bytes());
-    let mut out = String::with_capacity(line.len());
     out.push_str(&line[..x]);
     for c in line[x..].chars() {
         let (shown, w) = cell(c, x);
         out.extend(std::iter::repeat_n(shown, if c == '\t' { w } else { 1 }));
         x += w;
     }
-    out
 }
 
 /// The byte where the end of `s` that is at most `room` columns wide starts, as a cut of one character at a time from
@@ -428,7 +553,7 @@ pub fn show(out: &mut String, g: &str, x: usize, room: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::columns;
+    use super::{Wraps, columns};
 
     #[test]
     fn columns_sizes_capacity_by_char_count_on_multibyte_utf8() {
@@ -450,5 +575,24 @@ mod tests {
         let axs = columns(ascii);
         assert_eq!(axs.len(), ascii.len() + 1);
         assert_eq!(axs.capacity(), ascii.len() + 1);
+    }
+
+    #[test]
+    fn a_short_wrap_cache_grows_to_its_limit_and_checks_colliding_line_numbers() {
+        let mut wraps = Wraps::default();
+        let mut lines = vec![String::from("x")];
+        let first = wraps.get(&lines, 0, 10);
+        assert_eq!(wraps.lines.len(), 1);
+
+        lines.resize(Wraps::SLOTS + 1, String::from("three"));
+        assert_eq!(wraps.get(&lines, 1, 10).chars, 5);
+        assert_eq!(wraps.lines.len(), Wraps::SLOTS);
+        let other = wraps.get(&lines, Wraps::SLOTS, 10);
+        assert_eq!(other.chars, 5);
+        wraps.forget(0);
+        assert!(std::sync::Arc::ptr_eq(&other, &wraps.get(&lines, Wraps::SLOTS, 10)));
+        assert_eq!(wraps.get(&lines, 0, 10).chars, 1);
+        assert_eq!(first.chars, 1);
+        assert_eq!(wraps.get(&lines, Wraps::SLOTS, 2).starts, [0, 2, 4]);
     }
 }

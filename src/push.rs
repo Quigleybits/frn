@@ -1,7 +1,7 @@
 //! Alt-P pushes HEAD to its remote branch through a private transfer repo.
 
 use crate::commit::{hook, runs};
-use crate::git::{Deadline, OUTPUT_CAP, Source, command, finish_with, kept, monotonic};
+use crate::git::{Deadline, OUTPUT_CAP, Source, command, finish_with, kept, monotonic, text};
 use crate::sandbox::Sandbox;
 use crate::spawn::{Output, Stdio};
 use std::ffi::{OsStr, OsString};
@@ -93,7 +93,8 @@ impl Drop for Gone {
     fn drop(&mut self) {
         for p in PARTS {
             let p = self.0.join(p);
-            let _ = std::fs::remove_file(&p).or_else(|_| std::fs::remove_dir(&p));
+            let remove = |flags| crate::fsio::unlink_at(libc::AT_FDCWD, &p, flags);
+            let _ = remove(0).or_else(|_| remove(libc::AT_REMOVEDIR));
         }
     }
 }
@@ -166,13 +167,12 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
     let (vars, ssh) = TEST.take().unwrap_or((vars, ssh));
     let g = Run { top, bind, vars, stop: &link.stop, reader };
     let var = |n: &str| g.vars.iter().find(|v| v.0 == n).map(|v| PathBuf::from(&v.1));
-    let text = lossy;
     let only = |s: &[u8], x: &[u8]| !s.is_empty() && s.iter().all(|&c| c.is_ascii_alphanumeric() || x.contains(&c));
     let rp = "rev-parse --show-object-format --show-ref-format --is-shallow-repository --git-path hooks HEAD^{commit}";
     let info = g.read(top, rp, &["--symbolic-full-name", "HEAD"])?;
     let (list, objects) = (g.read(top, "config --list -z", &[])?, git_dir.join("objects"));
     let cfg = pairs(&list);
-    let all = |k: &[&[u8]]| values(&cfg, &k.concat());
+    let setting = |k: &[&[u8]]| value(&cfg, &k.concat());
     let id = |p: &Path| p.symlink_metadata().ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()));
     let (ids, path) = (|| [id(git_dir), id(&objects)], objects.as_os_str().as_bytes());
     let lines: Vec<&[u8]> = info.split(|&c| c == b'\n').collect();
@@ -196,7 +196,8 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
     need(full, "frn pushes only from a full clone with its own .git and object folders")?;
     let Some(b) = head.strip_prefix(b"refs/heads/") else { return Err("frn pushes only a branch".into()) };
     let (fmt, a, hooks) = (text(fmt), text(a), top.join(OsStr::from_bytes(hooks)));
-    let (merge, up) = (all(&[b"branch.", b, b".merge"]), all(&[b"branch.", b, b".remote"]).pop());
+    let (merge, multiple) = setting(&[b"branch.", b, b".merge"]);
+    let up = setting(&[b"branch.", b, b".remote"]).0;
     let mut sole: Option<&[u8]> = None;
     let mut multi = false;
     for e in &cfg {
@@ -209,40 +210,46 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
         }
     }
     let sole = sole.filter(|_| !multi);
-    let r = all(&[b"branch.", b, b".pushremote"]).pop().or(all(&[b"remote.pushdefault"]).pop()).or(up).or(sole);
+    let r =
+        setting(&[b"branch.", b, b".pushremote"]).0.or_else(|| value(&cfg, b"remote.pushdefault").0).or(up).or(sole);
     let r = r.filter(|r| !r.starts_with(b"-") && only(r, b"._-")).map(text).ok_or("frn finds no plain remote name")?;
-    need(merge.len() < 2, "the branch has more than one merge ref")?;
-    let d = merge.first().filter(|_| up == Some(r.as_bytes())).map_or([b"refs/heads/", b].concat(), |m| m.to_vec());
-    let d = String::from_utf8(d).ok().filter(|d| d.starts_with("refs/heads/"));
+    need(!multiple, "the branch has more than one merge ref")?;
+    let d = merge.filter(|_| up == Some(r.as_bytes())).unwrap_or(head);
+    let d = std::str::from_utf8(d).ok().filter(|d| d.starts_with("refs/heads/"));
     let d = d.filter(|d| g.run(top, "check-ref-format", &[d]).is_ok_and(|o| o.status.success()));
     let d = d.ok_or("frn pushes only to a branch with a valid name")?;
     let d2 = || -> Result<(), String> {
         need(ids() == ids0, "the repo changed after the preview: Alt-P again")?;
         need(own_objects(git_dir, &objects), "frn pushes only from a full clone with its own .git and object folders")?;
         let pre = hook(&|a| g.run(top, "", a), &hooks.join("pre-push"), "pre-push")?;
-        need_s(pre.is_none(), || format!("frn does not push with the pre-push hook {}", pre.unwrap_or_default()))?;
+        if let Some(name) = pre {
+            return Err(format!("frn does not push with the pre-push hook {name}"));
+        }
         let sign = g.read(top, "config --get --type=bool --default=false push.gpgSign", &[]);
         need(sign.as_deref() == Ok(b"false\n"), "frn does not push with push.gpgSign set")
     };
     d2()?;
     let (get, put) = ("remote get-url --all", "remote get-url --all --push");
     let urls = |at: &Path, r: &str, how: &str| g.read(at, how, &[r]);
-    let s = text(&urls(top, &r, put)?).strip_suffix('\n').unwrap_or_default().to_string();
-    let on = s.strip_prefix("https://").is_some_and(|h| !h.as_bytes().contains(&b'@')) || s.starts_with("ssh://");
-    let url = (on || cfg!(test) && s.starts_with("file://"))
-        && !crate::text::has(&s, "::")
-        && only(s.as_bytes(), b"._~/:@%+-");
-    need_s(url, || format!("frn pushes only to one https:// URL with no user name, or one ssh:// URL, for {r}"))?;
+    let shown = urls(top, &r, put)?;
+    let valid_url = |s: &&str| {
+        let on = s.strip_prefix("https://").is_some_and(|h| !h.as_bytes().contains(&b'@')) || s.starts_with("ssh://");
+        (on || cfg!(test) && s.starts_with("file://")) && !crate::text::has(s, "::") && only(s.as_bytes(), b"._~/:@%+-")
+    };
+    let s =
+        std::str::from_utf8(&shown).ok().and_then(|s| s.strip_suffix('\n')).filter(valid_url).ok_or_else(|| {
+            format!("frn pushes only to one https:// URL with no user name, or one ssh:// URL, for {r}")
+        })?;
     let file = var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config"))).unwrap_or_default();
     let file = file.join("frn/push.gitconfig");
     let f = file.to_str().filter(|_| owned(&file) && file.is_file() && !file.starts_with(top));
     let trusted = g.read(Path::new("/"), "config --no-includes -z -l --file", &[f.unwrap_or("/dev/null")])?;
     let conf = pairs(&trusted);
-    let helpers = values(&conf, b"credential.helper");
+    let (helper, multiple) = value(&conf, b"credential.helper");
     let usable = |p: &Path| owned(p) && p.is_file() && runs(p);
-    let helper = helpers.iter().all(|h| only(h, b"._/+-") && usable(Path::new(OsStr::from_bytes(h))));
+    let valid = helper.is_none_or(|h| only(h, b"._/+-") && usable(Path::new(OsStr::from_bytes(h))));
     let direct = conf.iter().any(|e| e.0 == b"frn.directpushurl" && e.1 == s.as_bytes());
-    let trust = direct && helpers.len() < 2 && helper && (!s.starts_with("ssh://") || usable(&ssh));
+    let trust = direct && !multiple && valid && (!s.starts_with("ssh://") || usable(&ssh));
     let file = file.display();
     need_s(trust, || format!("frn pushes to {s} only with frn.directPushUrl, a trusted helper and SSH, in {file}"))?;
     let (t, spec) = (format!("refs/remotes/{r}/{}", &d[11..]), format!("remote.{r}.fetch"));
@@ -256,61 +263,81 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
     let make = |p: &str| crate::fsio::mkdir_700(&dir.join(p));
     make("").map_err(|e| e.to_string())?;
     let _gone = Gone(dir.clone());
-    let helper = helpers.first().map_or(String::new(), |h| format!("[credential]\n\thelper = {}\n", text(h)));
+    let helper = helper.map_or(String::new(), |h| format!("[credential]\n\thelper = {}\n", text(h)));
     let extra = if cfg!(test) { "[protocol \"file\"]\n\tallow = always\n" } else { "" };
-    let core =
-        format!("[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tsshCommand = {} {SSH}\n", ssh.display());
-    let body = format!("{core}[extensions]\n\tobjectformat = {fmt}\n[remote \"frn\"]\n\turl = {s}\n\tpushurl = {s}\n");
-    let write = |p: &str, b: &[u8]| std::fs::write(dir.join(p), b);
-    let made = make(PARTS[2]).and(make(PARTS[1])).and(make(PARTS[3])).and(write(PARTS[4], b"ref: refs/heads/unborn\n"));
-    let made = made.and(write(PARTS[5], format!("{body}{OPEN}{extra}{helper}").as_bytes()));
-    made.and(write(PARTS[0], &[path, b"\n"].concat())).map_err(|e| e.to_string())?;
-    let shown = format!("{s}\n");
-    let frozen = urls(&dir, "frn", get)? == shown.as_bytes() && urls(&dir, "frn", put)? == shown.as_bytes();
+    let config = format!(
+        "[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tsshCommand = {} {SSH}\n\
+         [extensions]\n\tobjectformat = {fmt}\n[remote \"frn\"]\n\turl = {s}\n\tpushurl = {s}\n\
+         {OPEN}{extra}{helper}",
+        ssh.display()
+    );
+    let prepare = || -> std::io::Result<()> {
+        make(PARTS[2])?;
+        make(PARTS[1])?;
+        make(PARTS[3])?;
+        std::fs::write(dir.join(PARTS[4]), b"ref: refs/heads/unborn\n")?;
+        std::fs::write(dir.join(PARTS[5]), config.as_bytes())?;
+        std::fs::write(dir.join(PARTS[0]), [path, b"\n"].concat())
+    };
+    prepare().map_err(|e| e.to_string())?;
+    let frozen = urls(&dir, "frn", get)? == shown && urls(&dir, "frn", put)? == shown;
     need(frozen, "the transfer repo has other URLs than the shown one")?;
     let net = Arc::new(Sandbox::net().map_err(|e| e.to_string())?);
-    let auth = |o: &Output| REFUSED.iter().any(|p| crate::text::has(&text(&o.stderr), p));
-    link.show(Step::Show(vec![format!("Connect to {r}? Enter / Esc"), s.clone(), d.clone()], 2));
+    let auth = |o: &Output| {
+        let err = String::from_utf8_lossy(&o.stderr);
+        REFUSED.iter().any(|p| crate::text::has(&err, p))
+    };
+    link.show(Step::Show(vec![format!("Connect to {r}? Enter / Esc"), s.to_owned(), d.to_owned()], 2));
     link.wait(2)?;
     link.show(Step::Show(vec![format!("Checking {r}")], 1));
-    let ls = match g.git(&net, &dir, "ls-remote --symref --branches frn", &[&d], 30, false)? {
+    let ls = match g.git(&net, &dir, "ls-remote --symref --branches frn", &[d], 30, false)? {
         Some(o) if !o.status.success() && auth(&o) => return Err(AUTH.into()),
         Some(o) => text(&ok(o)?),
         None => return Err("Timed out. Check unattended credentials in the shell".into()),
     };
-    let mut rows = Vec::new();
+    let mut first = None;
+    let mut multiple = false;
     for l in ls.split_terminator('\n') {
         let Some((id, rname)) = l.split_once('\t') else {
             return Err(format!("{r} sent a malformed row"));
         };
         if rname == d {
-            rows.push((id, rname));
+            multiple |= first.is_some();
+            first.get_or_insert(id);
         }
     }
     let zero = "0".repeat(a.len());
-    let e = match rows[..] {
-        [] => return Err(format!("{r} has no branch {d}")),
-        [(e, _)] if e == a => return Ok(format!("Nothing to push: {r} {d} is at {a}")),
-        [(x, _), ..] if x.starts_with("ref: ") => return Err(format!("{d} on {r} is an alias of {}", &x[5..])),
-        [(e, _)] if e.len() == a.len() && e != zero && e.bytes().all(|c| c.is_ascii_hexdigit()) => {
-            e.to_ascii_lowercase()
-        }
-        _ => return Err(format!("{r} gave {d} more than once or with no full ID")),
-    };
+    let id = first.ok_or_else(|| format!("{r} has no branch {d}"))?;
+    if !multiple && id == a {
+        return Ok(format!("Nothing to push: {r} {d} is at {a}"));
+    }
+    if let Some(alias) = id.strip_prefix("ref: ") {
+        return Err(format!("{d} on {r} is an alias of {alias}"));
+    }
+    if multiple || id.len() != a.len() || id == zero || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{r} gave {d} more than once or with no full ID"));
+    }
+    let e = id.to_ascii_lowercase();
     let local = g.read(&dir, "cat-file -t", &[&e]).as_deref() == Ok(b"commit\n");
     need_s(local, || format!("{r} {d} is at {e}, which is not in this repo. Fetch in the shell first"))?;
     let code = g.run(&dir, "merge-base --is-ancestor", &[&e, &a])?.status.code();
     need_s(code != Some(1), || format!("{r} {d} has commits that HEAD does not have: frn pushes only a fast-forward"))?;
     need(code == Some(0), "frn cannot check the history: git merge-base failed")?;
     let log = g.read(&dir, "log -z --format=%H%x00%s -n 1001", &[&a, &format!("^{e}"), "--"])?;
-    let f: Vec<&[u8]> = log.split(|&c| c == 0).collect();
-    let n = f.len() / 2;
-    let whole = log.ends_with(b"\0") && !f.len().is_multiple_of(2) && (1..=1000).contains(&n) && log.len() <= 256 << 10;
-    need(whole, "frn shows at most 1,000 commits and 256 KiB of history: push in the shell")?;
-    let mut lines = vec![format!("Push {n} commits? Enter / Esc"), s.clone(), format!("{d}: {e} → {a}")];
-    for [h, s] in f.as_chunks::<2>().0 {
-        lines.push(format!("{} {}", text(h), text(s)));
+    const LIMIT: &str = "frn shows at most 1,000 commits and 256 KiB of history: push in the shell";
+    let log = log.strip_suffix(b"\0").filter(|l| l.len() < 256 << 10).ok_or(LIMIT)?;
+    let mut fields = crate::git::nul_fields(log);
+    let mut lines = vec![String::new(), s.to_owned(), format!("{d}: {e} → {a}")];
+    let mut n = 0;
+    while let Some(hash) = fields.next() {
+        let subject = fields.next().ok_or(LIMIT)?;
+        n += 1;
+        if n > 1000 {
+            return Err(LIMIT.into());
+        }
+        lines.push(format!("{} {}", String::from_utf8_lossy(hash), String::from_utf8_lossy(subject)));
     }
+    lines[0] = format!("Push {n} commits? Enter / Esc");
     link.show(Step::Show(lines, 3));
     link.wait(3)?;
     link.show(Step::Show(vec![format!("Pushing {n} commits to {r}")], 4));
@@ -323,19 +350,17 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
         Err(e) => return Err(format!("{unsure} ({e})")),
     };
     let (tab, out) = (format!("\t{spec}\t"), text(&o.stdout));
-    let mut rows = Vec::new();
-    for l in out.lines() {
-        if l.get(1..).is_some_and(|l| l.starts_with(&tab)) {
-            rows.push(l);
-        }
-    }
-    let mut note = match (o.status.code(), &rows[..]) {
-        (Some(0), [row]) if row.starts_with(' ') => format!("Pushed {a}"),
-        (Some(0), [row]) if row.starts_with('=') => format!("{r} {d} is already at {a}"),
-        (_, [row]) if row.ends_with("\t[rejected] (stale info)") => return Err(format!("{r} moved. Alt-P again")),
+    let mut rows = out.lines().filter(|l| l.get(1..).is_some_and(|l| l.starts_with(&tab)));
+    let row = rows.next().filter(|_| rows.next().is_none());
+    let mut note = match (o.status.code(), row) {
+        (Some(0), Some(row)) if row.starts_with(' ') => format!("Pushed {a}"),
+        (Some(0), Some(row)) if row.starts_with('=') => format!("{r} {d} is already at {a}"),
+        (_, Some(row)) if row.ends_with("\t[rejected] (stale info)") => return Err(format!("{r} moved. Alt-P again")),
         // A lost server report is no refusal: the remote can have the commits.
-        (_, [row]) if crate::text::has(row, "\t[remote failure]") => return Err(unsure),
-        (_, [row]) if row.starts_with('!') => return Err(format!("{r} refused the push: {}", &row[1 + tab.len()..])),
+        (_, Some(row)) if crate::text::has(row, "\t[remote failure]") => return Err(unsure),
+        (_, Some(row)) if row.starts_with('!') => {
+            return Err(format!("{r} refused the push: {}", &row[1 + tab.len()..]));
+        }
         _ if auth(&o) => return Err(AUTH.into()),
         _ => return Err(unsure),
     };
@@ -355,7 +380,7 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
         Ok(g.git(&writer, top, pin, &[&t, &a, &old], 10, true)?.is_some_and(|o| o.status.success()))
     };
     note += if follows && old.map(write) == Some(Ok(true)) { "" } else { "; tracking ref not updated" };
-    note += if merge.is_empty() { "; no upstream set: set it in the shell" } else { "" };
+    note += if merge.is_none() { "; no upstream set: set it in the shell" } else { "" };
     Ok(note)
 }
 
@@ -364,11 +389,6 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
 fn ok(o: Output) -> Result<Vec<u8>, String> {
     let why = || format!("git: {}", String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or_default());
     if o.status.success() { Ok(o.stdout) } else { Err(why()) }
-}
-
-#[inline(never)]
-fn lossy(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).into_owned()
 }
 
 /// `Ok` when `ok`, else the refusal `why`.
@@ -385,7 +405,7 @@ fn need_s(ok: bool, why: impl FnOnce() -> String) -> Result<(), String> {
 #[inline(never)]
 fn pairs(list: &[u8]) -> Vec<(&[u8], &[u8])> {
     let mut out = Vec::new();
-    for e in list.split(|&c| c == 0) {
+    for e in crate::git::nul_fields(list) {
         let nl = e.iter().position(|&c| c == b'\n').unwrap_or(e.len());
         if nl > 0 {
             out.push((&e[..nl], e.get(nl + 1..).unwrap_or(&[])));
@@ -394,16 +414,17 @@ fn pairs(list: &[u8]) -> Vec<(&[u8], &[u8])> {
     out
 }
 
-/// The values of the key `k` in `pairs`.
+/// The last value of a key and whether it occurred more than once. Some settings must be unique.
 #[inline(never)]
-fn values<'a>(pairs: &[(&'a [u8], &'a [u8])], k: &[u8]) -> Vec<&'a [u8]> {
-    let mut out = Vec::new();
-    for &(ek, ev) in pairs {
-        if ek == k {
-            out.push(ev);
+fn value<'a>(pairs: &[(&'a [u8], &'a [u8])], key: &[u8]) -> (Option<&'a [u8]>, bool) {
+    let mut last = None;
+    let mut multiple = false;
+    for &(k, v) in pairs {
+        if k == key {
+            multiple |= last.replace(v).is_some();
         }
     }
-    out
+    (last, multiple)
 }
 
 /// True when `.git/commondir` and `.git/objects/info/alternates` are absent (fail-closed) and no immediate entry of

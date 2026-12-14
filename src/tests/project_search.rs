@@ -119,10 +119,10 @@ fn project_search_containment_blocks_symlinks_git_binary_and_fifo() {
     wait_psearch_done(&mut app);
 
     let ps = app.psearch.as_ref().unwrap();
-    let mut rels: Vec<PathBuf> = ps.hits.iter().map(|h| h.rel.clone()).collect();
+    let mut rels: Vec<PathBuf> = ps.hits.iter().map(|h| h.rel().to_path_buf()).collect();
     rels.sort();
     assert_eq!(rels, vec![PathBuf::from("real.txt"), PathBuf::from("sub/real2.txt")]);
-    let real_hit = ps.hits.iter().find(|h| h.rel == Path::new("real.txt")).unwrap();
+    let real_hit = ps.hits.iter().find(|h| h.rel() == Path::new("real.txt")).unwrap();
     assert_eq!(real_hit.line, 2);
     assert_eq!(real_hit.col, 11);
 
@@ -134,7 +134,7 @@ fn project_search_containment_blocks_symlinks_git_binary_and_fifo() {
     wait_psearch_done(&mut app);
     let ps = app.psearch.as_ref().unwrap();
     assert_eq!(ps.hits.len(), 1, "must not search /etc/passwd through symlink: {:?}", ps.hits);
-    assert_eq!(ps.hits[0].rel, Path::new("only_root.txt"));
+    assert_eq!(ps.hits[0].rel(), Path::new("only_root.txt"));
 
     // Confirm moving a subdirectory outside root cannot be resolved beneath the pinned root fd.
     let moved_src = root.join("sub");
@@ -181,7 +181,7 @@ fn project_search_fifo_dt_unknown_rejected_before_readable_open() {
     wait_psearch_done(&mut app);
     let ps = app.psearch.as_ref().unwrap();
     assert_eq!(ps.hits.len(), 1);
-    assert_eq!(ps.hits[0].rel, Path::new("ok.txt"));
+    assert_eq!(ps.hits[0].rel(), Path::new("ok.txt"));
 
     let fifo_evs = trace.events(fifo_key);
     let ok_evs = trace.events(ok_key);
@@ -381,7 +381,7 @@ fn project_search_resolving_root_waits_then_auto_starts() {
     );
     let ps = app.psearch.as_ref().unwrap();
     assert_eq!(ps.hits.len(), 1);
-    assert_eq!(ps.hits[0].rel, Path::new("hello.txt"));
+    assert_eq!(ps.hits[0].rel(), Path::new("hello.txt"));
     let hdr_done = screen_row(&draw_at(&mut app, 80, 24), 2);
     assert!(hdr_done.contains("1 match"), "expected 1 match after root resolved: {hdr_done:?}");
 }
@@ -472,7 +472,7 @@ fn project_search_reports_partial_on_readdir_and_permission_errors() {
         wait_psearch_done(&mut app);
         let ps = app.psearch.as_ref().unwrap();
         assert!(ps.partial, "unreadable subdir must set partial = true");
-        assert!(ps.hits.iter().any(|h| h.rel == Path::new("readable.txt")));
+        assert!(ps.hits.iter().any(|h| h.rel() == Path::new("readable.txt")));
     }
 }
 
@@ -502,7 +502,7 @@ fn project_search_rapid_edits_and_reopens_bound_worker_count() {
     wait_psearch_done(&mut app);
 
     assert_eq!(app.psearch.as_ref().unwrap().hits.len(), 1);
-    assert_eq!(app.psearch.as_ref().unwrap().hits[0].rel, Path::new("final_match.txt"));
+    assert_eq!(app.psearch.as_ref().unwrap().hits[0].rel(), Path::new("final_match.txt"));
     assert!(
         app.search_pool.max_workers_seen() <= 1,
         "worker pool must never exceed 1 active worker, saw {}",
@@ -577,7 +577,7 @@ fn project_search_skips_2gb_sparse_file_handles_long_queries_and_caps_matches() 
     let ps = app.psearch.as_ref().unwrap();
     assert_eq!(ps.skipped_large, 1, "2 GB file must be counted as skipped_large");
     assert_eq!(ps.hits.len(), 1);
-    assert_eq!(ps.hits[0].rel, Path::new("small.txt"));
+    assert_eq!(ps.hits[0].rel(), Path::new("small.txt"));
 
     // 2. Long 900-byte query straddling the 64 KiB chunk boundary on a >100 KiB line.
     let long_needle = format!("START_{}_END", "Q".repeat(890));
@@ -646,6 +646,7 @@ fn project_search_skips_2gb_sparse_file_handles_long_queries_and_caps_matches() 
     let ps = app.psearch.as_ref().unwrap();
     assert_eq!(ps.hits.len(), MAX_MATCHES);
     assert!(ps.capped, "results must report capped when hitting MAX_MATCHES");
+    assert!(ps.hits.iter().all(|h| std::ptr::eq(h.display_path(), ps.hits[0].display_path())));
     let frame = draw_at(&mut app, 120, 20);
     let status_hdr = screen_row(&frame, 2);
     assert!(status_hdr.contains("(capped)"), "header should show capped: {status_hdr}");
@@ -696,6 +697,27 @@ fn project_search_80_col_preview_keeps_match_visible() {
 }
 
 #[test]
+fn project_search_opens_the_exact_name_when_two_results_display_alike() {
+    let root = fs::canonicalize(fixture("psearch-bytes")).unwrap();
+    let raw = OsString::from_vec(b"file-\xff.txt".to_vec());
+    let shown = "file-\u{fffd}.txt";
+    fs::write(root.join(&raw), "same needle, native name").unwrap();
+    fs::write(root.join(shown), "same needle, literal replacement character").unwrap();
+    let mut app = App::new(root.clone());
+    assert!(until(&mut app, |a| !a.tree.busy()));
+    ctrl_shift(&mut app, 'f');
+    type_text(&mut app, "same needle");
+    wait_psearch_done(&mut app);
+    let search = app.psearch.as_mut().unwrap();
+    assert_eq!(search.hits.len(), 2);
+    assert!(search.hits.iter().all(|h| h.display_path() == shown));
+    assert!(search.hits.iter().any(|h| h.rel() == Path::new(shown)));
+    search.sel = search.hits.iter().position(|h| h.rel() == Path::new(&raw)).unwrap();
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.doc.as_ref().is_some_and(|d| d.path == root.join(&raw))));
+}
+
+#[test]
 fn project_search_sanitizes_terminal_escapes_in_hits_buffer_and_ansi_bytes() {
     let root = fs::canonicalize(fixture("psearch-sanitize")).unwrap();
     let payload = "before\x1b[31mRED\x1b[2J\x1b]52;c;YWJj\x07\x1b\\mid\r\x08\x07\u{009b}\u{202e}ESCAPE_NEEDLE_55\n";
@@ -713,19 +735,21 @@ fn project_search_sanitizes_terminal_escapes_in_hits_buffer_and_ansi_bytes() {
     type_text(&mut app, "escape_needle_55");
     wait_psearch_done(&mut app);
 
-    // 1. Assert directly on raw Hit::display_path and Hit::snippet BEFORE rendering.
+    // Check the exact filename and the sanitized fields before rendering.
     let hits = &app.psearch.as_ref().unwrap().hits;
     assert_eq!(hits.len(), 2);
     for hit in hits {
-        assert!(!hit.display_path.chars().any(text::bad_char), "unsanitized display_path: {:?}", hit.display_path);
+        assert!(!hit.display_path().chars().any(text::bad_char), "unsanitized display_path: {:?}", hit.display_path());
         assert!(!hit.snippet.chars().any(text::bad_char), "unsanitized snippet: {:?}", hit.snippet);
         for bad in ["\x1b", "\x07", "\x08", "\r", "\u{009b}", "\u{202e}"] {
-            assert!(!hit.display_path.contains(bad), "raw {bad:?} in display_path: {:?}", hit.display_path);
+            assert!(!hit.display_path().contains(bad), "raw {bad:?} in display_path: {:?}", hit.display_path());
             assert!(!hit.snippet.contains(bad), "raw {bad:?} in snippet: {:?}", hit.snippet);
         }
     }
     assert!(
-        hits.iter().any(|h| h.display_path.contains("bad") && h.display_path.contains("name.txt")),
+        hits.iter().any(|h| h.rel() == Path::new(&bad_name)
+            && h.display_path().contains("bad")
+            && h.display_path().contains("name.txt")),
         "sanitized hostile filename should remain identifiable: {:?}",
         hits
     );
@@ -827,7 +851,7 @@ fn project_search_keys_navigation_enter_esc_quit_unsaved_and_paste() {
     alt(&mut app, '/');
     type_text(&mut app, "alphaneedle");
     wait_psearch_done(&mut app);
-    let beta_idx = app.psearch.as_ref().unwrap().hits.iter().position(|h| h.rel == Path::new("beta.txt")).unwrap();
+    let beta_idx = app.psearch.as_ref().unwrap().hits.iter().position(|h| h.rel() == Path::new("beta.txt")).unwrap();
     app.psearch.as_mut().unwrap().sel = beta_idx;
     press(&mut app, KeyCode::Enter);
     assert!(app.psearch.is_none());

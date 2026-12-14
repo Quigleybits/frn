@@ -135,7 +135,7 @@ fn a_file_typed_past_the_line_limit_saves_and_then_is_refused_at_open() {
     assert!(doc_is(&app, "a.rs"), "the document stays a.rs");
 }
 
-/// C10: Enter with the action held at `gate`, `change` while it waits there, then the end of the action.
+/// Enter with the action held at `gate`, `change` while it waits there, then the end of the action.
 fn enter_held(app: &mut App, gate: &std::path::Path, change: impl FnOnce(&mut App)) {
     hold(gate);
     let unhold = Unhold(gate.to_path_buf());
@@ -150,7 +150,7 @@ fn enter_held(app: &mut App, gate: &std::path::Path, change: impl FnOnce(&mut Ap
     assert!(until(app, |a| !a.busy()));
 }
 
-/// C10: F2 on the row `row`, with the new name `name` in the field.
+/// F2 on the row `row`, with the new name `name` in the field.
 fn f2_to(app: &mut App, row: &str, name: &str) {
     app.focus = Focus::Tree;
     pick(app, row);
@@ -161,8 +161,8 @@ fn f2_to(app: &mut App, row: &str, name: &str) {
 
 #[test]
 fn delete_f2_and_ctrl_n_refuse_an_item_that_changed_after_frn_listed_it() {
-    // C10 T2: Enter checks the row that frn listed again. T6 and T8: the worker checks the item, or the folder that a
-    // link leads to, and Ctrl-N on the link makes the file while that folder stays.
+    // Enter checks the listed row again. The worker rechecks the item or the folder a link leads to.
+    // Ctrl-N on the link creates a file only if the folder is still the same.
     let root = fixture("c10stale");
     let file = root.join("a.rs");
     std::os::unix::fs::symlink(root.join("A"), root.join("l")).unwrap();
@@ -199,7 +199,7 @@ fn delete_f2_and_ctrl_n_refuse_an_item_that_changed_after_frn_listed_it() {
 
 #[test]
 fn delete_checks_the_item_after_each_record_and_after_the_move() {
-    // C10 T3, T4 and T5: the item changes at the gate after the record, or before the move. In T4 another program takes
+    // The item changes at the gate after the record or before the move. In case 4 another program takes
     // `files/a.rs`, so frn stops. In case 6 another program puts its record at the name. frn removes no record, and the
     // notice names the slot.
     for (case, gate) in [(3, ".frn-check"), (4, ".frn-move"), (5, ".frn-move"), (6, ".frn-check")] {
@@ -235,7 +235,7 @@ fn delete_checks_the_item_after_each_record_and_after_the_move() {
 
 #[test]
 fn an_action_stays_in_the_folder_that_it_checked_when_the_folder_moves() {
-    // C10 T10: A moves away at the gate, and a new A holds another inner.md, x.md and new.md.
+    // A moves away at the gate, and a new A holds another inner.md, x.md and new.md.
     for case in ['a', 'b', 'c'] {
         let root = fixture(&format!("c10moved{case}"));
         let (a, moved) = (root.join("A"), root.join("A.moved"));
@@ -281,7 +281,7 @@ fn an_action_stays_in_the_folder_that_it_checked_when_the_folder_moves() {
 
 #[test]
 fn ctrl_n_opens_only_the_file_that_it_made() {
-    // C10 T13: the new file is replaced while its open waits at the Unsaved prompt, and S saves.
+    // The new file is replaced while its open waits at the Unsaved prompt, and S saves.
     let root = fixture("c10made");
     std::os::unix::fs::symlink("a.rs", root.join("l.rs")).unwrap();
     let (new, mut app) = (root.join("b/new.md"), App::new(root.clone()));
@@ -298,7 +298,7 @@ fn ctrl_n_opens_only_the_file_that_it_made() {
     hold(&unhold.0);
     confirm_prompt(&mut app, KeyCode::Char('s'));
     assert!(until(&mut app, |a| msg(a) == "cannot edit b/new.md: it changed after frn made it"));
-    // C10 code reviews 1 and 2: F2 right after the save through the link, before the tree reads the folder again,
+    // F2 right after the save through the link, before the tree reads the folder again,
     // renames the saved file.
     f2_to(&mut app, "a.rs", "ca.rs");
     press(&mut app, KeyCode::Enter);
@@ -309,9 +309,8 @@ fn ctrl_n_opens_only_the_file_that_it_made() {
 
 #[test]
 fn the_open_file_follows_a_tree_action_only_when_it_is_the_file_that_moved() {
-    // C10 T15: the open file opens again while F2 of its folder waits, so it is another open and stays. T14: (b) Delete
-    // of a folder that another program replaced, (c) F2 of a link to the open file, also after a save that wrote a new
-    // file, (a) F2 of a file that another program replaced.
+    // Reopening the file while its folder rename waits gives it a new open token. Also exercise Delete on
+    // a replaced folder, F2 on a link to the open file before and after a save, and F2 on a replaced file.
     let root = fixture("c10own");
     let (file, dir, link) = (root.join("a.rs"), root.join("A"), root.join("l"));
     std::os::unix::fs::symlink(root.join("z.toml"), &link).unwrap();

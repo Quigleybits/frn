@@ -61,6 +61,12 @@ fn try_recv_slot(shared: &OneSlot) -> Result<Box<dyn Any + Send>, TryRecvError> 
     }
 }
 
+/// The instant `wait` from now. Each wait of frn adds to the clock here, so one checked sum serves them all.
+#[inline(never)]
+pub fn deadline(wait: Duration) -> Instant {
+    Instant::now() + wait
+}
+
 #[inline(never)]
 fn recv_until_slot(shared: &OneSlot, deadline: Instant) -> Result<Box<dyn Any + Send>, RecvTimeoutError> {
     let mut slot = shared.slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -95,7 +101,7 @@ enum Notify {
 }
 pub struct OneRx<T>(Arc<OneSlot>, PhantomData<fn(T) -> T>);
 
-/// A channel for a result that the main loop takes: its end wakes the loop (O01).
+/// A result channel that wakes the main loop on completion.
 pub fn once<T: Send + 'static>() -> (OneTx<T>, OneRx<T>) {
     let shared = make_slot();
     (OneTx(shared.clone(), Notify::Main, PhantomData), OneRx(shared, PhantomData))
@@ -128,10 +134,9 @@ impl<T> Drop for OneTx<T> {
     }
 }
 
-/// The `eventfd` that wakes the main loop when a background call ends, so the loop sleeps in `poll(2)` until a result
-/// is ready and needs no timer while calls run (O01). Holds -1 when the kernel gave none, and `UNMADE` before the first
-/// `wake_fd`. It is an atomic and not a `OnceLock`, so it has no setup that a thread holds: a child that a test forks
-/// while another thread initializes it cannot deadlock waiting on a nonexistent thread.
+/// Background calls wake the main loop through this `eventfd` so it can sleep in `poll(2)` without a timer.
+/// Holds `UNMADE` before the first `wake_fd` call and -1 if creation failed. Atomic initialization avoids
+/// a `OnceLock` that a forked test child might inherit while the initializing thread stays in its parent.
 static WAKE: AtomicI32 = AtomicI32::new(UNMADE);
 const UNMADE: i32 = -2;
 
@@ -223,7 +228,7 @@ impl<T: Send + 'static> OneRx<T> {
     }
 
     pub fn recv_timeout(&self, wait: Duration) -> Result<T, RecvTimeoutError> {
-        self.recv_until(Instant::now() + wait)
+        self.recv_until(deadline(wait))
     }
 
     /// `recv_timeout` up to the time `deadline`, so waits in turn share one deadline.
@@ -253,13 +258,14 @@ enum Priority {
     Background,
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+// A completion runs on the worker after the queue has released the path or assigned it to a waiting job.
+type Completion = Box<dyn FnOnce()>;
+type Job = Box<dyn FnOnce() -> Option<Completion> + Send>;
 type Task = (PathBuf, Job, Priority);
 type Queue = Vec<(PathBuf, VecDeque<Job>)>;
 
-/// The paths that a call uses now, each with the calls that wait for it. frn runs one call at a time for each path,
-/// so the tree, the path bar, the preview and the file actions never read one path at the same time, and a path that
-/// hangs holds one thread (R-F5-2 of fix 5).
+/// Active paths and their waiting calls. Tree, path bar, preview and file actions share the queue.
+/// Running one call per path keeps a stalled path from tying up multiple threads.
 static QUEUE: Mutex<Queue> = Mutex::new(Vec::new());
 
 #[cfg_attr(test, derive(Default))]
@@ -317,48 +323,57 @@ pub fn key(path: &Path) -> PathBuf {
     key
 }
 
+fn job(f: impl FnOnce() + Send + 'static) -> Job {
+    Box::new(move || {
+        f();
+        None
+    })
+}
+
 /// Runs `f` on its own thread with interactive priority. `key` is the path that `f` reads. While another call uses
 /// `key`, `f` waits for it. Returns false only when admission or OS thread creation refuses the job.
 pub fn spawn(key: &Path, f: impl FnOnce() + Send + 'static) -> bool {
-    spawn_boxed(key, Box::new(f), Priority::Interactive, true)
+    spawn_boxed(key, job(f), Priority::Interactive, true)
 }
 
 /// Runs a periodic background check (`Tree::refresh`, idle file stamp check) under the background active-worker cap so
 /// stalled mounts can never exhaust interactive worker capacity.
 pub fn spawn_bg(key: &Path, f: impl FnOnce() + Send + 'static) -> bool {
-    spawn_boxed(key, Box::new(f), Priority::Background, true)
+    spawn_boxed(key, job(f), Priority::Background, true)
 }
 
 /// A replaceable background job retries from its caller when this key is busy.
 pub fn try_spawn_bg(key: &Path, f: impl FnOnce() + Send + 'static) -> bool {
-    spawn_boxed(key, Box::new(f), Priority::Background, false)
+    spawn_boxed(key, job(f), Priority::Background, false)
+}
+
+/// Like `try_spawn_bg`, but publish the result only after the read has given up the path.
+#[cfg(feature = "watch")]
+pub fn try_spawn_bg_then<F: FnOnce() + 'static>(key: &Path, read: impl FnOnce() -> F + Send + 'static) -> bool {
+    let work: Job = Box::new(move || Some(Box::new(read())));
+    spawn_boxed(key, work, Priority::Background, false)
 }
 
 fn spawn_boxed(key: &Path, job: Job, prio: Priority, queue_busy: bool) -> bool {
     let key = self::key(key);
     let mut queue = queue();
-    if queue.iter().any(|(k, _)| k == &key) {
-        if !queue_busy {
+    if let Some(at) = queue.iter().position(|(k, _)| k == &key) {
+        if !queue_busy || queue[at].1.len() >= MAX_KEY_PENDING {
             return false;
         }
         let total_queued: usize = queue.iter().map(|(_, jobs)| jobs.len()).sum();
         if total_queued >= MAX_PENDING {
             return false;
         }
-        if let Some((_, jobs)) = queue.iter_mut().find(|(k, _)| k == &key) {
-            if jobs.len() >= MAX_KEY_PENDING {
-                return false;
-            }
-            jobs.push_back(job);
-            return true;
-        }
-        return false;
+        queue[at].1.push_back(job);
+        return true;
     }
-    queue.push((key.clone(), VecDeque::new()));
+    // The queue lock stays held through admission. A worker cannot take its
+    // next job or release this key before the entry is in the queue.
     if !start(&key, job, prio) {
-        queue.retain(|(k, _)| k != &key);
         return false;
     }
+    queue.push((key, VecDeque::new()));
     true
 }
 
@@ -453,7 +468,7 @@ fn worker(mut key: PathBuf, mut job: Job, mut prio: Priority) {
             return;
         }
         pool.idle += 1;
-        let deadline = std::time::Instant::now() + IDLE_TTL;
+        let deadline = deadline(IDLE_TTL);
         loop {
             if let Some((k, j, p)) = take_idle(&mut pool) {
                 (key, job, prio) = (k, j, p);
@@ -496,7 +511,7 @@ fn pop_eligible(pool: &mut Pool) -> Option<Task> {
     if pool.bg_active < MAX_BG_ACTIVE { pool.pending.pop_front() } else { None }
 }
 
-/// Runs `f` on this thread if no call uses `key`, else gives `None` (R-F5-3 of fix 5).
+/// Runs `f` on this thread if no call uses `key`, else gives `None`.
 pub fn now<T>(key: &Path, f: impl FnOnce() -> T) -> Option<T> {
     let key = begin_now(key)?;
     #[cfg(test)]
@@ -531,12 +546,29 @@ fn run(key: &Path, mut job: Job) {
     loop {
         #[cfg(test)]
         crate::tests::wait_if_held(key);
-        job();
+        let complete = job();
         #[cfg(test)]
         crate::tests::ran(key);
-        let Some(more) = next(key) else { return };
+        let pending = next(key);
+        if let Some(publish) = complete {
+            publish();
+        }
+        let Some(more) = pending else { return };
         job = more;
     }
+}
+
+#[cfg(feature = "watch")]
+#[test]
+fn a_completed_read_can_start_another_read_of_the_same_path() {
+    let path = std::env::temp_dir().join("watch-completion");
+    let again = path.clone();
+    let (tx, rx) = once_quiet();
+    assert!(try_spawn_bg_then(&path, move || {
+        let busy = now(&again, || ()).is_none();
+        move || tx.send((busy, now(&again, || ()).is_some()))
+    }));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok((true, true)));
 }
 
 #[test]
@@ -570,8 +602,8 @@ pub fn verify_admission_policy() {
 
     // Enqueue a background task followed by an interactive task; interactive is popped first.
     pool.bg_active = 0;
-    pool.pending.push_back((PathBuf::from("bg"), Box::new(|| {}), Priority::Background));
-    pool.pending.push_back((PathBuf::from("ui"), Box::new(|| {}), Priority::Interactive));
+    pool.pending.push_back((PathBuf::from("bg"), job(|| {}), Priority::Background));
+    pool.pending.push_back((PathBuf::from("ui"), job(|| {}), Priority::Interactive));
     let first = pop_eligible(&mut pool).unwrap();
     assert_eq!(first.0, PathBuf::from("ui"));
     // Once bg_active hits MAX_BG_ACTIVE, queued background tasks are held back.
@@ -579,7 +611,7 @@ pub fn verify_admission_policy() {
     assert!(pop_eligible(&mut pool).is_none());
     pool.idle = 1;
     pool.active = MAX_TOTAL_ACTIVE;
-    pool.pending.push_front((PathBuf::from("ui"), Box::new(|| {}), Priority::Interactive));
+    pool.pending.push_front((PathBuf::from("ui"), job(|| {}), Priority::Interactive));
     assert!(take_idle(&mut pool).is_none());
     pool.active -= 1;
     assert!(take_idle(&mut pool).is_some());

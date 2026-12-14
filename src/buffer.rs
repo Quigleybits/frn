@@ -1,5 +1,6 @@
 //! The text of the open file: lines, the cursor, the selection, and undo and redo.
-use crate::text::{Wraps, clusters};
+use crate::text::{WordClass, Wraps, clusters, word_class, word_code};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -101,17 +102,25 @@ impl Matches {
         self.len().checked_sub(1).and_then(|i| self.get(i))
     }
 
+    #[inline]
     pub fn push(&mut self, p: Pos) {
+        if let MatchList::Compact(v) = &mut self.list
+            && let (Ok(l), Ok(c)) = (u32::try_from(p.line), u32::try_from(p.col))
+        {
+            v.push((l, c));
+        } else {
+            self.push_wide(p);
+        }
+    }
+
+    #[cold]
+    fn push_wide(&mut self, p: Pos) {
         match &mut self.list {
             MatchList::Compact(v) => {
-                if let (Ok(l), Ok(c)) = (u32::try_from(p.line), u32::try_from(p.col)) {
-                    v.push((l, c));
-                } else {
-                    let mut wide = Vec::with_capacity(v.len().saturating_add(1));
-                    wide.extend(v.iter().map(|&(l, c)| Pos::new(l as usize, c as usize)));
-                    wide.push(p);
-                    self.list = MatchList::Wide(wide);
-                }
+                let mut wide = Vec::with_capacity(v.len().saturating_add(1));
+                wide.extend(v.iter().map(|&(l, c)| Pos::new(l as usize, c as usize)));
+                wide.push(p);
+                self.list = MatchList::Wide(wide);
             }
             MatchList::Wide(v) => v.push(p),
         }
@@ -200,7 +209,7 @@ pub fn split(text: &str) -> Vec<String> {
 }
 
 fn byte_at(line: &str, col: usize, ascii: bool) -> usize {
-    if ascii { col.min(line.len()) } else { line.char_indices().nth(col).map_or(line.len(), |(b, _)| b) }
+    if ascii { col.min(line.len()) } else { crate::text::byte_offset(line, col) }
 }
 
 fn len_of(line: &str, ascii: bool) -> usize {
@@ -215,37 +224,46 @@ fn len(line: &str) -> usize {
 fn end_of(start: Pos, text: &str) -> Pos {
     match text.rsplit_once('\n') {
         None => Pos::new(start.line, start.col + len(text)),
-        Some((head, last)) => Pos::new(start.line + head.matches('\n').count() + 1, len(last)),
+        Some((head, last)) => Pos::new(start.line + crate::simd::newlines(head.as_bytes()) + 1, len(last)),
     }
 }
 
-fn class(c: char) -> u8 {
-    if c.is_alphanumeric() || c == '_' { 2 } else { u8::from(!c.is_whitespace()) }
-}
-
-/// ASCII equivalent of `class` (matches `char::is_whitespace` for all 0..=127 including vertical tab `0x0B`).
-fn ascii_class(b: u8) -> u8 {
-    if b.is_ascii_alphanumeric() || b == b'_' { 2 } else { u8::from(!(b.is_ascii_whitespace() || b == 0x0b)) }
-}
-
-/// The class of each character of `line`. The characters of a grapheme cluster take the class of its first character,
-/// so a word move or a double click stops only between clusters.
-fn classes(line: &str) -> Vec<u8> {
-    if line.is_ascii() {
-        let mut out = Vec::with_capacity(line.len());
-        for &b in line.as_bytes() {
-            out.push(ascii_class(b));
-        }
-        return out;
+/// Each character of a cluster takes its first character's class. ASCII lines
+/// already have a byte per character and a cluster per byte.
+fn word_codes(line: &str, ascii: bool) -> Cow<'_, [u8]> {
+    if ascii || line.is_ascii() {
+        return Cow::Borrowed(line.as_bytes());
     }
     let mut out = Vec::with_capacity(line.len());
     for g in clusters(line) {
-        let cls = class(g.chars().next().unwrap_or(' '));
-        for _ in g.chars() {
-            out.push(cls);
+        if let [byte] = g.as_bytes() {
+            out.push(*byte);
+            continue;
+        }
+        let mut chars = g.chars();
+        let code = word_code(chars.next().expect("nonempty cluster"));
+        out.push(code);
+        for _ in chars {
+            out.push(code);
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Without a starting class, skip whitespace and then consume one run.
+fn word_edge(bytes: &[u8], col: usize, forward: bool, mut class: Option<WordClass>) -> usize {
+    let same = |&&b: &&u8| {
+        let next = word_class(b);
+        if class.is_none() && next != WordClass::Space {
+            class = Some(next);
+        }
+        class.is_none_or(|c| c == next)
+    };
+    if forward {
+        col + bytes[col..].iter().take_while(same).count()
+    } else {
+        col - bytes[..col].iter().rev().take_while(same).count()
+    }
 }
 
 /// A place typed as `line` or `line:column`, both from 1, as a place from 0.
@@ -255,22 +273,46 @@ pub fn place(text: &str) -> Option<Pos> {
     Some(Pos::new(num(line)? - 1, num(col)? - 1))
 }
 
-/// The lines of `text`, their endings, and whether each line is pure ASCII. `last_ends` tells that a newline follows
-/// the last line. A `\r` with no `\n` after it stays in its line, so the text comes back byte for byte.
-fn parse(text: &str, last_ends: bool) -> (Vec<String>, Vec<bool>, Vec<bool>) {
+struct Parsed {
+    lines: Vec<String>,
+    crlf: Vec<bool>,
+    ascii: Vec<bool>,
+    tabs: bool,
+}
+
+/// A final lone CR is data unless a newline follows. Undo supplies the original endings,
+/// so in that case every CR in the removed text is data.
+fn parse(text: &str, last_ends: bool, restore: Option<&[bool]>) -> Parsed {
     let n = crate::simd::newlines(text.as_bytes()) + 1;
     let (mut lines, mut crlf, mut ascii) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-    for (i, p) in text.split('\n').enumerate() {
-        let cut = p.strip_suffix('\r').filter(|_| i + 1 < n || last_ends);
+    let mut votes = 0isize;
+    let mut rest = text;
+    for i in 0..n {
+        let p = if let Some(end) = crate::simd::find_byte(rest.as_bytes(), b'\n') {
+            let (line, tail) = rest.split_at(end);
+            rest = &tail[1..];
+            line
+        } else {
+            rest
+        };
+        let cut = p.strip_suffix('\r').filter(|_| restore.is_none() && (i + 1 < n || last_ends));
         let s = cut.unwrap_or(p);
+        // Vote while each first byte is hot, before allocating the next line.
+        match s.as_bytes().first() {
+            Some(b'\t') => votes += 1,
+            Some(b' ') => votes -= 1,
+            _ => {}
+        }
         lines.push(s.to_string());
         crlf.push(cut.is_some());
         ascii.push(s.is_ascii());
     }
-    if !last_ends && n > 1 {
+    if let Some(ends) = restore {
+        crlf[..n - 1].copy_from_slice(ends);
+    } else if !last_ends && n > 1 {
         crlf[n - 1] = crlf[n - 2];
     }
-    (lines, crlf, ascii)
+    Parsed { lines, crlf, ascii, tabs: votes > 0 }
 }
 
 /// The lines that `Buffer::new(text)` makes, counted with no allocation.
@@ -281,26 +323,16 @@ pub fn lines_of(text: &str) -> usize {
 /// The line breaks of `text` after the paste makes each `\r\n` and each lone `\r` a `\n`.
 pub fn breaks(text: &str) -> usize {
     let b = text.as_bytes();
+    if crate::simd::find_byte(b, b'\r').is_none() {
+        return crate::simd::newlines(b);
+    }
     (0..b.len()).filter(|&i| b[i] == b'\n' || (b[i] == b'\r' && b.get(i + 1) != Some(&b'\n'))).count()
 }
 
 impl Buffer {
     pub fn new(text: &str) -> Self {
         let final_newline = text.ends_with('\n');
-        let (lines, crlf, ascii) = parse(text.strip_suffix('\n').unwrap_or(text), final_newline);
-        // Tabs indent the file when more lines start with a tab than with a space, counted in one pass over the first
-        // byte of each line. A text with no tab is spaces at once, but that byte scan runs only when the text is
-        // shorter than the line headers the vote would walk, so a file of a few very long lines is not read twice.
-        let tabs = if text.len() / std::mem::size_of::<String>() < lines.len() && !text.as_bytes().contains(&b'\t') {
-            false
-        } else {
-            let votes = lines.iter().fold(0isize, |votes, line| match line.as_bytes().first() {
-                Some(b'\t') => votes + 1,
-                Some(b' ') => votes - 1,
-                _ => votes,
-            });
-            votes > 0
-        };
+        let Parsed { lines, crlf, ascii, tabs } = parse(text.strip_suffix('\n').unwrap_or(text), final_newline, None);
         Self {
             ascii,
             crlf,
@@ -321,13 +353,42 @@ impl Buffer {
         }
     }
 
+    fn terminated(&self, i: usize) -> bool {
+        i + 1 < self.lines.len() || self.final_newline
+    }
+
     /// The file text, with the line endings and the final newline of the file.
     pub fn text(&self) -> String {
-        let mut text = self.cut(Pos::new(0, 0), self.end(), true);
-        if self.final_newline {
-            text.push_str(if self.crlf[self.lines.len() - 1] { "\r\n" } else { "\n" });
+        let mut text = String::with_capacity(self.size());
+        for (i, line) in self.lines.iter().enumerate() {
+            text.push_str(line);
+            if self.terminated(i) {
+                text.push_str(if self.crlf[i] { "\r\n" } else { "\n" });
+            }
         }
         text
+    }
+
+    /// Compare a completed save with the live buffer without copying the edited file.
+    pub fn matches_text(&self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        for (i, line) in self.lines.iter().enumerate() {
+            let end = start + line.len();
+            if !line.is_empty() && bytes.get(start..end) != Some(line.as_bytes()) {
+                return false;
+            }
+            if !self.terminated(i) {
+                return end == bytes.len();
+            }
+            let crlf = self.crlf[i];
+            let lf = end + usize::from(crlf);
+            if (crlf && bytes.get(end) != Some(&b'\r')) || bytes.get(lf) != Some(&b'\n') {
+                return false;
+            }
+            start = lf + 1;
+        }
+        start == bytes.len()
     }
 
     /// The records of `text()`: an empty last row with no final newline adds none.
@@ -336,8 +397,7 @@ impl Buffer {
         self.lines.len() - usize::from(!self.final_newline && self.lines.last().is_some_and(String::is_empty))
     }
 
-    /// The bytes of `text()`, counted with no copy, for the caps of the gutter.
-    #[cfg(feature = "git")]
+    /// The bytes of `text()`, including the original line endings, counted without a copy.
     pub fn size(&self) -> usize {
         let ends = self.crlf.iter().take(self.lines.len() - usize::from(!self.final_newline));
         self.lines.iter().map(String::len).sum::<usize>() + ends.map(|&crlf| 1 + usize::from(crlf)).sum::<usize>()
@@ -351,8 +411,15 @@ impl Buffer {
         self.saved = self.undo.len();
     }
 
+    /// Line `i` and whether it is all ASCII. The callers share these two checked indexes.
+    #[inline(never)]
+    fn line_ascii(&self, i: usize) -> (&str, bool) {
+        (&self.lines[i], self.ascii[i])
+    }
+
     fn line_len(&self, line: usize) -> usize {
-        len_of(&self.lines[line], self.ascii[line])
+        let (text, ascii) = self.line_ascii(line);
+        len_of(text, ascii)
     }
 
     pub fn end(&self) -> Pos {
@@ -369,8 +436,8 @@ impl Buffer {
     /// Keeps `p` inside the text, at the start of the grapheme cluster that holds it.
     pub fn snap(&self, p: Pos) -> Pos {
         let line = p.line.min(self.lines.len() - 1);
-        let text = &self.lines[line];
-        if self.ascii[line] {
+        let (text, ascii) = self.line_ascii(line);
+        if ascii {
             return Pos::new(line, p.col.min(text.len()));
         }
         // The walk stops at the column and counts no more of the line.
@@ -392,29 +459,23 @@ impl Buffer {
 
     /// The text from `a` to `b`, with plain newlines.
     pub fn slice(&self, a: Pos, b: Pos) -> String {
-        self.cut(a, b, false)
-    }
-
-    /// The text from `a` to `b`. With `eol`, each newline is the ending of its line, so undo puts back each ending.
-    fn cut(&self, a: Pos, b: Pos, eol: bool) -> String {
-        let la = &self.lines[a.line];
+        let (la, aa) = self.line_ascii(a.line);
         if a.line == b.line {
-            let ascii = self.ascii[a.line];
-            return la[byte_at(la, a.col, ascii)..byte_at(la, b.col, ascii)].to_string();
+            return crate::text::str_span(la, byte_at(la, a.col, aa), byte_at(la, b.col, aa)).to_string();
         }
-        let head = &la[byte_at(la, a.col, self.ascii[a.line])..];
-        let lb = &self.lines[b.line];
-        let tail = &lb[..byte_at(lb, b.col, self.ascii[b.line])];
-        let cap: usize = head.len()
-            + tail.len()
-            + self.lines[a.line + 1..b.line].iter().map(String::len).sum::<usize>()
-            + (b.line - a.line) * if eol { 2 } else { 1 };
+        let head = crate::text::str_from(la, byte_at(la, a.col, aa));
+        let (lb, ab) = self.line_ascii(b.line);
+        let tail = crate::text::str_to(lb, byte_at(lb, b.col, ab));
+        let middle = &self.lines[a.line + 1..b.line];
+        let cap = head.len() + tail.len() + middle.iter().map(String::len).sum::<usize>() + (b.line - a.line);
         let mut out = String::with_capacity(cap);
         out.push_str(head);
-        for i in a.line + 1..=b.line {
-            out.push_str(if eol && self.crlf[i - 1] { "\r\n" } else { "\n" });
-            out.push_str(if i == b.line { tail } else { &self.lines[i] });
+        for line in middle {
+            out.push('\n');
+            out.push_str(line);
         }
+        out.push('\n');
+        out.push_str(tail);
         out
     }
 
@@ -426,36 +487,30 @@ impl Buffer {
         self.edit_gen = self.edit_gen.wrapping_add(1);
         self.touched = self.touched.min(a.line);
         // A change inside one line edits it in place and keeps the rows of the other lines.
-        if a.line == b.line && !text.as_bytes().contains(&b'\n') {
-            let ascii = self.ascii[a.line];
+        if a.line == b.line && crate::simd::find_byte(text.as_bytes(), b'\n').is_none() {
+            let ascii = &mut self.ascii[a.line];
             let line = &mut self.lines[a.line];
-            let range = byte_at(line, a.col, ascii)..byte_at(line, b.col, ascii);
+            let range = byte_at(line, a.col, *ascii)..byte_at(line, b.col, *ascii);
             let whole = range.start == 0 && range.end == line.len();
-            let removed = line[range.clone()].to_string();
+            let appending = range.start == line.len();
+            let removed = crate::text::str_span(line, range.start, range.end).to_string();
             crate::text::replace(line, range, text);
-            self.ascii[a.line] = if whole { text.is_ascii() } else { ascii && text.is_ascii() };
-            self.wraps.forget(a.line);
+            *ascii = (whole || *ascii) && text.is_ascii();
+            if appending && *ascii && !text.as_bytes().contains(&b'\t') {
+                self.wraps.append_ascii(a.line, line);
+            } else {
+                self.wraps.forget(a.line);
+            }
             return (removed, Vec::new());
         }
-        let removed = (self.cut(a, b, false), self.crlf[a.line..b.line].to_vec());
+        let removed = (self.slice(a, b), self.crlf[a.line..b.line].to_vec());
         self.wraps = Wraps::default();
-        let (la, lb) = (&self.lines[a.line], &self.lines[b.line]);
-        let (aa, ab) = (self.ascii[a.line], self.ascii[b.line]);
+        let ((la, aa), (lb, ab)) = (self.line_ascii(a.line), self.line_ascii(b.line));
         // Only `text` is parsed, so a `\r` at the end of the old text stays in its line.
-        let (mut lines, mut crlf, mut ascii) = match ends {
-            Some(ends) => {
-                let (mut lines, mut ascii) = (Vec::new(), Vec::new());
-                for s in text.split('\n') {
-                    ascii.push(s.is_ascii());
-                    lines.push(s.to_string());
-                }
-                (lines, [ends, &[false]].concat(), ascii)
-            }
-            None => parse(text, false),
-        };
+        let Parsed { mut lines, mut crlf, mut ascii, .. } = parse(text, false, ends);
         let n = lines.len();
-        let prefix = &la[..byte_at(la, a.col, aa)];
-        let suffix = &lb[byte_at(lb, b.col, ab)..];
+        let prefix = crate::text::str_to(la, byte_at(la, a.col, aa));
+        let suffix = crate::text::str_from(lb, byte_at(lb, b.col, ab));
         lines[0].insert_str(0, prefix);
         lines[n - 1].push_str(suffix);
         if !prefix.is_empty() {
@@ -534,8 +589,8 @@ impl Buffer {
         let (a, b) = self.selection().unwrap_or((self.cur, self.cur));
         let kind = if a == b { kind } else { Kind::Other };
         let owned;
-        let text = if self.crlf[a.line] && text.as_bytes().contains(&b'\n') {
-            owned = text.replace('\n', "\r\n");
+        let text = if self.crlf[a.line] && crate::simd::find_byte(text.as_bytes(), b'\n').is_some() {
+            owned = crate::text::replace_str(text, "\n", "\r\n");
             owned.as_str()
         } else {
             text
@@ -593,26 +648,33 @@ impl Buffer {
             (0, line) => Pos::new(line - 1, self.line_len(line - 1)),
             // Left and Right step over a whole grapheme cluster, as it shows on screen.
             (col, line) => {
-                let l = &self.lines[line];
-                if self.ascii[line] {
+                let (l, ascii) = self.line_ascii(line);
+                if ascii {
                     return Pos::new(line, col - 1);
                 }
                 Pos::new(
                     line,
-                    col - clusters(&l[..byte_at(l, col, false)]).next_back().map_or(1, |g| g.chars().count()),
+                    col - clusters(crate::text::str_to(l, byte_at(l, col, false)))
+                        .next_back()
+                        .map_or(1, |g| g.chars().count()),
                 )
             }
         }
     }
 
     pub fn right(&self, p: Pos) -> Pos {
-        let l = &self.lines[p.line];
-        let ascii = self.ascii[p.line];
+        let (l, ascii) = self.line_ascii(p.line);
         if p.col < len_of(l, ascii) {
             if ascii {
                 return Pos::new(p.line, p.col + 1);
             }
-            Pos::new(p.line, p.col + clusters(&l[byte_at(l, p.col, false)..]).next().map_or(1, |g| g.chars().count()))
+            Pos::new(
+                p.line,
+                p.col
+                    + clusters(crate::text::str_from(l, byte_at(l, p.col, false)))
+                        .next()
+                        .map_or(1, |g| g.chars().count()),
+            )
         } else if p.line + 1 < self.lines.len() {
             Pos::new(p.line + 1, 0)
         } else {
@@ -622,90 +684,26 @@ impl Buffer {
 
     /// The start of the word before `p` (Alt-Left), or the end of the word after `p` (Alt-Right).
     pub fn word(&self, p: Pos, forward: bool) -> Pos {
-        let line = &self.lines[p.line];
-        if self.ascii[p.line] {
-            let bytes = line.as_bytes();
-            let mut i = p.col;
-            if forward {
-                if i == bytes.len() {
-                    return self.right(p);
-                }
-                while i < bytes.len() && ascii_class(bytes[i]) == 0 {
-                    i += 1;
-                }
-                let c = bytes.get(i).map_or(0, |&b| ascii_class(b));
-                while i < bytes.len() && ascii_class(bytes[i]) == c {
-                    i += 1;
-                }
-            } else {
-                if i == 0 {
-                    return self.left(p);
-                }
-                while i > 0 && ascii_class(bytes[i - 1]) == 0 {
-                    i -= 1;
-                }
-                let c = if i > 0 { ascii_class(bytes[i - 1]) } else { 0 };
-                while i > 0 && ascii_class(bytes[i - 1]) == c {
-                    i -= 1;
-                }
-            }
-            return Pos::new(p.line, i);
+        let (line, ascii) = self.line_ascii(p.line);
+        if !forward && p.col == 0 {
+            return self.left(p);
         }
-        let chars = classes(line);
-        let mut i = p.col;
-        if forward {
-            if i == chars.len() {
-                return self.right(p);
-            }
-            while i < chars.len() && chars[i] == 0 {
-                i += 1;
-            }
-            let c = chars.get(i).copied().unwrap_or(0);
-            while i < chars.len() && chars[i] == c {
-                i += 1;
-            }
-        } else {
-            if i == 0 {
-                return self.left(p);
-            }
-            while i > 0 && chars[i - 1] == 0 {
-                i -= 1;
-            }
-            let c = if i > 0 { chars[i - 1] } else { 0 };
-            while i > 0 && chars[i - 1] == c {
-                i -= 1;
-            }
+        let codes = word_codes(line, ascii);
+        if forward && p.col == codes.len() {
+            return self.right(p);
         }
-        Pos::new(p.line, i)
+        Pos::new(p.line, word_edge(&codes, p.col, forward, None))
     }
 
     /// The word around `p`, for a double click.
     #[cfg(any(feature = "extras", test))]
     pub fn word_at(&self, p: Pos) -> (Pos, Pos) {
-        let line = &self.lines[p.line];
-        if self.ascii[p.line] {
-            let bytes = line.as_bytes();
-            let Some(&b) = bytes.get(p.col) else { return (p, p) };
-            let c = ascii_class(b);
-            let (mut a, mut z) = (p.col, p.col);
-            while a > 0 && ascii_class(bytes[a - 1]) == c {
-                a -= 1;
-            }
-            while z < bytes.len() && ascii_class(bytes[z]) == c {
-                z += 1;
-            }
-            return (Pos::new(p.line, a), Pos::new(p.line, z));
-        }
-        let chars = classes(line);
-        let Some(&c) = chars.get(p.col) else { return (p, p) };
-        let (mut a, mut b) = (p.col, p.col);
-        while a > 0 && chars[a - 1] == c {
-            a -= 1;
-        }
-        while b < chars.len() && chars[b] == c {
-            b += 1;
-        }
-        (Pos::new(p.line, a), Pos::new(p.line, b))
+        let (line, ascii) = self.line_ascii(p.line);
+        let codes = word_codes(line, ascii);
+        let Some(&b) = codes.get(p.col) else { return (p, p) };
+        let class = Some(word_class(b));
+        let edge = |forward| Pos::new(p.line, word_edge(&codes, p.col, forward, class));
+        (edge(false), edge(true))
     }
 
     /// Moves the cursor. With `select`, the selection grows from its anchor. Moves other than Up and Down forget the
@@ -741,8 +739,9 @@ impl Buffer {
         let goal = *self.goal.get_or_insert(r.col(self.cur.col) - r.col(r.starts[row]));
         let (line, row) = self.wraps.step(&self.lines, (self.cur.line, row), rows, width);
         let r = self.wraps.get(&self.lines, line, width);
-        let end = r.starts.get(row + 1).map_or(r.chars, |&s| r.cluster_start(s - 1).max(r.starts[row]));
-        self.move_to(Pos::new(line, r.col_at(r.starts[row], end, goal)), select);
+        let start = r.starts[row];
+        let end = r.starts.get(row + 1).map_or(r.chars, |&s| r.cluster_start(s - 1).max(start));
+        self.move_to(Pos::new(line, r.col_at(start, end, goal)), select);
         self.goal = Some(goal);
     }
 
@@ -810,37 +809,6 @@ impl Buffer {
     }
 }
 
-/// Word-at-a-time (`u64` SWAR) scan for the first index `i` in `start..=limit` where `(hay[i] | mask) == target_lo`
-/// (`mask == 0x20` for ASCII letters `a..=z`, `0` otherwise).
-#[inline]
-pub(crate) fn find_ascii_byte(hay: &[u8], start: usize, limit: usize, target_lo: u8, mask: u8) -> Option<usize> {
-    if start > limit {
-        return None;
-    }
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGHS: u64 = 0x8080_8080_8080_8080;
-    let slice = &hay[start..=limit];
-    let mask_w = u64::from(mask) * ONES;
-    let want_w = u64::from(target_lo) * ONES;
-    let mut off = 0usize;
-    let (chunks, rem) = slice.as_chunks::<8>();
-    for &chunk in chunks {
-        let w = u64::from_le_bytes(chunk);
-        let x = (w | mask_w) ^ want_w;
-        let hits = x.wrapping_sub(ONES) & !x & HIGHS;
-        if hits != 0 {
-            return Some(start + off + (hits.trailing_zeros() as usize >> 3));
-        }
-        off += 8;
-    }
-    for (j, &b) in rem.iter().enumerate() {
-        if (b | mask) == target_lo {
-            return Some(start + off + j);
-        }
-    }
-    None
-}
-
 /// Emits the scalar column of each leftmost non-overlapping match of `query` in `lower` (the ASCII-folded `line`, so
 /// byte offsets agree) that starts and ends on grapheme boundaries. Accepted candidates come from one `match_indices`
 /// pass and one grapheme walk. When a multi-scalar query has its first rejected raw match, the rest of the line is
@@ -853,7 +821,7 @@ fn find_in_line(line: &str, lower: &str, query: &str, table: &mut Option<Fail>, 
     }
     let mut walk = GraphemeWalk::new(line);
     let mut from = 0;
-    while let Some(rel) = crate::simd::find(&lower[from..], query) {
+    while let Some(rel) = crate::simd::find(crate::text::str_from(lower, from), query) {
         let at = from + rel;
         from = at + query.len();
         if let Some(col) = walk.at(at)
@@ -886,7 +854,7 @@ fn find_in_line(line: &str, lower: &str, query: &str, table: &mut Option<Fail>, 
             };
             if max_start - at <= 8 {
                 for s in at + 1..=max_start {
-                    if lower.as_bytes()[s..].starts_with(query.as_bytes()) && !check(s) {
+                    if crate::text::slice_from(lower.as_bytes(), s).starts_with(query.as_bytes()) && !check(s) {
                         return;
                     }
                 }
@@ -927,8 +895,9 @@ pub(crate) enum Fail {
     Wide(Vec<usize>),
 }
 
-/// First ASCII case-insensitive occurrence of lowercased `needle` in `hay`, using SWAR + linear-time KMP fallback.
-#[inline(never)]
+/// First ASCII case-insensitive occurrence of lowercased `needle` in `hay`, with a linear-time KMP fallback.
+// Let the caller reuse the first and last bytes and their case masks across matches.
+#[inline(always)]
 pub(crate) fn find_ci_bytes(hay: &[u8], needle: &[u8], kmp: &mut Option<Fail>) -> Option<usize> {
     let qlen = needle.len();
     if qlen == 0 {
@@ -941,15 +910,16 @@ pub(crate) fn find_ci_bytes(hay: &[u8], needle: &[u8], kmp: &mut Option<Fail>) -
     let mask0 = if q0.is_ascii_lowercase() { 0x20 } else { 0 };
     let limit = hay.len() - qlen;
     let last = needle[qlen - 1];
+    let mask_last = if last.is_ascii_lowercase() { 0x20 } else { 0 };
     let (mut at, mut debt) = (0usize, 0usize);
     while at <= limit {
         if (hay[at] | mask0) != q0 {
-            at = find_ascii_byte(hay, at + 1, limit, q0, mask0)?;
+            at += 1 + crate::simd::find_ascii_case(&hay[at + 1..=limit], q0)?;
         }
         if qlen == 1 {
             return Some(at);
         }
-        if hay[at + qlen - 1].to_ascii_lowercase() == last {
+        if (hay[at + qlen - 1] | mask_last) == last {
             let mut k = 1;
             while k + 1 < qlen && hay[at + k].to_ascii_lowercase() == needle[k] {
                 k += 1;
@@ -1218,6 +1188,58 @@ mod cache_tests {
     }
 
     #[test]
+    fn save_snapshots_preserve_each_ending_and_the_final_newline() {
+        let files = ["", "\n", "\r", "\r\n", "\r\r\n", "é\r\n\nx", "é\n\nx", "é\r\n\nx\n", "é\r\n\nx\r\n"];
+        for text in files {
+            let mut b = Buffer::new(text);
+            assert_eq!(b.text(), text);
+            assert_eq!(b.size(), text.len());
+            for candidate in files {
+                assert_eq!(b.matches_text(candidate), candidate == text, "{text:?} vs {candidate:?}");
+            }
+            b.insert("a\nb", Kind::Other);
+            assert!(!b.matches_text(text));
+            assert!(b.matches_text(&b.text()));
+            b.undo();
+            assert!(b.matches_text(text));
+        }
+    }
+
+    #[test]
+    fn appends_reflow_exact_fits_and_leave_held_layouts_unchanged() {
+        for width in [0, 1, 2, 4, 7, 40, usize::MAX] {
+            let mut b = Buffer::new("a bc");
+            b.cur = b.line_end();
+            let original = b.wraps.get(&b.lines, 0, width);
+            b.insert("!", Kind::Type);
+            assert_eq!(original.chars, 4);
+            for text in ["", "a", " ", "abc ", "012345678901234567890123456789", "     ", "a", "\t", "x", "é"] {
+                b.insert(text, Kind::Type);
+                let rows = b.wraps.get(&b.lines, 0, width);
+                let line = &b.lines[0];
+                let xs = crate::text::columns(line);
+                assert_eq!(rows.starts, crate::text::wrap(line, &xs, width), "{line:?} at width {width}");
+                assert_eq!(rows.chars, line.chars().count());
+            }
+        }
+    }
+
+    #[test]
+    fn find_reports_more_only_after_an_extra_match() {
+        let b = Buffer::new("AaAa\nAé\naa");
+        let all = b.find("a");
+        assert_eq!(all.len(), 7);
+        for cap in 0..=8 {
+            let result = b.find_capped("a", cap);
+            assert_eq!(result.capped, cap < all.len());
+            assert_eq!(result.len(), cap.min(all.len()));
+            for i in 0..result.len() {
+                assert_eq!(result.get(i), all.get(i));
+            }
+        }
+    }
+
+    #[test]
     fn ascii_cache_transitions_and_multiline_splice() {
         let mut b = Buffer::new("alpha\nbeta\ngamma\n");
         assert_eq!(b.ascii, vec![true, true, true]);
@@ -1374,7 +1396,7 @@ mod cache_tests {
     }
 
     #[test]
-    fn swar_ascii_find_matches_naive_across_alignments_and_cases() {
+    fn ascii_find_matches_naive_across_alignments_and_cases() {
         for pad in 0..24 {
             let prefix = ".".repeat(pad);
             let text = format!(

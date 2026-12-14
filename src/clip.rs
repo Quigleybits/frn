@@ -60,7 +60,18 @@ fn osc52_payload(text: &str) -> Option<String> {
     if text.len() > MAX_OSC52_BYTES {
         return None;
     }
-    Some(format!("\x1b]52;c;{}\x07", base64(text.as_bytes())))
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(8 + bytes.len().div_ceil(3) * 4);
+    out.push_str("\x1b]52;c;");
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { char::from(ABC[(n >> (18 - 6 * i) & 63) as usize]) } else { '=' });
+        }
+    }
+    out.push('\x07');
+    Some(out)
 }
 
 fn osc52_copy(text: &str) -> CopyStatus {
@@ -84,18 +95,6 @@ mod linux {
     pub fn paste() -> super::Clip {
         super::Clip::Unreadable
     }
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
-        for i in 0..4 {
-            out.push(if i <= chunk.len() { char::from(ABC[(n >> (18 - 6 * i) & 63) as usize]) } else { '=' });
-        }
-    }
-    out
 }
 
 #[cfg(feature = "desktop")]
@@ -180,10 +179,8 @@ mod linux {
             timed_out: bool,
         }
         // The ticket makes Linux keep the child until its reap (`kill::Ticket`), so `waitid(..., WNOWAIT)` can pin its
-        // id. When it cannot, frn starts no wl-copy that it could not stop, and the copy goes by OSC 52
-        //. Only a Wayland session takes a ticket, so an OSC 52 copy outside Wayland leaves SIGCHLD as it is. In
-        // Wayland the ticket can reset it also for a copy that then goes by OSC 52, as when wl-copy is missing (f1 and
-        // f2 reviews).
+        // id. Without a ticket frn uses OSC 52, since it could not stop wl-copy. Outside Wayland this leaves
+        // SIGCHLD alone. On Wayland the ticket may reset SIGCHLD before falling back to OSC 52 if wl-copy is missing.
         let ticket = wayland().then(crate::kill::Ticket::take).filter(crate::kill::Ticket::kept);
         if let Some(ticket) = ticket
             && !RUNNING.swap(true, SeqCst)
@@ -267,7 +264,7 @@ mod linux {
                 }
                 // frn died before the signal was armed, so the child was reparented and must not run.
                 if libc::getppid() != parent {
-                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                    return Err(crate::fsio::os_err(libc::ESRCH));
                 }
                 Ok(())
             });
@@ -340,10 +337,10 @@ mod linux {
                         if n > room {
                             return Ok(None);
                         }
-                        stdout.extend_from_slice(&buf[..n]);
+                        stdout.extend_from_slice(crate::text::slice_to(&buf, n));
                     } else {
                         let keep = ERR_KEEP.saturating_sub(stderr.len()).min(n);
-                        stderr.extend_from_slice(&buf[..keep]);
+                        stderr.extend_from_slice(crate::text::slice_to(&buf, keep));
                     }
                 }
             }
@@ -390,7 +387,7 @@ mod linux {
         if !ticket.kept() {
             return kind(None);
         }
-        let end = Instant::now() + Duration::from_secs(1);
+        let end = crate::slow::deadline(Duration::from_secs(1));
         {
             let busy = GATE.0.lock().unwrap_or_else(PoisonError::into_inner);
             let left = end.saturating_duration_since(Instant::now());
@@ -448,35 +445,7 @@ mod linux {
     fn paste_text(bytes: Vec<u8>) -> super::Clip {
         use super::Clip;
 
-        let max = crate::preview::MAX_BYTES as usize;
-        if bytes.len() > max {
-            return Clip::TooLarge;
-        }
-        let bytes = match String::from_utf8(bytes) {
-            Ok(text) => return Clip::Text(text),
-            Err(err) => err.into_bytes(),
-        };
-
-        // Invalid subsequences each become one replacement character. At most three output bytes per input byte.
-        let size: usize = bytes
-            .utf8_chunks()
-            .map(|chunk| {
-                chunk.valid().len()
-                    + if chunk.invalid().is_empty() { 0 } else { char::REPLACEMENT_CHARACTER.len_utf8() }
-            })
-            .sum();
-        if size > max {
-            return Clip::TooLarge;
-        }
-        let mut text = String::with_capacity(size);
-        for chunk in bytes.utf8_chunks() {
-            text.push_str(chunk.valid());
-            if !chunk.invalid().is_empty() {
-                text.push(char::REPLACEMENT_CHARACTER);
-            }
-        }
-
-        Clip::Text(text)
+        crate::input::decode_paste(bytes, crate::preview::MAX_BYTES as usize).map_or(Clip::TooLarge, Clip::Text)
     }
 
     #[cfg(test)]
