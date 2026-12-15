@@ -729,7 +729,7 @@ fn alt_o_external_open_and_overlapping_unicode_find() {
     pick(&mut app, "a.rs");
     app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT));
     assert!(until(&mut app, |app| !app.busy()));
-    assert!(matches!(app.msg, Some((ref m, Tone::Named(_))) if m.ends_with(" opened")), "{:?}", app.msg);
+    assert!(matches!(app.msg, Some((ref m, Tone::Named(_))) if m.ends_with(" open requested")), "{:?}", app.msg);
     let opened = crate::app::EXTERNAL_OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(opened.contains(&(root.join("a.rs"), "xdg-open", &[][..])), "{:?}", *opened);
     drop(opened);
@@ -972,7 +972,7 @@ fn image_header_metadata_parsing_covers_formats_and_rejects_malformed_input() {
     vp8x.extend_from_slice(&2999u32.to_le_bytes()[..3]);
     assert_eq!(parse_image(&vp8x, 38), Some(ImageInfo { format: "WebP", dims: Some((4000, 3000)), size: 38 }));
 
-    // BMP, ICO, and HEIC headers are not parsed; AVIF remains supported.
+    // BMP gives its size from a DIB header of 40 B or more (a negative height is a top-down image).
     let mut bmp = Vec::from(&b"BM"[..]);
     bmp.extend_from_slice(&128u32.to_le_bytes());
     bmp.extend_from_slice(&[0, 0, 0, 0]);
@@ -982,21 +982,34 @@ fn image_header_metadata_parsing_covers_formats_and_rejects_malformed_input() {
     bmp.extend_from_slice(&(-480i32).to_le_bytes());
     bmp.extend_from_slice(&1u16.to_le_bytes());
     bmp.extend_from_slice(&24u16.to_le_bytes());
-    assert_eq!(parse_image(&bmp, 128), None);
+    assert_eq!(parse_image(&bmp, 128), Some(ImageInfo { format: "BMP", dims: Some((640, 480)), size: 128 }));
+    bmp[14] = 12; // An OS/2 core header: no size.
+    assert_eq!(parse_image(&bmp, 128), Some(ImageInfo { format: "BMP", dims: None, size: 128 }));
+    assert_eq!(parse_image(&bmp[..25], 25), None, "a cut BMP header");
+    // AVIF wins over a generic HEIF major brand; HEIC and HEIF give their own format.
     let avif = b"\0\0\0\x18ftypmif1\0\0\0\0miafavif";
     assert_eq!(parse_image(avif, 64), Some(ImageInfo { format: "AVIF", dims: None, size: 64 }));
-    let heic = b"\0\0\0\x14ftypheic\0\0\0\0heic";
-    assert_eq!(parse_image(heic, 64), None);
+    let fmt = |b: &[u8]| parse_image(b, 64).map(|i| (i.format, i.dims));
+    assert_eq!(fmt(b"\0\0\0\x14ftypheic\0\0\0\0heic"), Some(("HEIC", None)));
+    assert_eq!(fmt(b"\0\0\0\x18ftypmif1\0\0\0\0mif1hevc"), Some(("HEIC", None)));
+    assert_eq!(fmt(b"\0\0\0\x14ftypmsf1\0\0\0\0msf1"), Some(("HEIF", None)));
+    assert_eq!(fmt(b"\0\0\0\x14ftypisom\0\0\0\0mp41"), None, "an MP4 is not an image");
+    assert_eq!(fmt(b"II\x2A\0\x08\0\0\0"), Some(("TIFF", None)));
+    assert_eq!(fmt(b"MM\0\x2A\0\0\0\x08"), Some(("TIFF", None)));
+    assert_eq!(fmt(b"\0\0\x01\0\x01\0\x10\x10"), Some(("ICO", None)));
+    assert_eq!(fmt(b"\0\0\x01\0\0\0"), None, "an ICO with no images");
+    assert_eq!(fmt(b"\xFF\x0A\xFA\x7F"), Some(("JXL", None)));
+    assert_eq!(fmt(b"\0\0\0\x0CJXL \r\n\x87\n\0\0"), Some(("JXL", None)));
     assert_eq!(parse_image(&[0, 1, 2], 3), None);
-    assert!(crate::preview::is_image_ext(Path::new("a.avif")));
-    assert!(!crate::preview::is_image_ext(Path::new("a.bmp")));
-    assert!(!crate::preview::is_image_ext(Path::new("a.ico")));
-    assert!(!crate::preview::is_image_ext(Path::new("a.heic")));
+    for ext in ["avif", "bmp", "tif", "TIFF", "ico", "heic", "heif", "jxl"] {
+        assert!(crate::preview::is_image_ext(Path::new(&format!("a.{ext}"))), "{ext}");
+    }
+    assert!(!crate::preview::is_image_ext(Path::new("a.svg")));
 }
 
 #[cfg(feature = "desktop")]
 #[test]
-fn enter_opens_a_confirmed_video_with_xdg_open_or_audio_in_mpv_and_never_a_text_body_or_a_polyglot() {
+fn enter_opens_a_confirmed_video_or_audio_with_xdg_open_and_never_a_text_body_or_a_polyglot() {
     let root = fixture("video-open");
     let mp4 = b"\0\0\0\x18ftypisom\0\0\x02\0isommp41";
     fs::write(root.join("clip.mp4"), mp4).unwrap();
@@ -1014,22 +1027,19 @@ fn enter_opens_a_confirmed_video_with_xdg_open_or_audio_in_mpv_and_never_a_text_
     };
     let mut app = App::new(root.clone());
     enter(&mut app, "clip.mp4");
-    assert!(matches!(app.msg, Some((ref m, _)) if m == "clip.mp4 opened"), "{:?}", app.msg);
+    assert!(matches!(app.msg, Some((ref m, _)) if m == "clip.mp4 open requested"), "{:?}", app.msg);
     enter(&mut app, "song.mp3");
-    assert!(matches!(app.msg, Some((ref m, _)) if m == "song.mp3 opened in mpv"), "{:?}", app.msg);
+    assert!(matches!(app.msg, Some((ref m, _)) if m == "song.mp3 open requested"), "{:?}", app.msg);
+    let line = "MP3 audio, 8 B · Enter or Alt-O: external";
+    assert_eq!(app.view.as_ref().map(|v| &v.content), Some(&Content::Media("audio", line.into())));
     for name in ["clip.bat", "flac.txt", "note.wav", "note.mp4"] {
         enter(&mut app, name);
     }
     let opened = crate::app::EXTERNAL_OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let opened: Vec<_> = opened.into_iter().filter(|o| o.0.starts_with(&root)).collect();
-    let mpv = (
-        root.join("song.mp3"),
-        "omarchy-launch-tui",
-        &["mpv", "--no-video", "--no-config", "--sub-auto=no", "--audio-file-auto=no", "--"][..],
-    );
     assert!(root.is_absolute());
-    let want = [(root.join("clip.mp4"), "xdg-open", &[][..]), mpv];
-    assert_eq!(opened, want, "only the confirmed video and audio launch, with xdg-open and in mpv");
+    let want = [(root.join("clip.mp4"), "xdg-open", &[][..]), (root.join("song.mp3"), "xdg-open", &[][..])];
+    assert_eq!(opened, want, "only the confirmed video and audio launch, both with xdg-open");
     assert_eq!(app.doc.as_ref().map(|d| d.path.clone()), Some(root.join("note.mp4")), "a text .mp4 is edited");
 }
 
@@ -1044,7 +1054,7 @@ fn a_video_or_audio_file_over_16_mb_previews_as_one_media_line() {
     }
     let line = "MKV video, 20.0 MB · Enter or Alt-O: external";
     let load = |name: &str| preview::load(&root.join(name), PREVIEW_BYTES);
-    let audio = "FLAC audio, 20.0 MB · Enter: mpv, Alt-O: external";
+    let audio = "FLAC audio, 20.0 MB · Enter or Alt-O: external";
     assert_eq!(load("clip.mkv"), Content::Media("video", line.into()));
     assert_eq!(load("song.flac"), Content::Media("audio", audio.into()));
     assert_eq!(load("fake.mkv"), Content::Note("file too large to open, 20.0 MB · Alt-O: external".into()));
@@ -1054,6 +1064,526 @@ fn a_video_or_audio_file_over_16_mb_previews_as_one_media_line() {
         assert!(until(&mut app, |a| !a.busy()));
         assert!(screen_row(&draw_at(&mut app, 100, 4), 1).contains(line), "{name}");
     }
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn enter_opens_verified_documents_archives_and_omarchy_images_with_xdg_open_and_never_a_spoof() {
+    let root = fixture("omarchy46-open");
+    let mut bmp = Vec::from(&b"BM\x80\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0"[..]);
+    bmp.extend_from_slice(&[640i32.to_le_bytes(), (-480i32).to_le_bytes(), [1, 0, 24, 0]].concat());
+    let mut tar = vec![b'a'; 512];
+    tar[257..263].copy_from_slice(b"ustar\0");
+    let pk = &b"PK\x03\x04\x14\0\x06\0\0\0"[..];
+    let files: [(&str, &[u8]); 22] = [
+        ("doc.pdf", b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n"),
+        ("report.docx", pk),
+        ("notes.odt", pk),
+        ("memo.rtf", b"{\\rtf1\\ansi hello}\n"),
+        ("bundle.zip", pk),
+        ("pack.7z", b"7z\xBC\xAF\x27\x1C\0\x04"),
+        ("logs.gz", b"\x1F\x8B\x08\0\0\0\0\0"),
+        ("src.tar", &tar),
+        ("pic.bmp", &bmp),
+        ("scan.tiff", b"II\x2A\0\x08\0\0\0"),
+        ("fav.ico", b"\0\0\x01\0\x01\0\x10\x10"),
+        ("photo.heic", b"\0\0\0\x14ftypheic\0\0\0\0mif1"),
+        ("art.jxl", b"\xFF\x0A\xFA\x7F\0"),
+        ("big.pdf", b"%PDF-1.4\n"),
+        ("big.zip", pk),
+        // Spoofs: the extension without its header, or the header under another extension.
+        ("fake.pdf", b"not a pdf\n"),
+        ("fake.zip", b"PK\x05\x05\0\0"),
+        ("fake.docx", b"%PDF-1.7\n\0"),
+        ("fake.bmp", b"BM\0\0\0"),
+        ("fake.heic", b"\0\0\0\x14ftypisom\0\0\0\0mp41"),
+        ("doc.bat", b"%PDF-1.7\n\0"),
+        ("app.ts", b"const x: number = 1;\n"),
+    ];
+    for (name, bytes) in files {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    for name in ["big.pdf", "big.zip"] {
+        fs::File::options().write(true).open(root.join(name)).unwrap().set_len(20 << 20).unwrap();
+    }
+    let load = |name: &str| preview::load(&root.join(name), PREVIEW_BYTES);
+    let media = |kind, line: &str| Content::Media(kind, format!("{line} · Enter or Alt-O: external"));
+    assert_eq!(load("doc.pdf"), media("document", "PDF document, 15 B"));
+    assert_eq!(load("src.tar"), media("archive", "TAR archive, 512 B"));
+    assert_eq!(load("big.pdf"), media("document", "PDF document, 20.0 MB"));
+    assert_eq!(load("big.zip"), media("archive", "ZIP archive, 20.0 MB"));
+    assert!(matches!(load("pic.bmp"), Content::Image(ref i) if i.format == "BMP" && i.dims == Some((640, 480))));
+    assert!(matches!(load("app.ts"), Content::Text { .. }), "TypeScript is not an MPEG-TS video");
+    let mut app = App::new(root.clone());
+    for (name, _) in files {
+        app.focus = Focus::Tree;
+        pick(&mut app, name);
+        assert!(until(&mut app, |a| !a.busy()));
+        press(&mut app, KeyCode::Enter);
+        assert!(until(&mut app, |a| !a.busy()));
+        if !name.starts_with("fake") && name != "doc.bat" && name != "app.ts" {
+            assert!(
+                matches!(app.msg, Some((ref m, _)) if *m == format!("{name} open requested")),
+                "{name}: {:?}",
+                app.msg
+            );
+        }
+    }
+    let opened = crate::app::EXTERNAL_OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let opened: Vec<_> = opened.into_iter().filter(|o| o.0.starts_with(&root)).collect();
+    let want: Vec<_> = files[..15].iter().map(|(name, _)| (root.join(name), "xdg-open", &[][..])).collect();
+    assert_eq!(opened, want, "only verified files launch, all with xdg-open");
+    assert_eq!(app.doc.as_ref().map(|d| d.path.clone()), Some(root.join("app.ts")), "a .ts file is edited");
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn office_ebook_archive_alias_and_video_headers_preview_as_external_and_spoofs_do_not() {
+    let root = fixture("more-formats");
+    let pk = &b"PK\x03\x04\x14\0\x06\0\0\0"[..];
+    let files: [(&str, &[u8], Option<&str>); 18] = [
+        ("sheet.xlsx", pk, Some("document")),
+        ("deck.pptx", pk, Some("document")),
+        ("calc.ODS", pk, Some("document")),
+        ("show.odp", pk, Some("document")),
+        ("book.epub", pk, Some("document")),
+        ("pack.rar", b"Rar!\x1A\x07\x01\0", Some("archive")),
+        ("src.tgz", b"\x1F\x8B\x08\0", Some("archive")),
+        ("src.txz", b"\xFD7zXZ\0\0", Some("archive")),
+        ("src.tzst", b"\x28\xB5\x2F\xFD\0", Some("archive")),
+        ("src.tbz2", b"BZh91AY", Some("archive")),
+        ("clip.flv", b"FLV\x01\x05", Some("video")),
+        ("clip.ogv", b"OggS\0\x02", Some("video")),
+        // Spoofs and boundaries: a header one byte short, another family's header, and no header at all.
+        ("short.rar", b"Rar!\x1A", None),
+        ("zip.epub", b"PK\x05\x06\0\0", None),
+        ("gz.txz", b"\x1F\x8B\x08\0", None),
+        ("ogg.flv", b"OggS\0\x02", None),
+        ("text.ogv", b"just text\n", None),
+        ("empty.tgz", b"", None),
+    ];
+    for (name, bytes, _) in files {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    for (name, bytes, kind) in files {
+        let got = preview::load(&root.join(name), PREVIEW_BYTES);
+        let ext = name.rsplit('.').next().unwrap().to_ascii_uppercase();
+        let size = format!("{} B", bytes.len());
+        match kind {
+            Some(kind) => {
+                let line = format!("{ext} {kind}, {size} \u{b7} Enter or Alt-O: external");
+                assert_eq!(got, Content::Media(kind, line), "{name}");
+            }
+            None => assert!(!matches!(got, Content::Media(..)), "{name}: {got:?}"),
+        }
+        assert!(preview::external_ext(&root.join(name)), "{name}: Enter waits for its preview");
+    }
+    // A large file of each new family still shows one external line.
+    for (name, head, line) in [("big.rar", &b"Rar!\x1A\x07\0"[..], "RAR archive"), ("big.xlsx", pk, "XLSX document")] {
+        fs::write(root.join(name), head).unwrap();
+        fs::File::options().write(true).open(root.join(name)).unwrap().set_len(20 << 20).unwrap();
+        let want = format!("{line}, 20.0 MB \u{b7} Enter or Alt-O: external");
+        assert!(
+            matches!(preview::load(&root.join(name), PREVIEW_BYTES), Content::Media(_, ref l) if *l == want),
+            "{name}"
+        );
+    }
+    // Text and source files never wait on Enter for a preview.
+    for name in ["app.ts", "notes.txt", "Makefile", "a.rs", "x.tar.bak"] {
+        assert!(!preview::external_ext(Path::new(name)), "{name}");
+    }
+}
+
+/// Selects `name` and starts its preview with no wait, as a key after a filter does, so a held read stays in flight.
+#[cfg(feature = "desktop")]
+fn select_held(app: &mut App, name: &str) {
+    app.tree.root_selected = false;
+    app.tree.sel = app.tree.rows.iter().position(|r| r.name == name).unwrap();
+    app.preview_in_test(Duration::ZERO);
+}
+
+/// Releases `path` on another thread a little later, while the main thread waits in a key.
+#[cfg(feature = "desktop")]
+fn release_soon(path: &Path) -> std::thread::JoinHandle<()> {
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        release(&path);
+    })
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn enter_during_a_held_preview_read_waits_for_it_and_never_edits_an_external_file() {
+    let root = fs::canonicalize(fixture("enter-held")).unwrap();
+    let files: [(&str, &[u8]); 3] = [
+        ("memo.rtf", b"{\\rtf1\\ansi hello}\n"),
+        ("memo.gz", b"\x1F\x8B\x08\0\0\0\0\0"),
+        ("app.ts", b"const x = 1;\n"),
+    ];
+    for (name, bytes) in files {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    let launched = || -> Vec<PathBuf> {
+        let opened = crate::app::EXTERNAL_OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        opened.into_iter().map(|o| o.0).filter(|p| p.starts_with(&root)).collect()
+    };
+    let (rtf, gz, ts, sub) = (root.join("memo.rtf"), root.join("memo.gz"), root.join("app.ts"), root.join("A"));
+    let mut app = App::new(root.clone());
+    assert!(until(&mut app, |a| !a.busy()));
+    // The read of the RTF waits off screen behind the preview of another file. Enter waits for it and opens it.
+    app.tree.root_selected = false;
+    pick(&mut app, "app.ts");
+    assert!(until(&mut app, |a| !a.busy()));
+    hold(&rtf);
+    select_held(&mut app, "memo.rtf");
+    assert_eq!(app.preview_reads(), (true, false));
+    let done = release_soon(&rtf);
+    press(&mut app, KeyCode::Enter);
+    done.join().unwrap();
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!((launched(), app.doc.is_none()), (vec![rtf.clone()], true), "{:?}", app.msg);
+    assert_eq!(msg(&app), "memo.rtf open requested");
+    // With no preview shown, the read of the gzip file is the view's own. Enter waits for it too.
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Up);
+    assert!(app.tree.root_selected && app.view.is_none());
+    hold(&gz);
+    select_held(&mut app, "memo.gz");
+    assert_eq!(app.preview_reads(), (false, true));
+    let done = release_soon(&gz);
+    press(&mut app, KeyCode::Enter);
+    done.join().unwrap();
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!((launched(), app.doc.is_none()), (vec![rtf.clone(), gz.clone()], true), "{:?}", app.msg);
+    // A read that does not end within the wait opens nothing, and nothing opens after a move or a root change.
+    app.tree.root_selected = false;
+    pick(&mut app, "app.ts");
+    assert!(until(&mut app, |a| !a.busy()));
+    hold(&rtf);
+    select_held(&mut app, "memo.rtf");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(msg(&app), "still loading the preview: press Enter again");
+    assert!(app.doc.is_none() && app.prompt.is_none());
+    app.tree.root_selected = false;
+    pick(&mut app, "app.ts");
+    release(&rtf);
+    assert!(until(&mut app, |a| !a.busy()));
+    hold(&rtf);
+    select_held(&mut app, "memo.rtf");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(msg(&app), "still loading the preview: press Enter again");
+    bar_type(&mut app, &plain_path(&sub));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.tree.root == sub && !a.tree.busy()));
+    release(&rtf);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!((launched().len(), app.doc.is_none()), (2, true), "nothing more opens: {:?}", app.msg);
+    // Back in the folder, Enter on the settled RTF opens it once.
+    bar_type(&mut app, &plain_path(&root));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.tree.root == root && !a.busy()));
+    app.tree.root_selected = false;
+    pick(&mut app, "memo.rtf");
+    assert!(until(&mut app, |a| !a.busy()));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!(launched(), vec![rtf.clone(), gz, rtf]);
+    // TypeScript is text: Enter opens it in the editor once its held read ends.
+    hold(&ts);
+    select_held(&mut app, "app.ts");
+    let done = release_soon(&ts);
+    press(&mut app, KeyCode::Enter);
+    done.join().unwrap();
+    assert!(until(&mut app, |a| !a.busy() && a.doc.is_some()), "{:?}", app.msg);
+    assert_eq!((app.doc.as_ref().map(|d| d.path.clone()), launched().len()), (Some(ts), 3));
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn enter_during_a_held_preview_refresh_never_trusts_stale_content() {
+    let root = fs::canonicalize(fixture("enter-refresh-held")).unwrap();
+    let (rtf, gz, ts, sub) = (root.join("memo.rtf"), root.join("memo.gz"), root.join("app.ts"), root.join("A"));
+    fs::write(&rtf, b"plain rtf\n").unwrap();
+    fs::write(&gz, b"plain gz\n").unwrap();
+    fs::write(&ts, b"const x = 1;\n").unwrap();
+    let launched = || -> Vec<PathBuf> {
+        let opened = crate::app::EXTERNAL_OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        opened.into_iter().map(|o| o.0).filter(|p| p.starts_with(&root)).collect()
+    };
+    let mut app = App::new(root.clone());
+    assert!(until(&mut app, |a| !a.busy()));
+    app.tree.root_selected = false;
+
+    // 1. Plain text memo.rtf / memo.gz replaced with matching header during a held refresh must stay loading on Enter
+    //    and never open in the editor (nor report binary file error); after release, Enter opens externally.
+    let mut expected = Vec::new();
+    for (name, path, bytes) in
+        [("memo.rtf", &rtf, &b"{\\rtf1\\ansi hello}\n"[..]), ("memo.gz", &gz, &b"\x1F\x8B\x08\0\0\0\0\0"[..])]
+    {
+        pick(&mut app, name);
+        assert!(until(&mut app, |a| !a.busy()));
+        assert!(matches!(app.view.as_ref().map(|v| &v.content), Some(Content::Text { .. })));
+        hold(path);
+        let guard = Unhold(path.clone());
+        fs::write(path, bytes).unwrap();
+        app.refresh_watched_hit(&[], std::slice::from_ref(path), &|| false);
+        assert_eq!(app.preview_reads(), (false, true));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(msg(&app), "still loading the preview: press Enter again");
+        assert!(app.doc.is_none() && app.prompt.is_none(), "{:?}", app.msg);
+        assert_eq!(launched(), expected);
+        release(path);
+        drop(guard);
+        press(&mut app, KeyCode::Enter);
+        assert!(until(&mut app, |a| !a.busy()));
+        expected.push(path.clone());
+        assert_eq!((launched(), app.doc.is_none()), (expected.clone(), true), "{:?}", app.msg);
+        assert_eq!(msg(&app), format!("{name} open requested"));
+    }
+
+    // 2. Valid RTF replaced with plain text during a held refresh must not dispatch a stale or late external open.
+    pick(&mut app, "memo.rtf");
+    assert!(until(&mut app, |a| !a.busy()));
+    assert!(matches!(app.view.as_ref().map(|v| &v.content), Some(Content::Media(..))));
+    hold(&rtf);
+    let guard = Unhold(rtf.clone());
+    fs::write(&rtf, b"plain text now\n").unwrap();
+    app.refresh_watched_hit(&[], std::slice::from_ref(&rtf), &|| false);
+    assert_eq!(app.preview_reads(), (false, true));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(msg(&app), "still loading the preview: press Enter again");
+    assert_eq!(launched(), expected);
+    pick(&mut app, "app.ts");
+    bar_type(&mut app, &plain_path(&sub));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.tree.root == sub && !a.tree.busy()));
+    release(&rtf);
+    drop(guard);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!((launched(), app.doc.is_none()), (expected, true), "no late external open: {:?}", app.msg);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn enter_with_queued_preview_retry_never_trusts_stale_content() {
+    let root = fs::canonicalize(fixture("enter-retry-queued")).unwrap();
+    let (rtf, ts, sub) = (root.join("memo.rtf"), root.join("app.ts"), root.join("A"));
+    fs::write(&rtf, b"plain rtf\n").unwrap();
+    fs::write(&ts, b"const x = 1;\n").unwrap();
+    let launched = || -> Vec<PathBuf> {
+        let opened = crate::app::EXTERNAL_OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        opened.into_iter().map(|o| o.0).filter(|p| p.starts_with(&root)).collect()
+    };
+    let wait_idle_key = |p: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::slow::now(p, || ()).is_none() {
+            assert!(Instant::now() < deadline, "preview worker did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let mut app = App::new(root.clone());
+    assert!(until(&mut app, |a| !a.busy()));
+    app.tree.root_selected = false;
+
+    // 1. Plain -> RTF: first refresh completes with stale plain text while a second watch hit is queued in `again.0`.
+    pick(&mut app, "memo.rtf");
+    assert!(until(&mut app, |a| !a.busy()));
+    assert!(matches!(app.view.as_ref().map(|v| &v.content), Some(Content::Text { .. })));
+    wait_idle_key(&rtf);
+    fs::write(&rtf, b"plain rtf intermediate\n").unwrap();
+    hold(&rtf);
+    let guard = Unhold(rtf.clone());
+    app.refresh_watched_hit(&[], std::slice::from_ref(&rtf), &|| false);
+    assert_eq!(app.preview_reads(), (false, true));
+    // Second watch hit while the first refresh is still in flight queues `again.0` for `memo.rtf`.
+    app.refresh_watched_hit(&[], std::slice::from_ref(&rtf), &|| false);
+    release(&rtf);
+    drop(guard);
+    wait_idle_key(&rtf);
+    // Worker 1 has delivered its stale plain-text result into `view.job`; replace with real RTF before Enter.
+    fs::write(&rtf, b"{\\rtf1\\ansi hello}\n").unwrap();
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(msg(&app), "still loading the preview: press Enter again");
+    assert_eq!(app.preview_reads(), (false, false), "first job drained without starting a duplicate read");
+    assert!(app.doc.is_none() && app.prompt.is_none(), "must never open raw RTF in editor: {:?}", app.msg);
+    assert!(launched().is_empty());
+    // Next poll runs the queued `again.0` retry and settles to RTF; Enter then opens externally.
+    app.poll(&|| false);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert!(matches!(app.view.as_ref().map(|v| &v.content), Some(Content::Media(..))));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!((launched(), app.doc.is_none()), (vec![rtf.clone()], true), "{:?}", app.msg);
+    assert_eq!(msg(&app), "memo.rtf open requested");
+
+    // 2. RTF -> Plain: first refresh completes with stale RTF while `again.0` is queued; Enter reports still-loading
+    //    and never triggers a stale external launch after selection and root change.
+    wait_idle_key(&rtf);
+    fs::write(&rtf, b"{\\rtf1\\ansi hello 2}\n").unwrap();
+    hold(&rtf);
+    let guard = Unhold(rtf.clone());
+    app.refresh_watched_hit(&[], std::slice::from_ref(&rtf), &|| false);
+    assert_eq!(app.preview_reads(), (false, true));
+    app.refresh_watched_hit(&[], std::slice::from_ref(&rtf), &|| false);
+    release(&rtf);
+    drop(guard);
+    wait_idle_key(&rtf);
+    fs::write(&rtf, b"plain text now\n").unwrap();
+    hold(&rtf);
+    let guard = Unhold(rtf.clone());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(msg(&app), "still loading the preview: press Enter again");
+    assert_eq!(app.preview_reads(), (false, false));
+    assert_eq!(launched(), vec![rtf.clone()]);
+    app.poll(&|| false);
+    pick(&mut app, "app.ts");
+    bar_type(&mut app, &plain_path(&sub));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.tree.root == sub && !a.tree.busy()));
+    release(&rtf);
+    drop(guard);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!((launched(), app.doc.is_none()), (vec![rtf.clone()], true), "no stale external launch: {:?}", app.msg);
+    // Back in the original root, settled plain memo.rtf opens in the editor with zero additional external launches.
+    bar_type(&mut app, &plain_path(&root));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.tree.root == root && !a.busy()));
+    app.tree.root_selected = false;
+    pick(&mut app, "memo.rtf");
+    assert!(until(&mut app, |a| !a.busy()));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| !a.busy() && a.doc.is_some()), "{:?}", app.msg);
+    assert_eq!((app.doc.as_ref().map(|d| d.path.clone()), launched()), (Some(rtf.clone()), vec![rtf]));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn enter_after_refused_preview_refresh_never_trusts_stale_content() {
+    struct Unrefuse(PathBuf);
+    impl Drop for Unrefuse {
+        fn drop(&mut self) {
+            refuse(&self.0, false);
+        }
+    }
+    let root = fs::canonicalize(fixture("enter-refresh-refused")).unwrap();
+    let (rtf, ts, sub) = (root.join("memo.rtf"), root.join("app.ts"), root.join("A"));
+    fs::write(&rtf, b"plain rtf\n").unwrap();
+    fs::write(&ts, b"const x = 1;\n").unwrap();
+    let launched = || -> Vec<PathBuf> {
+        let opened = crate::app::EXTERNAL_OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        opened.into_iter().map(|o| o.0).filter(|p| p.starts_with(&root)).collect()
+    };
+    let wait_idle_key = |p: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::slow::now(p, || ()).is_none() {
+            assert!(Instant::now() < deadline, "preview worker did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let mut app = App::new(root.clone());
+    assert!(until(&mut app, |a| !a.busy()));
+    app.tree.root_selected = false;
+
+    // 1. Plain -> RTF with refused refresh: Enter reports still-loading, never opens raw RTF in editor, and succeeds
+    //    once `refuse` is lifted.
+    pick(&mut app, "memo.rtf");
+    assert!(until(&mut app, |a| !a.busy()));
+    assert!(matches!(app.view.as_ref().map(|v| &v.content), Some(Content::Text { .. })));
+    // Control: an unrefused watch hit on an unchanged file (`Ok(None)`) retains existing preview content.
+    wait_idle_key(&rtf);
+    app.refresh_watched_hit(&[], std::slice::from_ref(&rtf), &|| false);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert!(matches!(app.view.as_ref().map(|v| &v.content), Some(Content::Text { .. })));
+
+    wait_idle_key(&rtf);
+    fs::write(&rtf, b"{\\rtf1\\ansi hello}\n").unwrap();
+    refuse(&rtf, true);
+    let guard = Unrefuse(rtf.clone());
+    app.refresh_watched_hit(&[], std::slice::from_ref(&rtf), &|| false);
+    assert_eq!(app.preview_reads(), (false, false));
+    assert_eq!(app.view.as_ref().map(|v| &v.content), Some(&Content::Note("loading".into())));
+    drop(guard);
+    app.set_defer_preview(true);
+    press(&mut app, KeyCode::Enter);
+    app.set_defer_preview(false);
+    assert_eq!(msg(&app), "still loading the preview: press Enter again");
+    assert!(app.doc.is_none() && app.prompt.is_none(), "must never open raw RTF in editor: {:?}", app.msg);
+    assert!(launched().is_empty());
+    assert!(until(&mut app, |a| !a.busy()));
+    assert!(matches!(app.view.as_ref().map(|v| &v.content), Some(Content::Media(..))));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!((launched(), app.doc.is_none()), (vec![rtf.clone()], true), "{:?}", app.msg);
+    assert_eq!(msg(&app), "memo.rtf open requested");
+
+    // 2. RTF -> Plain with refused refresh: Enter stays loading, never dispatches a stale external open (even after
+    //    selection/root change), and opens in the editor once `refuse` is lifted and settled.
+    wait_idle_key(&rtf);
+    fs::write(&rtf, b"plain text now\n").unwrap();
+    refuse(&rtf, true);
+    let guard = Unrefuse(rtf.clone());
+    app.refresh_watched_hit(&[], std::slice::from_ref(&rtf), &|| false);
+    assert_eq!(app.preview_reads(), (false, false));
+    assert_eq!(app.view.as_ref().map(|v| &v.content), Some(&Content::Note("loading".into())));
+    drop(guard);
+    app.set_defer_preview(true);
+    press(&mut app, KeyCode::Enter);
+    app.set_defer_preview(false);
+    assert_eq!(msg(&app), "still loading the preview: press Enter again");
+    assert_eq!(launched(), vec![rtf.clone()]);
+    pick(&mut app, "app.ts");
+    bar_type(&mut app, &plain_path(&sub));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.tree.root == sub && !a.tree.busy()));
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!((launched(), app.doc.is_none()), (vec![rtf.clone()], true), "no stale external open: {:?}", app.msg);
+    // Back in the original root, settled plain memo.rtf opens in the editor with zero additional external launches.
+    bar_type(&mut app, &plain_path(&root));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| a.tree.root == root && !a.busy()));
+    app.tree.root_selected = false;
+    pick(&mut app, "memo.rtf");
+    assert!(until(&mut app, |a| !a.busy()));
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| !a.busy() && a.doc.is_some()), "{:?}", app.msg);
+    assert_eq!((app.doc.as_ref().map(|d| d.path.clone()), launched()), (Some(rtf.clone()), vec![rtf]));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn deferred_down_and_enter_on_held_external_file_waits_at_most_one_slow_wait() {
+    let root = fs::canonicalize(fixture("enter-defer-wait")).unwrap();
+    let rtf = root.join("memo.rtf");
+    fs::write(&rtf, b"{\\rtf1\\ansi hello}\n").unwrap();
+    let mut app = App::new(root.clone());
+    assert!(until(&mut app, |a| !a.busy()));
+    assert!(app.tree.filter.is_empty());
+    app.tree.root_selected = false;
+    pick(&mut app, "a.rs");
+    assert!(until(&mut app, |a| !a.busy()));
+    hold(&rtf);
+    let guard = Unhold(rtf.clone());
+    app.set_defer_preview(true);
+    let started = Instant::now();
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.tree.selected().map(|r| r.name.as_str()), Some("memo.rtf"));
+    press(&mut app, KeyCode::Enter);
+    let elapsed = started.elapsed();
+    let note = msg(&app).to_string();
+    app.set_defer_preview(false);
+    release(&rtf);
+    drop(guard);
+    assert!(until(&mut app, |a| !a.busy()));
+    assert_eq!(note, "still loading the preview: press Enter again");
+    assert!(app.doc.is_none() && app.prompt.is_none());
+    assert!(
+        elapsed < crate::slow::WAIT + Duration::from_millis(500),
+        "deferred Down+Enter waited {elapsed:?}, exceeding one shared {:?}",
+        crate::slow::WAIT
+    );
 }
 
 #[cfg(all(feature = "desktop", feature = "extras"))]

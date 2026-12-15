@@ -22,9 +22,9 @@ mod imp {
     /// Validated external-opener target holding the pinned `O_PATH` descriptor across `spawn()` so the inode stays alive
     /// and `pre_exec` can re-verify `(dev, ino)` with `RESOLVE_NO_SYMLINKS` right before `execve`.
     ///
-    /// Note on the Linux OS boundary: external openers (`xdg-open`, `omarchy-launch-tui`) take pathname CLI
-    /// arguments after `execve`, so the child resolves the pathname itself after exec; frn pins the object and confirms
-    /// that the canonical path contains no symlinks and matches `(dev, ino)` immediately before `execve`.
+    /// Note on the Linux OS boundary: the external opener (`xdg-open`) takes a pathname CLI argument after `execve`, so
+    /// the child resolves the pathname itself after exec; frn pins the object and confirms that the canonical path
+    /// contains no symlinks and matches `(dev, ino)` immediately before `execve`.
     pub(crate) struct VerifiedTarget {
         pub _pin: fs::File,
         pub _boundary_pin: Arc<fs::File>,
@@ -344,33 +344,17 @@ mod imp {
         }
     }
 
-    /// Starts `opener`, or `xdg-open` when no `PATH` folder has `opener`. An opener that is installed but cannot start
-    /// gives its error, and `xdg-open` does not run. Gives the child and the program that ran.
-    pub(crate) fn spawn_opener(
-        opener: (&'static str, &'static [&'static str]),
-        command: &dyn Fn((&'static str, &'static [&'static str])) -> io::Result<crate::spawn::Command>,
-    ) -> io::Result<(crate::spawn::Child, &'static str)> {
-        match command(opener)?.spawn_found()? {
-            Some(child) => Ok((child, opener.0)),
-            None if opener.0 != "xdg-open" => Ok((command(("xdg-open", &[]))?.spawn()?, "xdg-open")),
-            None => Err(crate::fsio::os_err(libc::ENOENT)),
-        }
-    }
-
-    /// Opens `target` with `program`, and with `xdg-open` when `program` is not installed. Holds `target._pin` alive
-    /// across `spawn()` so the verified inode cannot be recycled before `pre_exec` re-checks it. Gives the program that ran.
-    pub(super) fn launch_external(
-        target: &VerifiedTarget,
-        (program, args): (&'static str, &'static [&'static str]),
-    ) -> io::Result<&'static str> {
+    /// Opens `target` with `xdg-open`. Holds `target._pin` alive across `spawn()` so the verified inode cannot be
+    /// recycled before `pre_exec` re-checks it.
+    pub(super) fn launch_external(target: &VerifiedTarget) -> io::Result<()> {
         #[cfg(test)]
         {
             EXTERNAL_OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((
                 target.path.clone(),
-                program,
-                args,
+                "xdg-open",
+                &[],
             ));
-            Ok(program)
+            Ok(())
         }
         #[cfg(not(test))]
         {
@@ -389,15 +373,14 @@ mod imp {
             let Some(slot) = reaper.reserve(MAX_EXTERNAL_CHILDREN) else {
                 return Err(io::Error::other("too many external programs running"));
             };
-            let (child, ran) = spawn_opener((program, args), &|opener| external_command(target, opener))?;
-            slot.commit(child);
-            Ok(ran)
+            slot.commit(external_command(target, ("xdg-open", &[]))?.spawn()?);
+            Ok(())
         }
     }
 } // mod imp
 
 #[cfg(all(test, feature = "desktop"))]
-pub(crate) use imp::{EXTERNAL_OPENED, ExternalReaper, check_external_target, external_command, spawn_opener};
+pub(crate) use imp::{EXTERNAL_OPENED, ExternalReaper, check_external_target, external_command};
 
 impl App {
     /// Alt-O: opens the active file or selected tree item with the system external opener.
@@ -416,7 +399,7 @@ impl App {
             },
             _ => return,
         };
-        self.open_external_in(target, base, boundary, ("xdg-open", &[]));
+        self.open_external_in(target, base, boundary);
     }
 
     #[cfg(not(feature = "desktop"))]
@@ -425,21 +408,8 @@ impl App {
     }
 
     #[cfg(feature = "desktop")]
-    pub(super) fn open_external_path(&mut self, target: PathBuf, opener: (&'static str, &'static [&'static str])) {
-        let root = self.tree.root.clone();
-        let boundary = self.root_pin.clone();
-        self.open_external_in(target, root, boundary, opener);
-    }
-
-    #[cfg(feature = "desktop")]
     #[inline(never)]
-    pub(super) fn open_external_in(
-        &mut self,
-        target: PathBuf,
-        base: PathBuf,
-        boundary: Option<RootPin>,
-        opener: (&'static str, &'static [&'static str]),
-    ) {
+    pub(super) fn open_external_in(&mut self, target: PathBuf, base: PathBuf, boundary: Option<RootPin>) {
         let shown = pathbar::shown(&target);
         if shown.contains(crate::text::bad_char) {
             return self.bad("not opened: the path has an unsafe character");
@@ -453,14 +423,11 @@ impl App {
             &abs.clone(),
             Lost::None,
             Box::new(move || {
-                let got = imp::check_external_target(&abs, boundary.as_ref())
-                    .and_then(|dest| imp::launch_external(&dest, opener));
+                let got =
+                    imp::check_external_target(&abs, boundary.as_ref()).and_then(|dest| imp::launch_external(&dest));
                 Box::new(move |app: &mut App| {
                     app.msg = Some(match got {
-                        Ok("omarchy-launch-tui") => {
-                            (format!("{name} opened in mpv"), Tone::Named(name.chars().count()))
-                        }
-                        Ok(_) => (format!("{name} opened"), Tone::Named(name.chars().count())),
+                        Ok(()) => (format!("{name} open requested"), Tone::Named(name.chars().count())),
                         Err(e) => (format!("cannot open {name}: {e}"), Tone::Bad),
                     });
                 })
@@ -469,30 +436,33 @@ impl App {
     }
 
     #[cfg(feature = "desktop")]
-    pub(super) fn enter_opener(&self, path: &Path) -> Option<(&'static str, &'static [&'static str])> {
-        match &self.view.as_ref().filter(|v| v.path == path)?.content {
-            // `omarchy-launch-tui` runs `exec... -e "$1" "${@:2}"`, so mpv receives `--` before the path.
-            Content::Media("audio", _) => Some((
-                "omarchy-launch-tui",
-                &["mpv", "--no-video", "--no-config", "--sub-auto=no", "--audio-file-auto=no", "--"],
-            )),
-            // A video opens in the default viewer, as an image does (Omaview on Omarchy 4.6).
-            Content::Media(..) => Some(("xdg-open", &[])),
-            Content::Image(_) if preview::is_image_ext(path) => Some(("xdg-open", &[])),
-            _ => None,
-        }
+    /// True when `Enter` opens `path` with `xdg-open`: its preview confirmed both the extension and the header of an
+    /// image, video, audio, document or archive (Omaview, Papers, LibreOffice or Folio on Omarchy 4.6).
+    pub(super) fn enter_opens(&self, path: &Path) -> bool {
+        self.view.as_ref().filter(|v| v.path == path).is_some_and(|v| match v.content {
+            Content::Media(..) => true,
+            Content::Image(_) => preview::is_image_ext(path),
+            _ => false,
+        })
     }
 
     pub(super) fn open_selected_file(&mut self) {
-        self.settle_pending_view();
+        // A file with the extension of an external file waits briefly for its preview. A read that has not ended
+        // cannot tell an external file from text, so then Enter does nothing until another press.
         #[cfg(feature = "desktop")]
         if let Some(path) = self.tree.selected().filter(|r| !r.dir && !r.note).map(|r| r.path())
-            && let Some(opener) = self.enter_opener(&path)
+            && preview::external_ext(&path)
         {
-            if !self.tree.filter.is_empty() {
-                self.tree.reveal(&path);
+            if self.settle_pending_view() {
+                return self.bad("still loading the preview: press Enter again");
             }
-            return self.open_external_path(path, opener);
+            if self.enter_opens(&path) {
+                if !self.tree.filter.is_empty() {
+                    self.tree.reveal(&path);
+                }
+                let (root, boundary) = (self.tree.root.clone(), self.root_pin.clone());
+                return self.open_external_in(path, root, boundary);
+            }
         }
         let filtered = !self.tree.filter.is_empty();
         match self.tree.selected().filter(|r| !r.dir && !r.note).map(|r| r.path()) {

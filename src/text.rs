@@ -81,7 +81,7 @@ pub fn cap_cluster(g: &str) -> &str {
         }
         end = next;
     }
-    if end == 0 { "\u{fffd}" } else { &g[..end] }
+    if end == 0 { "\u{fffd}" } else { str_to(g, end) }
 }
 
 /// Sanitizes and bounds one grapheme cluster identically across renderer, editor layout, and path-bar hit-testing.
@@ -441,9 +441,9 @@ pub fn replace_str(s: &str, from: &str, to: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = crate::simd::find(rest, from) {
-        out.push_str(&rest[..i]);
+        out.push_str(str_to(rest, i));
         out.push_str(to);
-        rest = &rest[i + from.len()..];
+        rest = str_from(rest, i + from.len());
     }
     out.push_str(rest);
     out
@@ -505,8 +505,8 @@ pub fn clean(line: &str) -> String {
 pub fn push_clean(out: &mut String, line: &str) {
     // Each printable ASCII character shows as it is, in one column.
     let mut x = crate::simd::printable(line.as_bytes());
-    out.push_str(&line[..x]);
-    for c in line[x..].chars() {
+    out.push_str(str_to(line, x));
+    for c in str_from(line, x).chars() {
         let (shown, w) = cell(c, x);
         out.extend(std::iter::repeat_n(shown, if c == '\t' { w } else { 1 }));
         x += w;
@@ -516,7 +516,7 @@ pub fn push_clean(out: &mut String, line: &str) {
 /// The byte where the end of `s` that is at most `room` columns wide starts, as a cut of one character at a time from
 /// the front. A long field costs about one read, not one read for each character that goes.
 pub fn tail(s: &str, room: usize) -> usize {
-    let fits = |i: usize, room: usize| width_table::str_width(&s[i..]) <= room;
+    let fits = |i: usize, room: usize| width_table::str_width(str_from(s, i)) <= room;
     if fits(0, room) {
         return 0;
     }
@@ -525,7 +525,7 @@ pub fn tail(s: &str, room: usize) -> usize {
     // there. The search for that end goes from the end in steps that double.
     let ends = s.char_indices().rev().map(|(i, _)| i).enumerate();
     let from = ends.filter(|(n, _)| (n + 1).is_power_of_two()).find(|&(_, i)| !fits(i, room + 8)).map_or(0, |e| e.1);
-    s[from..].char_indices().map(|(i, _)| from + i).find(|&i| fits(i, room)).unwrap_or(s.len())
+    str_from(s, from).char_indices().map(|(i, _)| from + i).find(|&i| fits(i, room)).unwrap_or(s.len())
 }
 
 /// Adds to `out` the text that shows for cluster `g` at column `x` of its line, in an edit pane `room` cells wide. A

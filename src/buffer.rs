@@ -260,9 +260,9 @@ fn word_edge(bytes: &[u8], col: usize, forward: bool, mut class: Option<WordClas
         class.is_none_or(|c| c == next)
     };
     if forward {
-        col + bytes[col..].iter().take_while(same).count()
+        col + crate::text::slice_from(bytes, col).iter().take_while(same).count()
     } else {
-        col - bytes[..col].iter().rev().take_while(same).count()
+        col - crate::text::slice_to(bytes, col).iter().rev().take_while(same).count()
     }
 }
 
@@ -769,7 +769,7 @@ impl Buffer {
                 }
                 let (lb, qlen) = (line.as_bytes(), qb.len());
                 let mut at = 0;
-                while let Some(rel) = find_ci_bytes(&lb[at..], qb, &mut kmp_fail) {
+                while let Some(rel) = find_ci_bytes(crate::text::slice_from(lb, at), qb, &mut kmp_fail) {
                     let hit = at + rel;
                     if found.len() >= cap {
                         found.capped = true;

@@ -416,7 +416,7 @@ impl Command {
 
         // Resolve bare program names against effective `PATH` in the parent BEFORE `fork()`, so the child performs
         // one direct `execve()` with exact errno reporting.
-        let Some(exec_cstr) = resolve_program(prog_bytes, effective_path.as_deref(), self.cwd.as_deref())? else {
+        let Some(exec_cstr) = resolve_program(prog_bytes, effective_path.as_deref())? else {
             return Ok(None);
         };
         let exec_ptr = exec_cstr.as_ptr();
@@ -696,11 +696,12 @@ unsafe fn cloexec_above_stdio_via_proc() -> Result<(), i32> {
 ///
 /// Paths containing `/` are passed through verbatim so relative paths resolve after `chdir(cwd)` and kernel errors
 /// such as `ENOTDIR` propagate unchanged. Bare program names are searched across effective `PATH` (defaulting to
-/// `/bin:/usr/bin` when unset). Empty `PATH` components (`""`, leading/trailing/doubled `:`) are deliberately skipped
-/// rather than treated as `.` to prevent CWD binary hijacking when browsing untrusted directories. `None` means that no
-/// folder has an entry for the program. Else the first error is kept, such as `EACCES` for a file that is not executable
-/// or `ENOENT` for a dangling symlink, unless a later folder has a program that can run.
-fn resolve_program(program: &[u8], path: Option<&[u8]>, cwd: Option<&Path>) -> io::Result<Option<CString>> {
+/// `/bin:/usr/bin` when unset). Empty and relative `PATH` components (`""`, leading/trailing/doubled `:`, `bin`, `.`)
+/// are deliberately skipped rather than resolved against a folder, to prevent CWD binary hijacking when browsing
+/// untrusted directories. `None` means that no folder has an entry for the program. Else the first error is kept, such
+/// as `EACCES` for a file that is not executable or `ENOENT` for a dangling symlink, unless a later folder has a program
+/// that can run.
+fn resolve_program(program: &[u8], path: Option<&[u8]>) -> io::Result<Option<CString>> {
     if program.contains(&0) {
         return Err(crate::fsio::os_err(libc::EINVAL));
     }
@@ -708,35 +709,18 @@ fn resolve_program(program: &[u8], path: Option<&[u8]>, cwd: Option<&Path>) -> i
         return CString::new(program).map(Some).map_err(|_| crate::fsio::os_err(libc::EINVAL));
     }
     let search = path.unwrap_or(b"/bin:/usr/bin");
-    let mut rel_base: Option<PathBuf> = None;
     let mut saved_err = None;
     for dir in search.split(|&b| b == b':') {
-        // Deliberately skip empty PATH entries instead of treating them as `.` (CWD hijacking defense).
-        if dir.is_empty() || dir.contains(&0) {
+        // Skip empty and relative PATH entries instead of resolving them against a folder (CWD hijacking defense).
+        if !dir.starts_with(b"/") || dir.contains(&0) {
             continue;
         }
-        let cand_bytes = if dir.starts_with(b"/") {
-            let mut buf = Vec::with_capacity(dir.len() + 1 + program.len());
-            buf.extend_from_slice(dir);
-            if !dir.ends_with(b"/") {
-                buf.push(b'/');
-            }
-            buf.extend_from_slice(program);
-            buf
-        } else {
-            let base = if let Some(b) = rel_base.as_ref() {
-                b
-            } else {
-                let resolved = match cwd {
-                    Some(c) if c.is_absolute() => c.to_path_buf(),
-                    Some(c) => std::env::current_dir()?.join(c),
-                    None => PathBuf::new(),
-                };
-                rel_base.insert(resolved)
-            };
-            let full = base.join(OsStr::from_bytes(dir)).join(OsStr::from_bytes(program));
-            full.as_os_str().as_bytes().to_vec()
-        };
+        let mut cand_bytes = Vec::with_capacity(dir.len() + 1 + program.len());
+        cand_bytes.extend_from_slice(dir);
+        if !dir.ends_with(b"/") {
+            cand_bytes.push(b'/');
+        }
+        cand_bytes.extend_from_slice(program);
         let Ok(cstr) = CString::new(cand_bytes) else {
             continue;
         };
@@ -1193,6 +1177,23 @@ mod tests {
             .current_dir(&cwd_dir)
             .env_clear()
             .env("PATH", ":/nonexistent::")
+            .stdin(Stdio::null())
+            .spawn()
+            .err()
+            .unwrap();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+
+        // Relative PATH entries (`bin`, `.`, `./bin`) are skipped too: they never resolve against the child's
+        // `current_dir` or frn's own working folder, so a planted `bin/eviltool` in a browsed folder never runs.
+        std::fs::create_dir_all(cwd_dir.join("bin")).unwrap();
+        crate::tests::write_exec(&cwd_dir.join("bin/eviltool"), "#!/bin/sh\nprintf pwned\n", 0o755);
+        assert!(matches!(resolve_program(b"eviltool", Some(b"bin:.:./bin")), Ok(None)));
+        let found = resolve_program(b"eviltool", Some(format!("bin:{}", cwd_dir.display()).as_bytes())).unwrap();
+        assert_eq!(found.as_deref(), Some(cstring_os(evil.as_os_str()).unwrap().as_c_str()), "control: absolute");
+        let err = Command::new("eviltool")
+            .current_dir(&cwd_dir)
+            .env_clear()
+            .env("PATH", "bin:.:./bin")
             .stdin(Stdio::null())
             .spawn()
             .err()

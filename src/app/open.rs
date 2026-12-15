@@ -668,16 +668,7 @@ impl App {
                     self.show_place(scroll);
                 }
                 match self.replay.take() {
-                    Some(Replay::Seek(find))
-                        if self.bar.is_none()
-                            && self.naming.is_none()
-                            && self.seek.is_none()
-                            && !self.has_git_overlay()
-                            && self.help.is_none()
-                            && self.prompt.is_none() =>
-                    {
-                        self.start_seek(find)
-                    }
+                    Some(Replay::Seek(find)) if !self.modal_open() && self.prompt.is_none() => self.start_seek(find),
                     Some(Replay::Seek(_)) => {}
                     // A press whose release came during the open starts no drag.
                     #[cfg(feature = "extras")]

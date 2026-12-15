@@ -33,7 +33,8 @@ pub enum Content {
     Image(ImageInfo),
     /// One line that tells why the file does not show.
     Note(String),
-    /// The one line of a confirmed `video` or `audio` file (its kind), which `Enter` opens with `xdg-open` or in mpv.
+    /// The one line of a confirmed `video`, `audio`, `document` or `archive` file (its kind), which `Enter` opens with
+    /// `xdg-open`.
     Media(&'static str, String),
 }
 
@@ -52,11 +53,27 @@ pub fn ext_in(ext: &str, choices: &[&str]) -> bool {
     choices.iter().any(|choice| ext.eq_ignore_ascii_case(choice))
 }
 
+/// The extensions of the files that Enter can open externally: the raster images first, then each video, audio,
+/// document and archive extension of `media_header`.
+#[cfg(feature = "desktop")]
+pub const EXTERNAL: [&str; 53] = [
+    "png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "avif", "bmp", "tif", "tiff", "ico", "heic", "heif", "jxl",
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "flv", "ogv", "mp3", "wav", "flac", "ogg", "opus", "m4a",
+    "aac", "pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "rtf", "zip", "7z", "rar", "gz", "tgz", "xz",
+    "txz", "zst", "tzst", "bz2", "tbz2", "tar",
+];
+
 /// True when `path` has a recognized raster image filename extension (case-insensitive).
 #[cfg(feature = "desktop")]
 pub fn is_image_ext(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
-    ext_in(ext, &["png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "avif"])
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext_in(ext, crate::text::slice_to(&EXTERNAL, 15)))
+}
+
+/// True when `path` has the extension of an image, video, audio, document or archive file, which Enter can open
+/// externally once its preview confirms the header (case-insensitive).
+#[cfg(feature = "desktop")]
+pub fn external_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext_in(ext, &EXTERNAL))
 }
 
 #[cfg(not(feature = "desktop"))]
@@ -64,7 +81,8 @@ pub fn is_image_ext(_path: &Path) -> bool {
     false
 }
 
-/// For an upper-case `ext` of a video or audio file: its kind, and true when `bytes` start with its header.
+/// For an upper-case `ext` of a video, audio, document or archive file: its kind, and true when `bytes` start with its
+/// header.
 #[cfg(feature = "desktop")]
 fn media_header(ext: &str, bytes: &[u8]) -> Option<(&'static str, bool)> {
     let at = |r: std::ops::Range<usize>| bytes.get(r).unwrap_or_default();
@@ -74,12 +92,25 @@ fn media_header(ext: &str, bytes: &[u8]) -> Option<(&'static str, bool)> {
         "MKV" | "WEBM" => ("video", at(0..4) == b"\x1A\x45\xDF\xA3"),
         "AVI" => ("video", at(0..4) == b"RIFF" && at(8..12) == b"AVI "),
         "MPG" | "MPEG" => ("video", matches!(at(0..4), b"\0\0\x01\xBA" | b"\0\0\x01\xB3")),
+        "FLV" => ("video", bytes.starts_with(b"FLV")),
+        "OGV" => ("video", bytes.starts_with(b"OggS")),
         "MP3" => ("audio", at(0..3) == b"ID3" || matches!(bytes, [0xFF, b, ..] if b & 0xE0 == 0xE0)),
         "WAV" => ("audio", at(0..4) == b"RIFF" && at(8..12) == b"WAVE"),
         "FLAC" => ("audio", at(0..4) == b"fLaC"),
         "OGG" | "OPUS" => ("audio", at(0..4) == b"OggS"),
         "M4A" => ("audio", at(4..8) == b"ftyp"),
         "AAC" => ("audio", matches!(bytes, [0xFF, b, ..] if b & 0xF6 == 0xF0)),
+        "PDF" => ("document", bytes.starts_with(b"%PDF-")),
+        "DOCX" | "XLSX" | "PPTX" | "ODT" | "ODS" | "ODP" | "EPUB" => ("document", bytes.starts_with(b"PK\x03\x04")),
+        "RTF" => ("document", bytes.starts_with(b"{\\rtf")),
+        "ZIP" => ("archive", bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")),
+        "7Z" => ("archive", bytes.starts_with(b"7z\xBC\xAF\x27\x1C")),
+        "RAR" => ("archive", bytes.starts_with(b"Rar!\x1A\x07")),
+        "GZ" | "TGZ" => ("archive", bytes.starts_with(b"\x1F\x8B")),
+        "XZ" | "TXZ" => ("archive", bytes.starts_with(b"\xFD7zXZ\0")),
+        "ZST" | "TZST" => ("archive", bytes.starts_with(b"\x28\xB5\x2F\xFD")),
+        "BZ2" | "TBZ2" => ("archive", bytes.starts_with(b"BZh")),
+        "TAR" => ("archive", at(257..262) == b"ustar"),
         _ => return None,
     })
 }
@@ -109,7 +140,22 @@ pub fn parse_image(bytes: &[u8], size: u64) -> Option<ImageInfo> {
     if let Some(format) = ftyp_image_format(bytes) {
         return Some(ImageInfo { format, dims: None, size });
     }
-    None
+    if bytes.starts_with(b"BM") && bytes.len() >= 26 {
+        let le = |i: usize| i32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        let (w, h) = (le(18).unsigned_abs(), le(22).unsigned_abs());
+        let dims = (le(14) as u32 >= 40 && w > 0 && h > 0).then_some((w, h));
+        return Some(ImageInfo { format: "BMP", dims, size });
+    }
+    let format = if bytes.starts_with(b"II\x2A\0") || bytes.starts_with(b"MM\0\x2A") {
+        "TIFF"
+    } else if bytes.starts_with(b"\0\0\x01\0") && bytes.len() >= 6 && u16::from_le_bytes([bytes[4], bytes[5]]) > 0 {
+        "ICO"
+    } else if bytes.starts_with(b"\xFF\x0A") || bytes.starts_with(b"\0\0\0\x0CJXL \r\n\x87\n") {
+        "JXL"
+    } else {
+        return None;
+    };
+    Some(ImageInfo { format, dims: None, size })
 }
 
 #[cfg(feature = "desktop")]
@@ -188,18 +234,18 @@ fn ftyp_image_format(bytes: &[u8]) -> Option<&'static str> {
         return None;
     }
     let end = box_size.min(bytes.len()).min(256);
-    let is_avif = |brand: &[u8]| matches!(brand, b"avif" | b"avis");
-    if is_avif(&bytes[8..12]) {
-        return Some("AVIF");
-    }
-    let mut pos = 16usize;
-    while pos + 4 <= end {
-        if is_avif(&bytes[pos..pos + 4]) {
-            return Some("AVIF");
+    // AVIF wins over HEIC, and HEIC over the generic HEIF brands, in the major or any compatible brand.
+    let rank = |brand: &[u8; 4]| -> usize {
+        match brand {
+            b"avif" | b"avis" => 3,
+            b"heic" | b"heix" | b"hevc" | b"hevx" => 2,
+            b"mif1" | b"msf1" => 1,
+            _ => 0,
         }
-        pos += 4;
-    }
-    None
+    };
+    let compatible = bytes.get(16..end).unwrap_or_default().as_chunks().0;
+    let best = bytes[8..12].as_chunks().0.iter().chain(compatible).map(rank).max()?;
+    ["HEIF", "HEIC", "AVIF"].get(best.checked_sub(1)?).copied()
 }
 
 #[cfg(not(feature = "desktop"))]
@@ -316,8 +362,7 @@ fn read_raw_at(
     let partial = want < size || bytes.len() as u64 != size;
     bytes.truncate(want as usize);
     if allow_large_image && let Some((kind, true)) = media_header(&ext, &bytes) {
-        let keys = if kind == "audio" { "Enter: mpv, Alt-O: external" } else { "Enter or Alt-O: external" };
-        return ReadRaw::Media(kind, format!("{ext} {kind}, {} · {keys}", human(size)));
+        return ReadRaw::Media(kind, format!("{ext} {kind}, {} · Enter or Alt-O: external", human(size)));
     }
     if large {
         return match parse_image(&bytes, size).filter(|_| is_image_ext(logical_path)) {

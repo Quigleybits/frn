@@ -710,7 +710,7 @@ impl FileCtx<'_> {
             let native = (display.as_bytes() != self.rel_bytes).then(|| PathBuf::from(rel));
             Arc::new(HitPath { display, native })
         });
-        let col = (self.line_char_off + utf8_chars(&raw[..m])).min(u32::MAX as usize) as u32;
+        let col = (self.line_char_off + utf8_chars(crate::text::slice_to(raw, m))).min(u32::MAX as usize) as u32;
         let (snippet, match_start, match_len) = make_snippet(raw, m, self.needle.len(), self.line_char_off > 0);
         self.line_matched = true;
         sink.push(Hit { path: Arc::clone(path), line: self.line_no, col, snippet, match_start, match_len })

@@ -175,11 +175,13 @@ fn chord(ev: &KeyEvent) -> Option<u16> {
 /// A user chord or a built-in key that is off: (chord, action, the built-in key that a user chord stands for).
 type Bind = (u16, u8, u16);
 
+/// The actions of every view, and those of the editor and the text fields.
+const GLOBAL: u64 = (1 << TREE) - 1;
+const EDITOR: u64 = !((1 << EDIT) - 1);
+
 /// Only translate actions the active view handles. An overlay owns its plain navigation and editing keys.
 fn scope(app: &App, field: bool, ev: KeyEvent) -> u64 {
     const COMMON: u64 = bits(&[Quit, Help]);
-    const GLOBAL: u64 = (1 << TREE) - 1;
-    const EDITOR: u64 = !((1 << EDIT) - 1);
     if app.prompt.is_some() {
         return 0;
     }
@@ -223,6 +225,9 @@ pub struct KeyMap {
     over: u64,
     /// The first problem with the file, for the status row of the first frame.
     pub warn: Option<String>,
+    /// With rules, the help hints of the editor and of the tree and the start row with no file, made once so a frame
+    /// makes none. Each names only keys that work there.
+    hints: Option<[String; 3]>,
 }
 
 const NOT_READ: &str = "cannot be read";
@@ -283,7 +288,36 @@ impl KeyMap {
                 map.binds.push((pack(k, m), a as u8, 0));
             }
         }
+        map.hints = Some([map.row(GLOBAL | EDITOR, false), map.row(!EDITOR, false), map.row(!EDITOR, true)]);
         map
+    }
+
+    /// The help hint (`Keys: F1`) of the scope `active`, or with `bare` its start row with no file. Each names the
+    /// first key of help and of save that works there: the first key of the rule of the action, as a rule's keys
+    /// belong to it alone, else the first of its built-in keys that no rule of the scope took.
+    #[inline(never)]
+    fn row(&self, active: u64, bare: bool) -> String {
+        let mut s = Vec::new();
+        for a in [Help, Save].into_iter().take(1 + usize::from(bare)) {
+            let (keys, what): (&[u16], &str) = match a {
+                Help => (&[pack(f(1), 0), pack(b'h', M)], " keys · "),
+                _ => (&[pack(b's', C)], " save · "),
+            };
+            let a = a as u8;
+            let c = if self.over >> a & 1 != 0 {
+                self.binds.iter().find(|b| b.1 == a && b.2 != 0).map_or(NONE, |b| b.0)
+            } else {
+                let free = |&c: &u16| !self.binds.iter().any(|&(b, o, _)| b == c && active >> o & 1 != 0);
+                keys.iter().copied().find(free).unwrap_or(NONE)
+            };
+            if c != NONE {
+                s.extend_from_slice(if bare { b"" } else { b"Keys: " });
+                show(c, &mut s);
+                s.extend_from_slice(if bare { what.as_bytes() } else { b"" });
+            }
+        }
+        s.extend_from_slice(if bare { b"Ctrl-Q quit" } else { b"" });
+        String::from_utf8(s).unwrap_or_default()
     }
 
     /// Takes one rule, or returns why not. A chord that an earlier rule had in an overlapping scope moves to this
@@ -403,14 +437,13 @@ impl KeyMap {
         String::from_utf8(s).unwrap_or_default()
     }
 
-    /// The first key of F1 help as F1 shows it: F1, else the first key of a `help` rule. None after `help = none`.
-    #[inline(never)]
-    pub(crate) fn help_key(&self) -> Option<String> {
-        // Only a help rule gives help a row with a target, and its first row is its first live key or `none`.
-        let c = self.binds.iter().find(|b| b.1 == Help as u8 && b.2 != 0).map_or(pack(f(1), 0), |b| b.0);
-        let mut s = Vec::new();
-        (c != NONE).then(|| show(c, &mut s))?;
-        String::from_utf8(s).ok()
+    /// The help hint of the bottom row in the editor (0) or the tree (1), such as `Keys: F1`, or the start row with
+    /// no file (2). A hint is empty when no help key works there.
+    pub(crate) fn hint(&self, i: usize) -> &str {
+        match &self.hints {
+            Some(h) => h.get(i).map_or("", String::as_str),
+            None => ["Keys: F1", "Keys: F1", "F1 keys · Ctrl-S save · Ctrl-Q quit"].get(i).copied().unwrap_or(""),
+        }
     }
 }
 

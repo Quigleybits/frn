@@ -560,11 +560,19 @@ impl Rows {
 
 /// An item: its device, its inode number, and a digest of its file handle, which holds a generation on ext4, XFS,
 /// btrfs and tmpfs. `fid` is 0 when the handle call fails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct Key {
     pub dev: u64,
     pub ino: u64,
     pub fid: u64,
+}
+
+/// The derived comparison of all three fields, in one place for the many checks of an item.
+impl PartialEq for Key {
+    #[inline(never)]
+    fn eq(&self, other: &Self) -> bool {
+        (self.dev, self.ino, self.fid) == (other.dev, other.ino, other.fid)
+    }
 }
 
 impl Key {
@@ -3861,7 +3869,8 @@ fn pick_order(a: &Row, b: &Row) -> std::cmp::Ordering {
     if odd(pa) || odd(pb) || a.file_name().is_none() || b.file_name().is_none() {
         cut = 0;
     }
-    let (pa, pb) = (Path::new(OsStr::from_bytes(&pa[cut..])), Path::new(OsStr::from_bytes(&pb[cut..])));
+    let (pa, pb) = (crate::text::slice_from(pa, cut), crate::text::slice_from(pb, cut));
+    let (pa, pb) = (Path::new(OsStr::from_bytes(pa)), Path::new(OsStr::from_bytes(pb)));
     let mut ac = pa.components().chain(a.file_name().map(Component::Normal)).peekable();
     let mut bc = pb.components().chain(b.file_name().map(Component::Normal)).peekable();
     loop {

@@ -174,7 +174,8 @@ fn keep_xattrs(from: &Path, to: &fs::File) -> bool {
             // A value that the new file has already, such as the label of its folder, needs no set.
             let got = libc::fgetxattr(fd, cname, have.as_mut_ptr().cast(), have.len());
             len >= 0
-                && (got == len && have[..got as usize] == value[..len as usize]
+                && (got == len
+                    && crate::text::slice_to(&have, got as usize) == crate::text::slice_to(&value, len as usize)
                     || libc::fsetxattr(fd, cname, value.as_ptr().cast(), len as usize, 0) == 0)
         })
     }
@@ -715,6 +716,24 @@ impl Drop for InPlace<'_> {
 }
 
 impl App {
+    /// The rows, the mark and the undo record of the file that a save replaced at `path`, or at its real path `at`,
+    /// take its new key from `keys` (old, new), so Ctrl-V still moves it and Ctrl-Z still takes back its move or
+    /// rename. The folder keys stay; a save with a note or a confirmed overwrite keeps the undo record on the old key.
+    #[inline(never)]
+    fn rekey_saved(&mut self, path: &Path, at: &Path, keys: Option<(Key, Key)>, rekey_undo: bool) {
+        self.tree.saved(path, at, keys);
+        let Some((was, now)) = keys else { return };
+        if let Some((p, Some(ids))) = &mut self.cut
+            && ids.1 == was
+            && (p == path || p == at)
+        {
+            ids.1 = now;
+        }
+        if let Some(m) = self.last_move.as_mut().filter(|m| rekey_undo && m.ids.1 == was && m.to == at) {
+            m.ids.1 = now;
+        }
+    }
+
     /// Writes the text of this time on its own thread. A second save waits for the first, and keeps the text and the
     /// file of its own key.
     pub(super) fn save(&mut self, then: Then, force: Option<(PathBuf, Disk)>) {
@@ -762,11 +781,12 @@ impl App {
         let job = move || -> Done {
             let (got, replaced_boundary) =
                 write_file_in_guarded(&path, &text, disk, force.as_ref(), &gate, Some(&link_guard));
+            let forced = force.is_some();
             drop(link_guard.0);
             #[cfg(test)]
             crate::tests::wait_if_held(&path.with_file_name(".frn-saved"));
             Box::new(move |app: &mut App| {
-                app.saved(path, text, then, open, gen_key, save_ver, got, replaced_boundary);
+                app.saved(path, text, then, open, gen_key, save_ver, got, (replaced_boundary, forced));
             })
         };
         let rx = Self::start(&key, Box::new(job));
@@ -788,7 +808,7 @@ impl App {
         (buf_id, edit_gen): (u64, u64),
         save_ver: u64,
         got: io::Result<Wrote>,
-        replaced_boundary: bool,
+        (replaced_boundary, forced): (bool, bool),
     ) {
         let same_doc_boundary =
             self.doc.as_ref().is_some_and(|d| d.path == path && d.open == open && d.boundary_ver == save_ver);
@@ -857,18 +877,11 @@ impl App {
                     } else {
                         doc.buf.saved = usize::MAX
                     }
-                    // The row at the open path and the row of the file that the save replaced.
-                    self.tree.saved(&path, &at, doc.key.zip(key));
-                    // A mark on the file that this save replaced takes its new key too, so Ctrl-V still moves it.
-                    if let (Some((was, now)), Some((p, Some(ids)))) = (doc.key.zip(key), &mut self.cut)
-                        && ids.1 == was
-                        && (*p == path || *p == at)
-                    {
-                        ids.1 = now;
-                    }
+                    let keys = doc.key.zip(key);
                     (doc.disk, doc.seen, doc.changed, doc.save_failed, doc.key) = (disk, disk.0, false, false, key);
                     // A check that started before this save does not reload after it.
                     doc.saves += 1;
+                    self.rekey_saved(&path, &at, keys, note.is_none() && !forced);
                 }
                 self.msg = Some(match &note {
                     Some((note, _)) => (note.clone(), Tone::Bad),

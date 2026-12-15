@@ -17,7 +17,7 @@
 - The stripped binary is under 1 MB (`~990 KB`) with both `rust-lld` and GNU `ld`. Both builds use stable Rust. For an ultra-minimal zero-crate, zero-libc static-PIE `no_std` companion (`< 100 KB`, `~0.3 ms` cold start), see `frn0` (`https://github.com/Quigleybits/frn0`).
 - Third-party crates: 2 (`libc`, `unicode-segmentation`).
 - First frame in `1.4 ms` on an 18-file folder. At `100,000` rows, `~0.11 ms` navigation and `19.6 MiB` (`20,052 KiB`) RSS. `0` idle wakeups/sec when unfocused with follow mode off.
-- Security: `/usr/bin/git` runs inside user/mount/network/IPC namespaces + Landlock (ABI 3 read / ABI 9 write). Folder containment uses `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`). Saving through an out-of-tree symlink requires explicit confirmation. Saves normally use atomic `renameat2`. Delete moves items to freedesktop Trash. The UI sanitizes terminal ANSI/bidi and taints input immediately after bracketed paste.
+- Security: git queries (`status`, `diff`, `log`, `stage`, `commit`) run `/usr/bin/git` inside user/mount/network/IPC namespaces + Landlock (ABI 3 read / ABI 9 write). The opt-in allowlisted `Alt-P` push network steps run outside the network namespace and Landlock, bounded by the URL allowlist and two confirmations. Folder containment uses `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`). Saving through an out-of-tree symlink requires explicit confirmation. Saves normally use atomic `renameat2`. Delete moves items to freedesktop Trash. The UI sanitizes terminal ANSI/bidi and taints input immediately after bracketed paste.
 - Requirements: Linux 5.8+ (browse/preview/edit/Trash), Linux 6.2+ (git read), Linux 7.1+ (git write), glibc 2.36+ for pre-built binaries.
 - The git UI requires unprivileged user namespaces and a non-root user, so inside restricted or root containers the git UI stays off.
 
@@ -33,7 +33,7 @@
 - `Ctrl-Shift-F` / `Alt-/` — search text across the opened folder (case-insensitive ASCII, contained via `openat2`; `Ctrl-Shift-F` works directly in Foot, Omarchy's default terminal, and in `tmux` with `extended-keys on`; use `Alt-/` in Ghostty 1.3+ Linux/GTK or legacy terminals)
 - `Ctrl-X` then `Ctrl-V` in the tree, or a mouse drag — move a file or folder inside the opened folder (never replaces an existing item)
 - `Ctrl-Z` in the tree — undo the last move or rename; `Ctrl-D` — duplicate a file in its folder as `<name> copy`
-- `Enter` on a video or image opens it with `xdg-open`; on audio, in `mpv` in a terminal
+- `Enter` on an image, video, audio file, PDF, Office/OpenDocument/EPUB/RTF document, or archive opens it with `xdg-open` (Omaview, Papers, LibreOffice, Folio on Omarchy 4.6) only when its header matches its extension; other files (including `.ts`, `.svg`, `.md`) open in the editor
 - `F1` / `Alt-H` — in-app keybindings; `Ctrl-Q` — quit
 
 ## Custom keys (~/.config/frn/keys)

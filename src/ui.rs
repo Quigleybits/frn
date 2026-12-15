@@ -575,7 +575,7 @@ const HELP_CORE_MID: &str = concat!(
 );
 #[cfg(feature = "desktop")]
 const HELP_TREE_ENTER: &str =
-    "*Enter\tedit the file, open an image or a video externally or audio in mpv, or open or close the folder\n";
+    "*Enter\tedit the file, open media, a document or an archive externally, or open or close the folder\n";
 #[cfg(not(feature = "desktop"))]
 const HELP_TREE_ENTER: &str = "*Enter\tedit the file, or open or close the folder\n";
 const HELP_CORE_EDIT: &str = concat!(
@@ -666,16 +666,18 @@ pub(crate) type HelpRow = (String, Color, String, bool);
 pub(crate) type HelpCache = Option<(usize, Theme, Vec<HelpRow>)>;
 
 /// Help and push notices wrap like editor text, including the empty row after a full one.
-fn rows_of(text: &str, room: usize) -> Vec<String> {
+#[inline(never)]
+fn rows_of(text: &str, room: usize, lead: usize) -> Vec<String> {
     let layout = crate::text::Rows::new(0, text, room);
     let starts = layout.byte_starts();
+    let pad = crate::text::str_to("    ", lead);
     let mut rows = Vec::with_capacity(starts.len());
     let mut from = 0;
     for &end in starts.iter().skip(1) {
-        rows.push(crate::text::str_span(text, from, end).to_string());
+        rows.push([pad, crate::text::str_span(text, from, end)].concat());
         from = end;
     }
-    rows.push(crate::text::str_from(text, from).to_string());
+    rows.push([pad, crate::text::str_from(text, from)].concat());
     rows
 }
 
@@ -687,19 +689,33 @@ pub fn half(theme: Theme) -> Style {
 
 fn help_lines(width: usize, keys: &crate::keymap::KeyMap) -> Vec<HelpRow> {
     let p = palette();
-    // In a pane of 31 columns or less, the key has its own row and the text goes under it.
+    // In a pane of 31 columns or less, or for a key of 20 columns or more, the key has its own row and the text goes
+    // under it.
     let narrow = width < 32;
-    let (pad, room) = if narrow { (2, width.saturating_sub(4).max(8)) } else { (20, width.saturating_sub(22).max(10)) };
+    const SPACES: &str = "                      ";
     let row = |out: &mut Vec<HelpRow>, key: &str, color: Color, what: &str| {
         let (key, bright) = key.strip_prefix('*').map_or((key, false), |key| (key, true));
-        if narrow {
-            for key in rows_of(key, width.saturating_sub(2).max(4)) {
-                out.push((format!("  {key}"), color, String::new(), bright));
+        let kw = str_width(key);
+        let stack = narrow || kw >= 20;
+        let (pad, room) = if stack {
+            let pad = 4.min(width / 2);
+            (pad, width.saturating_sub(pad).max(1))
+        } else {
+            (22, width.saturating_sub(22).max(10))
+        };
+        if stack {
+            let lead = 2.min(width / 2);
+            for left in rows_of(key, width.saturating_sub(lead).max(1), lead) {
+                out.push((left, color, String::new(), bright));
             }
         }
-        for (i, what) in rows_of(what, room).into_iter().enumerate() {
-            let key = if i == 0 && !narrow { key } else { "" };
-            out.push((format!("  {key:<pad$}"), color, what, bright));
+        for (i, what) in rows_of(what, room, 0).into_iter().enumerate() {
+            let left = if i == 0 && !stack {
+                ["  ", key, crate::text::str_to(SPACES, 20usize.saturating_sub(kw))].concat()
+            } else {
+                crate::text::str_to(SPACES, pad).to_string()
+            };
+            out.push((left, color, what, bright));
         }
     };
     // The rules of `~/.config/frn/keys` go first, so F1 shows the keys that work.
@@ -747,11 +763,11 @@ fn help_lines(width: usize, keys: &crate::keymap::KeyMap) -> Vec<HelpRow> {
             ("U", p.green, "new: untracked, or added and changed since"),
             ("S", p.purple, "staged: every change is ready to commit"),
             ("!", p.red, "merge conflict"),
+            ("closed folder", p.text, "S color if all staged, U color if all new, else M color"),
         ];
         for (letter, color, what) in git_help {
             row(&mut out, letter, color, what);
         }
-        row(&mut out, "closed folder", p.text, "S color if all staged, U color if all new, else M color");
     }
     out
 }
@@ -1106,7 +1122,7 @@ fn draw_push(buf: &mut Buffer, text: Rect, p: &Palette, b: &mut crate::push::Bar
     let mut rows = Vec::new();
     let w = usize::from(text.width);
     for l in &b.lines {
-        rows.extend(rows_of(&clean(l), w));
+        rows.extend(rows_of(&clean(l), w, 0));
     }
     (b.top, b.seen) = (b.top.min(rows.len().saturating_sub(usize::from(text.height))), true);
     for (y, s) in (text.y..text.y + text.height).zip(&rows[b.top..]) {
@@ -1616,21 +1632,23 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         }
     }
     let bare = status.is_empty();
-    if bare && ask.is_none() {
-        push_lit(&mut status, "F1 keys · Ctrl-S save · Ctrl-Q quit", p.dim);
-    }
     let mut sx = inner.x;
     for (s, style) in &status {
         sx = buf.put_str(sx, status_y, status_max, s, *style);
     }
     // A prompt takes the whole bottom row, and a long name is cut first, so its keys show.
     let Some((before, name, after, color)) = ask else {
-        // The help key goes at the right end, two cells clear of the status, and gives way to it.
-        if let Some(k) = app.keymap.help_key().filter(|_| !bare && app.help.is_none()) {
-            let label = format!("Keys: {k}");
-            let w = label.len() as u16;
-            if sx.saturating_add(2).saturating_add(w) <= status_max {
-                buf.put_str(status_max - w, status_y, status_max, &label, p.dim);
+        // Only the help and save keys that work show, and only while the tree or editor owns the keys.
+        if !app.modal_open() {
+            if bare {
+                buf.put_str(sx, status_y, status_max, app.keymap.hint(2), p.dim);
+            } else {
+                // The help key goes at the right end, two cells clear of the status, and gives way to it.
+                let label = app.keymap.hint(usize::from(app.focus == Focus::Tree));
+                let w = label.len() as u16;
+                if w > 0 && sx.saturating_add(2).saturating_add(w) <= status_max {
+                    buf.put_str(status_max - w, status_y, status_max, label, p.dim);
+                }
             }
         }
         return;
@@ -1668,7 +1686,7 @@ fn fit(text: &str, width: usize) -> String {
     if str_width(text) <= width {
         return text.to_string();
     }
-    let mut out = text[..walk_cells(text, width.saturating_sub(1), false)].to_string();
+    let mut out = crate::text::str_to(text, walk_cells(text, width.saturating_sub(1), false)).to_string();
     out.push('…');
     out
 }

@@ -287,6 +287,10 @@ impl App {
             }
             #[cfg(feature = "git")]
             _ if hunk.is_some() && self.focus == Focus::Edit && self.doc_shown() => self.jump(hunk == Some(true)),
+            // Ctrl-D and Ctrl-Z change files in the tree, so only a press of exactly Ctrl (after the user keys) acts.
+            // A repeat or another modifier, such as Ctrl-Shift-Z, does nothing there.
+            KeyCode::Char('d' | 'z')
+                if ctrl && self.focus == Focus::Tree && (key.modifiers != KeyModifiers::CONTROL || !press) => {}
             code if self.focus == Focus::Tree => self.tree_key(code, ctrl, alt_only),
             _ if self.doc_shown() => self.doc_key(key),
             _ => {}
@@ -915,7 +919,7 @@ impl App {
                 } else {
                     let mut text = String::with_capacity(1 + indent);
                     text.push('\n');
-                    text.push_str(&b.lines[start.line][..indent]);
+                    text.push_str(crate::text::str_to(&b.lines[start.line], indent));
                     b.insert(&text, Kind::Other);
                 }
             }
@@ -1074,7 +1078,7 @@ fn norm_eol(text: &str, to: char) -> std::borrow::Cow<'_, str> {
     let (mut start, mut i) = (0, 0);
     while i < b.len() {
         if b[i] == b'\r' || b[i] == b'\n' {
-            out.push_str(&text[start..i]);
+            out.push_str(crate::text::str_span(text, start, i));
             out.push(to);
             if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
                 i += 1;
@@ -1083,6 +1087,6 @@ fn norm_eol(text: &str, to: char) -> std::borrow::Cow<'_, str> {
         }
         i += 1;
     }
-    out.push_str(&text[start..]);
+    out.push_str(crate::text::str_from(text, start));
     out.into()
 }

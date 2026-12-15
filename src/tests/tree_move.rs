@@ -1107,6 +1107,101 @@ fn ctrl_z_takes_back_a_move_or_a_rename_once_and_the_open_file_and_the_selection
     assert!(root.join("z.toml").is_file() && root.join("A/a.rs").is_file());
 }
 
+/// Opens `name` from the tree, types `text` at its start, saves it with Ctrl-S and goes back to the tree.
+fn edit_and_save(app: &mut App, name: &str, text: &str) {
+    open_file(app, name);
+    type_text(app, text);
+    ctrl(app, 's');
+    assert!(until(app, |a| !a.busy() && a.doc.as_ref().is_some_and(|d| !d.buf.dirty())), "{}", msg(app));
+    app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+}
+
+#[test]
+fn a_save_by_frn_after_a_rename_or_a_move_keeps_ctrl_z() {
+    use std::os::unix::fs::MetadataExt;
+    let (root, mut app) = moving("undosaved");
+    let ino = |path: PathBuf| fs::metadata(path).unwrap().ino();
+    // F2 renames a.rs to b.rs, and a save writes a new file in place of b.rs.
+    pick(&mut app, "a.rs");
+    press(&mut app, KeyCode::F(2));
+    ctrl(&mut app, 'a');
+    type_text(&mut app, "b.rs");
+    press(&mut app, KeyCode::Enter);
+    assert!(until(&mut app, |a| !a.busy() && a.last_move.is_some()));
+    let before = ino(root.join("b.rs"));
+    edit_and_save(&mut app, "b.rs", "X");
+    assert_ne!(ino(root.join("b.rs")), before, "the save replaced the file");
+    assert_eq!(undo(&mut app), "a.rs is back in ./");
+    assert_eq!((read(root.join("a.rs")), root.join("b.rs").exists()), ("Xfn main() {}\n".into(), false));
+    // Ctrl-X and Ctrl-V move a.rs into A, and a save there replaces A/a.rs.
+    cut(&mut app, "a.rs");
+    assert_eq!(paste(&mut app, Some("A")), "a.rs moved to ./A");
+    let before = ino(root.join("A/a.rs"));
+    edit_and_save(&mut app, "a.rs", "Y");
+    assert_ne!(ino(root.join("A/a.rs")), before, "the save replaced the file");
+    assert_eq!(undo(&mut app), "a.rs is back in ./");
+    assert_eq!((read(root.join("a.rs")), root.join("A/a.rs").exists()), ("XYfn main() {}\n".into(), false));
+    assert_eq!(app.doc.as_ref().map(|d| d.path.clone()), Some(root.join("a.rs")), "the open file follows");
+    // A save of another file leaves the record of the move alone.
+    cut(&mut app, "a.rs");
+    assert_eq!(paste(&mut app, Some("A")), "a.rs moved to ./A");
+    edit_and_save(&mut app, "z.toml", "Z");
+    assert_eq!(undo(&mut app), "a.rs is back in ./");
+    assert!(root.join("a.rs").is_file() && read(root.join("z.toml")) == "Zx = 1\n");
+}
+
+#[test]
+fn a_forced_overwrite_save_never_transfers_tree_undo_to_a_replacement() {
+    use std::os::unix::fs::MetadataExt;
+    for kind in ["hardlink", "replace", "missing"] {
+        let (root, mut app) = moving(&format!("undoforce-{kind}"));
+        let (a, b, aside, other) =
+            (root.join("a.rs"), root.join("b.rs"), root.join("aside.rs"), root.join("other.txt"));
+        // Rename a.rs -> b.rs, then open & edit b.rs.
+        pick(&mut app, "a.rs");
+        press(&mut app, KeyCode::F(2));
+        ctrl(&mut app, 'a');
+        type_text(&mut app, "b.rs");
+        press(&mut app, KeyCode::Enter);
+        assert!(until(&mut app, |a| !a.busy() && a.last_move.is_some()), "{kind}");
+        open_file(&mut app, "b.rs");
+        type_text(&mut app, "X");
+        // Externally move b.rs aside and place a replacement (or leave it missing).
+        fs::rename(&b, &aside).unwrap();
+        let other_ino = match kind {
+            "hardlink" => {
+                fs::write(&other, "other\n").unwrap();
+                fs::hard_link(&other, &b).unwrap();
+                Some(fs::metadata(&other).unwrap().ino())
+            }
+            "replace" => {
+                fs::write(&b, "unrelated\n").unwrap();
+                None
+            }
+            _ => None,
+        };
+        // Ctrl-S prompts Overwrite; confirming S saves over b.rs without rekeying last_move.
+        ctrl(&mut app, 's');
+        assert!(until(&mut app, |a| !a.busy()), "{kind}");
+        assert!(matches!(app.prompt, Some(Prompt::Overwrite(..))), "{kind}: {:?}", app.prompt);
+        confirm_prompt(&mut app, KeyCode::Char('s'));
+        assert!(
+            until(&mut app, |a| !a.busy() && a.doc.as_ref().is_some_and(|d| !d.buf.dirty())),
+            "{kind}: {}",
+            msg(&app)
+        );
+        assert_eq!(read(b.clone()), "Xfn main() {}\n", "{kind}");
+        // Tree Ctrl-Z must refuse and must not move the replacement to a.rs.
+        app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        let note = undo(&mut app);
+        assert!(!a.exists() && b.is_file() && aside.is_file(), "{kind}: {note:?}");
+        assert_eq!(read(aside), "fn main() {}\n", "{kind}");
+        if let Some(ino) = other_ino {
+            assert_eq!(fs::metadata(&b).unwrap().ino(), ino, "{kind}");
+        }
+    }
+}
+
 #[cfg(feature = "extras")]
 #[test]
 fn ctrl_z_takes_back_a_drag() {

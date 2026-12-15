@@ -252,7 +252,7 @@ pub fn job(s: &Source, bind: &[OsString], link: &Link) -> Got {
     let trust = direct && !multiple && valid && (!s.starts_with("ssh://") || usable(&ssh));
     let file = file.display();
     need_s(trust, || format!("frn pushes to {s} only with frn.directPushUrl, a trusted helper and SSH, in {file}"))?;
-    let (t, spec) = (format!("refs/remotes/{r}/{}", &d[11..]), format!("remote.{r}.fetch"));
+    let (t, spec) = (format!("refs/remotes/{r}/{}", crate::text::str_from(d, 11)), format!("remote.{r}.fetch"));
     let fetch = || g.read(top, "config --get-all", &[&spec]);
     let tracked = || g.read(top, "for-each-ref --format=%(objectname)%20%(symref)", &[&t]);
     let snap = || (ids(), urls(top, &r, get), urls(top, &r, put), fetch(), tracked());
@@ -408,7 +408,7 @@ fn pairs(list: &[u8]) -> Vec<(&[u8], &[u8])> {
     for e in crate::git::nul_fields(list) {
         let nl = e.iter().position(|&c| c == b'\n').unwrap_or(e.len());
         if nl > 0 {
-            out.push((&e[..nl], e.get(nl + 1..).unwrap_or(&[])));
+            out.push((crate::text::slice_to(e, nl), e.get(nl + 1..).unwrap_or(&[])));
         }
     }
     out

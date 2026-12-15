@@ -1459,7 +1459,12 @@ pub fn peek_rows(got: Result<Option<Output>, String>, list: bool) -> Option<Gut>
         let mut items = nul_fields(o);
         while let Some(id) = items.next() {
             let Some((oid, subject)) = hex(id).zip(items.next()) else { return Some(malformed()) };
-            rows.push((' ', None, None, format!("{} {}", &oid[..7], String::from_utf8_lossy(subject))));
+            rows.push((
+                ' ',
+                None,
+                None,
+                format!("{} {}", crate::text::str_to(&oid, 7), String::from_utf8_lossy(subject)),
+            ));
             oids.push(oid);
         }
     }

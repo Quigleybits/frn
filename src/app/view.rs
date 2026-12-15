@@ -22,6 +22,7 @@ impl View {
         Self { content, syntax, path, scroll, row: 0, wraps: Wraps::default(), stamp, job: None }
     }
 
+    #[inline(never)]
     pub(super) fn loading(path: PathBuf, scroll: usize, job: Option<OneRx<Loaded>>) -> Self {
         let (content, syntax) = (Content::Note("loading".into()), Syntax::new(&path));
         Self { content, syntax, path, scroll, row: 0, wraps: Wraps::default(), stamp: (None, None, 0), job }
@@ -62,7 +63,13 @@ impl View {
             return false;
         }
         self.job = None;
-        let Ok(Some((stamp, content))) = got else { return false };
+        let Ok(Some((stamp, content))) = got else {
+            if got.is_err() {
+                *self = View::loading(std::mem::take(&mut self.path), self.scroll, None);
+                return true;
+            }
+            return false;
+        };
         self.scroll = self.scroll.min(content.line_count() - 1);
         (self.stamp, self.content, self.row, self.wraps) = (stamp, content, 0, Wraps::default());
         self.syntax = Syntax::new(&self.path);
@@ -127,19 +134,33 @@ impl App {
         self.preview_pending
     }
 
-    /// Waits briefly for an off-screen pending preview to finish before actions that inspect preview content (Enter/F8).
-    pub(super) fn settle_pending_view(&mut self) {
-        self.flush_preview();
-        let Some(pending) = self.pending_view.take() else { return };
-        match pending.rx.recv_timeout(slow::WAIT) {
-            Ok(Some((stamp, content))) => {
-                self.view = Some(View::from_loaded(pending.path, 0, stamp, content));
-            }
-            Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
-            Err(RecvTimeoutError::Timeout) => {
-                self.view = Some(View::loading(pending.path, 0, Some(pending.rx)));
-            }
+    /// For a test: whether a preview read waits off screen, and whether the shown view waits for its read.
+    #[cfg(all(test, feature = "desktop"))]
+    pub fn preview_reads(&self) -> (bool, bool) {
+        (self.pending_view.is_some(), self.view.as_ref().is_some_and(|v| v.job.is_some()))
+    }
+
+    /// Waits briefly for the read of the preview before actions that inspect preview content (Enter/F8): an off-screen
+    /// pending read or the read of the shown view, in one shared `slow::WAIT`. Gives true while it still loads, and
+    /// then starts the read again if none runs, so a later Enter finds it.
+    #[cfg(any(feature = "desktop", feature = "extras"))]
+    pub(super) fn settle_pending_view(&mut self) -> bool {
+        if std::mem::take(&mut self.preview_pending) {
+            self.preview_in(Duration::ZERO);
         }
+        if let Some(pending) = self.pending_view.take() {
+            self.view = Some(View::loading(pending.path, 0, Some(pending.rx)));
+        }
+        let Some(view) = self.view.as_mut() else { return false };
+        view.take(slow::WAIT);
+        if view.job.is_some() || self.again.0.as_ref() == Some(&view.path) {
+            return true;
+        }
+        let loading = matches!(&view.content, Content::Note(n) if n == "loading");
+        if loading {
+            view.load(self.root_pin.clone(), None);
+        }
+        loading
     }
 
     /// True when the current window title should be synced via OSC 0 immediately rather than waiting for scroll settle.
@@ -166,6 +187,7 @@ impl App {
         self.preview_in(wait);
     }
 
+    #[inline(never)]
     pub(super) fn preview_in(&mut self, wait: Duration) {
         self.preview_pending = false;
         if self.tree.root_selected || (!self.tree.filter.is_empty() && self.tree.rows.is_empty()) {

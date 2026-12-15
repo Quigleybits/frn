@@ -2,7 +2,7 @@
 
 *`frn` stands for **file right now**. The branching frond in the logo echoes the file tree.*
 
-`frn` is a sub-megabyte Linux terminal file manager, TUI file browser, previewer, editor, and sandboxed git UI (under 1 MB stripped), built with stable Rust and 2 crates (`libc`, `unicode-segmentation`). It is designed for untrusted directories and repositories: git runs inside Linux namespaces + Landlock, and file writes stay contained inside the opened folder.
+`frn` is a sub-megabyte Linux terminal file manager, TUI file browser, previewer, editor, and sandboxed git UI (under 1 MB stripped), built with stable Rust and 2 crates (`libc`, `unicode-segmentation`). It is designed for untrusted directories and repositories: git queries (`status`, `diff`, `log`, `stage`, `commit`) run inside Linux namespaces + Landlock, and file writes stay contained inside the opened folder.
 
 <p align="center">
   <img src="docs/assets/screenshot.png" alt="frn browsing src/ and previewing Cargo.toml" width="640">
@@ -47,7 +47,7 @@ Kernel notes: `frn0` needs Linux `5.19+` (Landlock ABI 2) to save, create, renam
 **Pre-built Linux binary (GitHub Releases):**
 
 ```sh
-ver=0.1.5
+ver=0.1.6
 base="https://github.com/Quigleybits/frn/releases/download/v$ver"
 tgz="frn-v$ver-x86_64-linux-gnu.tar.gz"
 curl -fsSLO "$base/$tgz"
@@ -89,7 +89,7 @@ Press `F1` (or `Alt-H`) anywhere for the key overlay, and `Ctrl-Q` to quit.
 
 - **Project-wide text search:** `Ctrl-Shift-F` works directly in Foot, Omarchy's default terminal, and in `tmux` with `extended-keys on` (as in Omarchy's `tmux` config), because `frn` asks for xterm `modifyOtherKeys`. Use `Alt-/` in other `tmux` setups, Ghostty 1.3+ Linux/GTK, and legacy terminals, which take `Ctrl-Shift-F` for their own search or collapse it to `Ctrl-F` (`Alt-/` needs a terminal that sends Alt as an Escape prefix or Kitty CSI u, such as Xterm with `metaSendsEscape`). Search streams case-insensitive ASCII matches across the opened folder off-thread with a single reusable `64 KB` buffer, strict root-relative `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`) + `O_PATH`/`S_ISREG` containment, binary/`.git`/`>16 MB` skipping, sanitized previews, instant `Esc` cancellation, and strict contained `Enter` jump to `file:line`.
 - **Tree moves:** one folder per row. Use `Ctrl-X` then `Ctrl-V` or drag and drop to move items within the opened folder. Each move uses atomic `renameat2(RENAME_NOREPLACE)` and leaves any existing destination item in place. `Ctrl-Z` in the tree takes back the last move or rename the same way, and `Ctrl-D` duplicates a file in its folder as `<name> copy`.
-- **Live preview & raster headers:** reads at most `64 KB` as you move; displays format and size for `PNG`, `JPEG`, `GIF`, `WebP`, and `AVIF`, plus pixel dimensions for `PNG`, `JPEG`, `GIF`, and `WebP`, with zero image crates. `Enter` opens videos and images with `xdg-open` (Omaview on Omarchy) and audio in `mpv` in a terminal; when the terminal launcher is not installed, `xdg-open` opens the file instead. `Alt-O` always uses `xdg-open`.
+- **Live preview & file headers:** reads at most `64 KB` as you move; displays format and size for `PNG`, `JPEG`, `GIF`, `WebP`, `AVIF`, `HEIC`/`HEIF`, `BMP`, `TIFF`, `ICO`, and `JPEG XL`, plus pixel dimensions for `PNG`, `JPEG`, `GIF`, `WebP`, and `BMP`, with zero image crates. `Enter` opens images, videos, audio, PDFs, Office/OpenDocument/EPUB/RTF documents, and archives with `xdg-open` (Omaview, Papers, LibreOffice, or Folio on Omarchy 4.6) only when both the extension and the file header match; other files open in the editor. `Alt-O` always uses `xdg-open`.
 - **Editor, syntax & reload:** UTF-8 files up to `16 MB` / `1,048,576` lines, exact line-ending/final-newline preservation, auto-indent, word/grapheme wrap, built-in syntax coloring (Rust, Python, Markdown, JSON, TOML, shell; plain text above `64 KB/line`), lasting red `not saved` indicator, `D` disk reload or `<name>.frn-conflict-<n>` on save conflict, and `inotify` live reload including unfocused `F8` follow.
 - **Git UI:** off-thread marks (`M`/`S`/`U`/`!`/`↑`) rolled up onto closed folders, `Alt-G` changed-only view, `Alt-D` inline diff + hunk/file staging, `Alt-L` commit log (`1,000` commits), `Alt-C` commit one file, one folder, or the whole root, `F6` hunk jumps, and opt-in allowlisted `Alt-P` push via `~/.config/frn/push.gitconfig`. Hunk staging and commits deliberately fail closed on active commit hooks, `commit.gpgSign`, linked worktrees, the reftable backend, sparse checkouts, a split index, `core.ignoreCase`, clean/smudge filters (such as LFS), a detached `HEAD`, or unresolved conflicts ([security model](docs/security.md)).
 - **Terminal & mouse:** native `libc` raw mode, DEC 2026 sync output, OSC 0 window titles, OSC 7 cwd, Wayland `wl-copy`/`wl-paste` + OSC 52 fallback; click/double-click tree, drag/double-click auto-copy in editor, wheel scroll, draggable divider, and clickable path row.
@@ -137,8 +137,8 @@ Flea (`flea --tui`, in `omarchy-pkgs`) is the closest Omarchy tool to `frn`. The
 
 See [the security model](docs/security.md) for details.
 
-- **Sandboxed git:** runs only `/usr/bin/git` inside Linux user, mount, network, and IPC namespaces with a detached session hiding `/dev/pts`, read-only `noexec`/`nosuid` mounts for read queries, `protocol.allow=never`, `PR_SET_NO_NEW_PRIVS`, Landlock (`ABI 3` read / `ABI 9` write), `core.fsmonitor` and repo filters disabled, and never as root.
-- **Hardened launcher ([src/spawn.rs](src/spawn.rs)):** replaces all production `std::process::Command` calls with async-signal-safe `fork`/`execve`, parent-side `PATH` lookup (skipping empty entries against CWD hijacking), and `CLOSE_RANGE_CLOEXEC >= 3` (with a `/proc/self/fd` fallback) so ambient descriptors never leak into child helpers.
+- **Sandboxed git:** git queries (`status`/`diff`/`log`/`stage`/`commit`) run only `/usr/bin/git` inside Linux user, mount, network, and IPC namespaces with a detached session hiding `/dev/pts`, read-only `noexec`/`nosuid` mounts for read queries, `protocol.allow=never`, `PR_SET_NO_NEW_PRIVS`, Landlock (`ABI 3` read / `ABI 9` write), `core.fsmonitor` and repo filters disabled, and never as root.
+- **Hardened launcher ([src/spawn.rs](src/spawn.rs)):** replaces all production `std::process::Command` calls with async-signal-safe `fork`/`execve`, parent-side `PATH` lookup (skipping empty and relative entries against CWD hijacking), and `CLOSE_RANGE_CLOEXEC >= 3` (with a `/proc/self/fd` fallback) so ambient descriptors never leak into child helpers.
 - **Folder containment & safe writes:** pins the opened folder by descriptor (`openat2` with `RESOLVE_BENEATH` and `RESOLVE_NO_SYMLINKS`) and checks containment for previews, opens, saves, and external launches. Saving through an out-of-tree symlink requires explicit confirmation. Saves normally use atomic `renameat2`, preserving permissions and metadata. Delete moves files to freedesktop Trash (`RENAME_NOREPLACE`, `0700`/`0600` metadata).
 - **Terminal & input defense:** strips C0/C1 controls, bidi overrides, and invisible characters before drawing, enforces a 60 ms bracketed-paste taint window against forged key/mouse input, and caps OSC 52 clipboard payloads at `75 KB`.
 

@@ -254,18 +254,12 @@ fn external_openers_hardening_and_reaper() {
     assert!(until(&mut app, |a| !a.busy()));
     assert_eq!(opened_count(&canon_a), ok_before + 1, "in-tree symlink launches verified canonical target");
 
-    // Enter on audio passes hardened mpv flags; Enter on video uses xdg-open, as an image does.
+    // Enter on audio and on video uses xdg-open, as an image does (Omaview on Omarchy 4.6).
     pick(&mut app, "song.mp3");
     assert!(until(&mut app, |a| !a.busy()));
     press(&mut app, KeyCode::Enter);
     assert!(until(&mut app, |a| !a.busy()));
-    assert_eq!(
-        last_opened(&root.join("song.mp3")),
-        Some((
-            "omarchy-launch-tui",
-            &["mpv", "--no-video", "--no-config", "--sub-auto=no", "--audio-file-auto=no", "--"][..]
-        ))
-    );
+    assert_eq!(last_opened(&root.join("song.mp3")), Some(("xdg-open", &[][..])));
     pick(&mut app, "clip.mp4");
     assert!(until(&mut app, |a| !a.busy()));
     press(&mut app, KeyCode::Enter);
@@ -960,65 +954,6 @@ fn path_lookup_keeps_permission_denied_for_a_program_that_cannot_run() {
     assert_eq!(found(&[dangling, through, plain, good]), Ok(true), "a later program that can run wins");
     assert_eq!(found(&[empty, gone, &plain.join("omarchy-launch-tui")]), Ok(false), "control: no folder has it");
     fs::set_permissions(closed, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::remove_dir_all(&root).unwrap();
-}
-
-#[cfg(feature = "desktop")]
-#[test]
-fn xdg_open_runs_only_when_the_launcher_is_not_installed() {
-    use crate::spawn::{Command, Stdio};
-    use std::os::unix::fs::symlink;
-    let root = private_dir("opener-fallback");
-    let dirs = ["none", "xdg", "good", "broken", "plain", "dangling"].map(|name| root.join(name));
-    let [none, xdg, good, broken, plain, dangling] = &dirs;
-    for dir in &dirs {
-        fs::create_dir(dir).unwrap();
-    }
-    // A shell with no arguments and an empty stdin ends at once with status 0.
-    symlink("/bin/sh", xdg.join("xdg-open")).unwrap();
-    symlink("/bin/sh", good.join("omarchy-launch-tui")).unwrap();
-    symlink(root.join("gone"), dangling.join("omarchy-launch-tui")).unwrap();
-    for (dir, text, mode) in [(broken, "#!/nonexistent-frn-interp\n", 0o755), (plain, "#!/bin/sh\n", 0o644)] {
-        write_exec(&dir.join("omarchy-launch-tui"), text, mode);
-    }
-    // The program that ran or the errno, and each program that frn tried.
-    let open_with = |opener, dirs: &[&PathBuf]| {
-        let tried = std::cell::RefCell::new(Vec::new());
-        let got = app::spawn_opener((opener, &[]), &|(program, args)| {
-            tried.borrow_mut().push(program);
-            let mut cmd = Command::new(program);
-            crate::clip::strip_ld_env_from(&mut cmd, [("PATH".into(), std::env::join_paths(dirs).unwrap())]);
-            cmd.args(args).stdin(Stdio::null());
-            Ok(cmd)
-        });
-        let got = got.map(|(mut child, ran)| {
-            assert!(child.wait().unwrap().success());
-            ran
-        });
-        (got.map_err(|e| e.raw_os_error()), tried.into_inner())
-    };
-    let open = |dirs: &[&PathBuf]| open_with("omarchy-launch-tui", dirs);
-    assert_eq!(open(&[good, xdg]), (Ok("omarchy-launch-tui"), vec!["omarchy-launch-tui"]));
-    assert_eq!(open(&[none, xdg]), (Ok("xdg-open"), vec!["omarchy-launch-tui", "xdg-open"]), "not installed");
-    assert_eq!(
-        open(&[broken, xdg]),
-        (Err(Some(libc::ENOENT)), vec!["omarchy-launch-tui"]),
-        "its interpreter is missing"
-    );
-    assert_eq!(open(&[plain, xdg]), (Err(Some(libc::EACCES)), vec!["omarchy-launch-tui"]), "not executable");
-    assert_eq!(open(&[dangling, xdg]), (Err(Some(libc::ENOENT)), vec!["omarchy-launch-tui"]), "a dangling symlink");
-    assert_eq!(
-        open(&[dangling, good, xdg]),
-        (Ok("omarchy-launch-tui"), vec!["omarchy-launch-tui"]),
-        "a later folder has it"
-    );
-    assert_eq!(
-        open(&[none]),
-        (Err(Some(libc::ENOENT)), vec!["omarchy-launch-tui", "xdg-open"]),
-        "neither is installed"
-    );
-    assert_eq!(open_with("xdg-open", &[xdg]), (Ok("xdg-open"), vec!["xdg-open"]));
-    assert_eq!(open_with("xdg-open", &[none]), (Err(Some(libc::ENOENT)), vec!["xdg-open"]), "no second try");
     fs::remove_dir_all(&root).unwrap();
 }
 

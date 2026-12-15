@@ -15,7 +15,7 @@ pub fn shown(path: &Path) -> String {
 pub fn split_place(text: &str) -> Option<(&str, Pos)> {
     let (rest, _) = text.rsplit_once(':')?;
     let path = rest.rsplit_once(':').filter(|(_, line)| place(line).is_some()).map_or(rest, |(path, _)| path);
-    (!path.is_empty()).then_some((path, place(&text[path.len() + 1..])?))
+    (!path.is_empty()).then_some((path, place(crate::text::str_from(text, path.len() + 1))?))
 }
 
 /// The path that `text` names. `~` is the home folder, and a relative path starts at `root`. Quotes around a pasted
@@ -76,7 +76,7 @@ pub(crate) fn strip_prefix_ci<'a>(name: &'a str, partial: &str) -> Option<&'a st
             peek_p = next_folded(&mut p_chars, &mut p_cur);
         }
         if peek_p.is_none() {
-            return Some(&name[at + c.len_utf8()..]);
+            return Some(crate::text::str_from(name, at + c.len_utf8()));
         }
     }
     None

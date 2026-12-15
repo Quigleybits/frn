@@ -188,7 +188,7 @@ pub fn job(
         if !conflict {
             for (i, &b) in p.iter().enumerate() {
                 if b == b'/' {
-                    let a = &p[..i];
+                    let a = crate::text::slice_to(p, i);
                     if all.contains_key(a) && within(a) != within(p) {
                         conflict = true;
                         break;

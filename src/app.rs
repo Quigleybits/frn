@@ -774,6 +774,17 @@ impl App {
         false
     }
 
+    /// True while a text field or full-pane overlay owns keyboard input (matches `keymap::scope` non-tree/editor views).
+    #[inline(never)]
+    pub(crate) fn modal_open(&self) -> bool {
+        self.help.is_some()
+            || self.bar.is_some()
+            || self.naming.is_some()
+            || self.seek.is_some()
+            || self.psearch.is_some()
+            || self.has_git_overlay()
+    }
+
     pub(crate) fn clear_git_overlays(&mut self) {
         #[cfg(feature = "git")]
         {

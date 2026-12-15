@@ -1,6 +1,6 @@
 [package]
 name = "frn"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "Fast, security-first Linux terminal file browser, editor, and sandboxed git UI"
 license = "MIT"
@@ -12,6 +12,7 @@ include = [
     "src/**",
     "build.rs",
     "contrib/no-unwind.ld",
+    "contrib/frn-cd.sh",
     "README.md",
     "LICENSE",
 ]

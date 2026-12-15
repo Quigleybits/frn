@@ -686,3 +686,198 @@ fn the_hint_names_the_first_live_help_key_and_hides_under_help_find_prompts_and_
     assert!(!row.contains("Keys:"), "{row:?}");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// The files in `root`, by name.
+fn names_in(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn only_a_press_of_exactly_ctrl_d_or_ctrl_z_changes_files_in_the_tree() {
+    use crate::event::KeyEventKind::{self, Press, Release, Repeat};
+    let (root, mut app) = editing("keys-tree-repeat");
+    app.focus = Focus::Tree;
+    let wait = |app: &mut App| assert!(until(app, |a| !a.busy()));
+    let send = |app: &mut App, c: char, mods: KeyModifiers, kind: KeyEventKind| {
+        app.key(KeyEvent::new_with_kind(KeyCode::Char(c), mods, kind));
+        assert!(until(app, |a| !a.busy()));
+    };
+    let copies = |root: &Path| names_in(root).into_iter().filter(|n| n.contains("copy")).count();
+    // A press copies once. A reported repeat after the copy ended, and the release, copy nothing more.
+    pick(&mut app, "z.toml");
+    send(&mut app, 'd', KeyModifiers::CONTROL, Press);
+    assert_eq!(copies(&root), 1, "{:?}", names_in(&root));
+    send(&mut app, 'd', KeyModifiers::CONTROL, Repeat);
+    send(&mut app, 'd', KeyModifiers::CONTROL, Release);
+    assert_eq!(copies(&root), 1, "no copy of the copy: {:?}", names_in(&root));
+    // With duplicate = none, neither Ctrl-D nor Ctrl-Shift-D (xterm sends `D`, Kitty `d`) copies.
+    app.keymap = KeyMap::parse(b"duplicate = none\n");
+    pick(&mut app, "z.toml");
+    for c in ['d', 'D'] {
+        send(&mut app, c, CS, Press);
+    }
+    send(&mut app, 'd', KeyModifiers::CONTROL, Press);
+    assert_eq!(copies(&root), 1, "{:?}", names_in(&root));
+    // An explicit shifted rule copies on its press only.
+    app.keymap = KeyMap::parse(b"duplicate = ctrl+shift+d\n");
+    pick(&mut app, "z.toml");
+    send(&mut app, 'd', CS, Press);
+    assert_eq!(copies(&root), 2, "{:?}", names_in(&root));
+    send(&mut app, 'd', CS, Repeat);
+    assert_eq!(copies(&root), 2, "{:?}", names_in(&root));
+    // A remapped F4 repeats nothing either.
+    app.keymap = KeyMap::parse(b"duplicate = f4\n");
+    pick(&mut app, "z.toml");
+    app.key(KeyEvent::new_with_kind(KeyCode::F(4), KeyModifiers::NONE, Repeat));
+    wait(&mut app);
+    assert_eq!(copies(&root), 2, "{:?}", names_in(&root));
+    // In the tree Ctrl-Shift-Z and a repeat of Ctrl-Z leave a rename in place, and a press of Ctrl-Z takes it back.
+    app.keymap = KeyMap::default();
+    pick(&mut app, "z.toml");
+    press(&mut app, KeyCode::F(2));
+    ctrl(&mut app, 'a');
+    type_text(&mut app, "y.toml");
+    press(&mut app, KeyCode::Enter);
+    wait(&mut app);
+    assert!(root.join("y.toml").is_file());
+    for c in ['z', 'Z'] {
+        send(&mut app, c, CS, Press);
+    }
+    send(&mut app, 'z', KeyModifiers::CONTROL, Repeat);
+    assert!(root.join("y.toml").is_file() && app.last_move.is_some(), "{:?}", app.msg);
+    send(&mut app, 'z', KeyModifiers::CONTROL, Press);
+    assert!(root.join("z.toml").is_file() && !root.join("y.toml").exists(), "{:?}", app.msg);
+    // Up and Down repeat in the tree as before.
+    press(&mut app, KeyCode::Home);
+    let at = app.tree.sel;
+    app.key(KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, Repeat));
+    assert_eq!(app.tree.sel, at + 1);
+    // The editor keeps Ctrl-Shift-Z as redo.
+    open_file(&mut app, "a.rs");
+    type_text(&mut app, "x");
+    ctrl(&mut app, 'z');
+    assert_eq!(lines(&app)[0], "foo bar baz");
+    app.key(key(KeyCode::Char('Z'), CS));
+    assert_eq!(lines(&app)[0], "foo xbar baz");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_hint_and_the_start_row_name_only_help_and_save_keys_that_work_in_their_view() {
+    let (root, mut app) = editing("keys-hint-scope");
+    let tree_row = |app: &mut App| {
+        app.focus = Focus::Tree;
+        let row = bottom(app, 80);
+        app.focus = Focus::Edit;
+        row
+    };
+    // Find on F1: F1 opens Find in both views, and the hint names Alt-H, which still opens the help.
+    app.keymap = KeyMap::parse(b"find = f1\n");
+    assert!(bottom(&mut app, 80).ends_with("  Keys: Alt-H"), "{:?}", bottom(&mut app, 80));
+    assert!(tree_row(&mut app).ends_with("  Keys: Alt-H"), "{:?}", tree_row(&mut app));
+    press(&mut app, KeyCode::F(1));
+    assert!(app.seek.is_some() && app.help.is_none());
+    press(&mut app, KeyCode::Esc);
+    app.key(key(KeyCode::Char('h'), KeyModifiers::ALT));
+    assert!(app.help.is_some());
+    press(&mut app, KeyCode::Esc);
+    // With both built-in help keys taken, no hint shows.
+    app.keymap = KeyMap::parse(b"find = f1, alt+h\n");
+    assert!(!bottom(&mut app, 80).contains("Keys:") && !tree_row(&mut app).contains("Keys:"));
+    // A tree key on F1 changes only the hint of the tree.
+    app.keymap = KeyMap::parse(b"rename = f1\n");
+    assert!(bottom(&mut app, 80).ends_with("  Keys: F1"), "{:?}", bottom(&mut app, 80));
+    assert!(tree_row(&mut app).ends_with("  Keys: Alt-H"), "{:?}", tree_row(&mut app));
+    // The label of a rule is made once with the keys, not on each frame.
+    let map = KeyMap::parse(b"help = f2\n");
+    assert!(std::ptr::eq(map.hint(0), map.hint(0)) && map.hint(0) == "Keys: F2" && map.hint(1) == "Keys: F2");
+    assert_eq!(KeyMap::default().hint(0), "Keys: F1");
+    // The start row with no file names only the help and save keys that work.
+    let mut app = App::new(root.clone());
+    assert!(until(&mut app, |a| !a.busy()));
+    for (rules, want) in [
+        (&b""[..], "F1 keys \u{b7} Ctrl-S save \u{b7} Ctrl-Q quit"),
+        (b"help = none\n", "Ctrl-S save \u{b7} Ctrl-Q quit"),
+        (b"save = none\n", "F1 keys \u{b7} Ctrl-Q quit"),
+        (b"help = alt+j\nsave = f9\n", "Alt-J keys \u{b7} F9 save \u{b7} Ctrl-Q quit"),
+        (b"rename = f1\nnew_item = ctrl+s\n", "Alt-H keys \u{b7} Ctrl-Q quit"),
+    ] {
+        app.keymap = KeyMap::parse(rules);
+        let row = bottom(&mut app, 80);
+        assert_eq!(row.trim_end().trim_start_matches(|c: char| c != want.chars().next().unwrap()), want, "{row:?}");
+        assert!(!row.contains("Keys:"), "{row:?}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "extras")]
+#[test]
+fn a_long_user_key_in_the_help_takes_its_own_row_so_its_action_keeps_every_letter() {
+    let map = KeyMap::parse(b"project_search = ctrl+alt+shift+backspace\n");
+    assert_eq!(map.warn, None);
+    for width in [31, 32, 34] {
+        let mut cache = None;
+        let all = crate::ui::help_copy(&mut cache, width, [(0, 0), (3, usize::MAX)], &map);
+        let lines: Vec<&str> = all.lines().collect();
+        assert_eq!(lines[1].trim(), "Ctrl-Alt-Shift-Backspace", "{width}: {lines:?}");
+        assert_eq!(lines[2].trim(), "project_search", "{width}: {lines:?}");
+        assert!(lines[1..].iter().all(|l| l.chars().count() <= width), "{width}: {lines:?}");
+    }
+    // A short key keeps its column at a width of 32 and more.
+    let map = KeyMap::parse(b"project_search = f9\n");
+    let mut cache = None;
+    let all = crate::ui::help_copy(&mut cache, 40, [(0, 0), (1, usize::MAX)], &map);
+    assert!(all.lines().nth(1).is_some_and(|l| l.starts_with("  F9  ") && l.ends_with("project_search")), "{all:?}");
+}
+
+#[test]
+fn hints_hide_while_path_bar_or_rename_owns_keys() {
+    let (root, mut app) = editing("keys-hint-field");
+    let rules = b"delete_word_back = f1\n";
+    // 1. Bare start row hides its F1 hint while Ctrl-L (path bar) owns keys, where F1 deletes a word and Alt-H opens help.
+    let mut bare_app = App::new(root.clone());
+    assert!(until(&mut bare_app, |a| !a.busy()));
+    bare_app.keymap = KeyMap::parse(rules);
+    assert!(bottom(&mut bare_app, 80).contains("F1 keys"));
+    ctrl(&mut bare_app, 'l');
+    assert!(bare_app.bar.is_some());
+    let row = bottom(&mut bare_app, 80);
+    assert!(!row.contains("F1") && !row.contains("Keys:"), "{row:?}");
+    let before = bare_app.bar.as_ref().unwrap().text().to_string();
+    press(&mut bare_app, KeyCode::F(1));
+    assert!(bare_app.help.is_none() && bare_app.bar.as_ref().unwrap().text().len() < before.len());
+    bare_app.key(key(KeyCode::Char('h'), KeyModifiers::ALT));
+    assert!(bare_app.help.is_some());
+    // 2. Preview bottom-right hint hides under Ctrl-L and F2, and returns on Esc.
+    app.keymap = KeyMap::parse(rules);
+    app.focus = Focus::Tree;
+    pick(&mut app, "z.toml");
+    assert!(until(&mut app, |a| !a.busy()));
+    assert!(bottom(&mut app, 80).ends_with("  Keys: F1"), "{:?}", bottom(&mut app, 80));
+    ctrl(&mut app, 'l');
+    assert!(app.bar.is_some() && !bottom(&mut app, 80).contains("Keys:"), "{:?}", bottom(&mut app, 80));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.bar.is_none() && bottom(&mut app, 80).ends_with("  Keys: F1"));
+    press(&mut app, KeyCode::F(2));
+    assert!(app.naming.is_some() && !bottom(&mut app, 80).contains("Keys:"), "{:?}", bottom(&mut app, 80));
+    press(&mut app, KeyCode::Esc);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn help_pane_at_24_columns_wraps_without_dropping_characters() {
+    let (root, mut app) = editing("keys-help-24col");
+    app.keymap = KeyMap::parse(b"project_search = ctrl+alt+shift+backspace\n");
+    press(&mut app, KeyCode::F(1));
+    let t = draw_at(&mut app, 24, 16);
+    let b = t.backend().buffer();
+    let pane: Vec<String> = (1..15).map(|y| (13..24).map(|x| b[(x, y)].symbol()).collect::<String>()).collect();
+    let joined: String = pane.iter().skip(1).take(6).map(|r| r.trim()).collect();
+    assert!(joined.contains("Ctrl-Alt-Shift-Backspace"), "pane={pane:?}");
+    assert!(joined.contains("project_search"), "underscore dropped at 24 cols: pane={pane:?}");
+    assert!(pane.iter().skip(1).take(6).any(|r| r.contains('_')), "pane={pane:?}");
+    let _ = fs::remove_dir_all(&root);
+}

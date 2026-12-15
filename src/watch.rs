@@ -116,9 +116,9 @@ mod imp {
         if bytes.len() < 10 || &bytes[8..10] != b"/n" {
             return None;
         }
-        let hex = std::str::from_utf8(&bytes[..8]).ok()?;
+        let hex = std::str::from_utf8(crate::text::slice_to(bytes, 8)).ok()?;
         let wd = u32::from_str_radix(hex, 16).ok()? as i32;
-        Some((wd, &bytes[10..]))
+        Some((wd, crate::text::slice_from(bytes, 10)))
     }
 
     /// Cap active kernel watch descriptors so opening huge nested trees never exhausts `max_user_watches`.
@@ -186,7 +186,7 @@ mod imp {
                 out.push(char::from(v));
                 i += 4;
             } else {
-                let ch = raw[i..].chars().next().unwrap();
+                let ch = crate::text::str_from(raw, i).chars().next().unwrap();
                 out.push(ch);
                 i += ch.len_utf8();
             }
@@ -200,7 +200,7 @@ mod imp {
         let mut out = Vec::new();
         for line in info.lines() {
             let Some(sep) = crate::simd::find(line, " - ") else { continue };
-            let (left, right) = (&line[..sep], &line[sep + 3..]);
+            let (left, right) = (crate::text::str_to(line, sep), crate::text::str_from(line, sep + 3));
             let Some(raw_mp) = left.split(' ').nth(4) else { continue };
             let Some(fs_type) = right.split(' ').next() else { continue };
             let mp = unescape_mount_path(raw_mp);

@@ -121,7 +121,7 @@ fn clean_os(arg: &OsStr) -> String {
                         }
                     }
                     out.push_str("\\u{");
-                    out.push_str(std::str::from_utf8(&hex[k..]).unwrap_or(""));
+                    out.push_str(std::str::from_utf8(crate::text::slice_from(&hex, k)).unwrap_or(""));
                     out.push('}');
                 }
             }
@@ -193,7 +193,7 @@ fn main() {
     // end frn also when stdout or stderr takes no bytes.
     let (path, theme_flag, write_cwd_path) = match parse_args(std::env::args_os()) {
         Ok(CliAction::Version) => {
-            say(1, &format!("{}\n", ui::VERSION));
+            say(1, concat!("frn ", env!("CARGO_PKG_VERSION"), "\n"));
             return;
         }
         Ok(CliAction::Help) => {

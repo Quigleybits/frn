@@ -498,16 +498,9 @@ impl App {
         self.set_msg(format!("{name} {action} {target}"), Tone::Named(name.chars().count()));
     }
 
+    #[inline(never)]
     pub(super) fn can_follow_name(&self, opens: u64) -> bool {
-        self.focus == Focus::Tree
-            && self.opens == opens
-            && self.bar.is_none()
-            && self.naming.is_none()
-            && self.seek.is_none()
-            && self.psearch.is_none()
-            && !self.has_git_overlay()
-            && self.prompt.is_none()
-            && self.help.is_none()
+        self.focus == Focus::Tree && self.opens == opens && !self.modal_open() && self.prompt.is_none()
     }
 
     pub(super) fn finish_name_move(&mut self, after: AfterName, renamed: Option<(&Path, &Path)>) {
