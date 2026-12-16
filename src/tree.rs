@@ -3621,6 +3621,12 @@ impl Tree {
         self.build();
     }
 
+    /// After the first save of a new file: the folders above it read again, and it is selected.
+    pub fn made(&mut self, path: &Path) {
+        self.stale_above(path);
+        self.reveal(path);
+    }
+
     /// Each listed folder above `path` in the root reads again before an action in it.
     fn stale_above(&mut self, path: &Path) {
         for anc in path.ancestors().skip(1).take_while(|a| a.starts_with(&self.root)) {

@@ -160,8 +160,8 @@ fn unicode_find_stream_handles_adjacent_and_rejected_boundaries() {
 #[test]
 fn startup_errors_escape_invisible_filename_characters() {
     let dir = fixture("startup-escape");
-    let path = dir.join("é\u{202e}a\u{2069}b");
-    let err = crate::resolve(path.as_os_str()).unwrap_err();
+    let path = dir.join("é\u{202e}a\u{2069}b/");
+    let err = crate::resolve(path.as_os_str(), None).unwrap_err();
     assert!(err.contains(r"é\u{202e}a\u{2069}b"), "{err:?}");
     assert!(!err.chars().any(crate::text::bad_char));
 }
@@ -590,6 +590,7 @@ fn cli_parsing_file_line_targets_and_safe_write_cwd() {
         parse_args(args(&["frn", "--theme", "ansi", "--write-cwd=/tmp/cwd", "--", "-file.rs"])),
         Ok(CliAction::Run {
             path: Some(OsString::from("-file.rs")),
+            pos: None,
             theme: Some("ansi".into()),
             write_cwd: Some(PathBuf::from("/tmp/cwd")),
         })
@@ -602,7 +603,7 @@ fn cli_parsing_file_line_targets_and_safe_write_cwd() {
     let file = root.join("notes.txt");
     fs::write(&file, "one\ntwo three\nfour\n").unwrap();
     let plain_file = crate::pathbar::shown(&file);
-    let target = resolve(std::ffi::OsStr::new(&format!("{plain_file}:2:5"))).unwrap();
+    let target = resolve(std::ffi::OsStr::new(&format!("{plain_file}:2:5")), None).unwrap();
     assert_eq!(target.root, root);
     assert_eq!(target.open, Some((file.clone(), Some(Pos::new(1, 4)))));
 

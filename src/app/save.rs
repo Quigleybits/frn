@@ -422,11 +422,18 @@ fn write_file_in_inner(
     let (mut keep, mut moved, mut published) = (false, false, None);
     let result = (|| {
         // The file with no name starts in the folder of the file, so it gets the group and the ACL of that folder.
-        let draft = crate::fsio::nameless(fd)?;
+        // A new file of the editor gets the mode that the umask gives, as from Ctrl-N.
+        let mode = if disk.1.is_none() && src.is_none() { 0o666 } else { 0o600 };
+        let draft = crate::fsio::nameless(fd, mode)?;
         let unnamed = draft.is_some();
         let mut file = match draft {
             Some(file) => file,
-            None => open_at(staged, tmp, libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CREAT | libc::O_EXCL)?,
+            None => crate::fsio::open_at_mode(
+                staged,
+                tmp,
+                libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CREAT | libc::O_EXCL,
+                mode,
+            )?,
         };
         // The writer stays open to the last check, so its inode number cannot come back on another file.
         let mine = facts(&file)?.id;
@@ -877,11 +884,14 @@ impl App {
                     } else {
                         doc.buf.saved = usize::MAX
                     }
-                    let keys = doc.key.zip(key);
+                    let (keys, made) = (doc.key.zip(key), doc.uncreated());
                     (doc.disk, doc.seen, doc.changed, doc.save_failed, doc.key) = (disk, disk.0, false, false, key);
                     // A check that started before this save does not reload after it.
                     doc.saves += 1;
                     self.rekey_saved(&path, &at, keys, note.is_none() && !forced);
+                    if made {
+                        self.tree.made(&path);
+                    }
                 }
                 self.msg = Some(match &note {
                     Some((note, _)) => (note.clone(), Tone::Bad),

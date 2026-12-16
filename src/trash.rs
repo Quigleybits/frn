@@ -338,7 +338,7 @@ impl Bin {
         // SAFETY: with a null pointer, `time` only returns the time.
         let text = record(&item.dir.path.join(&item.name), unsafe { libc::time(std::ptr::null_mut()) })?;
         // The record gets its name only when it is complete and on the disk.
-        let draft = crate::fsio::nameless(info)?;
+        let draft = crate::fsio::nameless(info, 0o600)?;
         if let Some(file) = &draft {
             fill(file, &text)?;
         }

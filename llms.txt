@@ -29,6 +29,8 @@
 - `frn` — browse current directory
 - `frn PATH` — browse folder or open file
 - `frn FILE:LINE[:COL]` — open file at line/column (`EDITOR=frn` compatible)
+- `frn +LINE[:COL] FILE` — the same for tools that pass the line first (`less` `v`); `--` can go before or after it
+- `frn NEWFILE` — edit a file that does not exist yet in an existing folder; the first save creates it
 - `frn --write-cwd FILE` — write final root directory on clean exit (shell `cd`-on-exit helper: `contrib/frn-cd.sh`)
 - `Ctrl-Shift-F` / `Alt-/` — search text across the opened folder (case-insensitive ASCII, contained via `openat2`; `Ctrl-Shift-F` works directly in Foot, Omarchy's default terminal, and in `tmux` with `extended-keys on`; use `Alt-/` in Ghostty 1.3+ Linux/GTK or legacy terminals)
 - `Ctrl-X` then `Ctrl-V` in the tree, or a mouse drag — move a file or folder inside the opened folder (never replaces an existing item)

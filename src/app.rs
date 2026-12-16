@@ -283,8 +283,13 @@ pub struct Doc {
     link_confirmed: Option<(PathBuf, PathBuf)>,
 }
 
-#[cfg(test)]
 impl Doc {
+    /// True for a new file that is not on the disk yet: no open, reload or save gave the hash of its bytes.
+    fn uncreated(&self) -> bool {
+        self.disk.1.is_none()
+    }
+
+    #[cfg(test)]
     pub fn disk_dir(&self) -> Option<Id> {
         self.disk.3
     }
@@ -581,16 +586,18 @@ impl App {
     /// Starts frn in `root`, optionally opening `file` straight into the editor at an initial cursor position.
     #[cfg(test)]
     pub fn new_at(root: PathBuf, open: Option<(PathBuf, Option<Pos>)>) -> Self {
-        Self::new_at_verified(root, None, false, open)
+        Self::new_at_verified(root, None, false, open, false)
     }
 
     /// Starts frn in `root` with an optional pre-verified startup `RootPin`, enforcing `no_symlinks` from frame 1
-    /// without discarding startup verification into a symlink-allowing re-lookup.
+    /// without discarding startup verification into a symlink-allowing re-lookup. `new` opens a file that is not on the
+    /// disk yet.
     pub(crate) fn new_at_verified(
         root: PathBuf,
         pin: Option<RootPin>,
         no_symlinks: bool,
         open: Option<(PathBuf, Option<Pos>)>,
+        new: bool,
     ) -> Self {
         let start = Instant::now();
         let mut app = Self {
@@ -696,7 +703,10 @@ impl App {
             app.resolve_root(slow::WAIT.saturating_sub(start.elapsed()));
         }
         if let Some((file, pos)) = open {
-            app.open(file, pos.map(|p| (p, None)), None);
+            match new {
+                true => app.open_new(file),
+                false => app.open(file, pos.map(|p| (p, None)), None),
+            }
         } else {
             // The first frame waits WAIT at most in all, so a slow root and a slow first file do not add up
             //. A read that has not ended shows `loading`, and `poll` takes it.

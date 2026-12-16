@@ -891,10 +891,10 @@ fn a_path_bar_move_to_the_folder_of_the_open_file_keeps_it_in_the_edit_pane() {
 fn a_start_folder_that_does_not_answer_ends_frn_with_an_error() {
     let root = fixture("startslow");
     hold(&root);
-    let got = crate::start(root.as_os_str(), Duration::from_millis(100));
+    let got = crate::start(root.as_os_str(), None, Duration::from_millis(100));
     release(&root);
     assert_eq!(got, Err("the start folder does not answer".to_string()));
-    let got = crate::start(root.as_os_str(), Duration::from_secs(5)).unwrap();
+    let got = crate::start(root.as_os_str(), None, Duration::from_secs(5)).unwrap();
     let canon = std::fs::canonicalize(&root).unwrap();
     assert_eq!(got.root, canon);
     assert_eq!(got.open, None);

@@ -150,13 +150,13 @@ pub(crate) fn link_fd(f: &fs::File, dir: libc::c_int, name: &Path) -> io::Result
     if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
-/// A new file in the folder `dir` that has no name, with mode 600, or `None` when the file system has no such files.
-pub(crate) fn nameless(dir: libc::c_int) -> io::Result<Option<fs::File>> {
+/// A new file in the folder `dir` that has no name, with `mode` masked by the umask, or `None` when the file system has no such files.
+pub(crate) fn nameless(dir: libc::c_int, mode: libc::c_uint) -> io::Result<Option<fs::File>> {
     #[cfg(test)]
     if crate::tests::nameless_off(dir) {
         return Ok(None);
     }
-    match open_at(dir, Path::new("."), libc::O_TMPFILE | libc::O_RDWR) {
+    match open_at_mode(dir, Path::new("."), libc::O_TMPFILE | libc::O_RDWR, mode) {
         Ok(f) => Ok(Some(f)),
         Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL | libc::EISDIR)) => Ok(None),
         Err(e) => Err(e),

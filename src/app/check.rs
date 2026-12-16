@@ -223,6 +223,7 @@ impl App {
         let Some(doc) = self.doc.as_ref().filter(|d| self.checking.as_ref() != Some(&d.path)) else { return false };
         let (path, seen, dirty, open, saves) = (doc.path.clone(), doc.seen, doc.buf.dirty(), doc.open, doc.saves);
         let (bpin, rejected) = (doc.boundary_pin.clone(), doc.boundary_rejected);
+        let new_in = doc.disk.3.filter(|_| doc.uncreated());
         let before = self.doc_check_state();
         self.checking = Some(path.clone());
         let rx = Self::start_bg(
@@ -259,6 +260,11 @@ impl App {
                     text.and_then(|s| editable(s).map_err(|m| (m, false)))
                         .map(|text| (text, at.2, at.5, at.6, at.7, at.8))
                 });
+                // With no stamp, a target means that the name of a new file is confirmed free.
+                if now.is_none() {
+                    let free = absent(&path, new_in).then(|| path.clone());
+                    (probed_target, probed_links, probed_outside) = (free, 0, false);
+                }
                 Box::new(move |app: &mut App| {
                     app.checked(
                         path,
@@ -327,7 +333,8 @@ impl App {
     }
 
     /// The end of the check of the open file. A late check of a file that is no longer open, that opened again, or
-    /// that a save ended after the check started, is dropped.
+    /// that a save ended after the check started, is dropped. With no stamp in `now`, a target in `probed` means that the
+    /// name of a new file is confirmed free.
     pub(super) fn checked(
         &mut self,
         path: PathBuf,
@@ -344,12 +351,22 @@ impl App {
         }
         // Always refresh containment and link count while the file exists on disk, even when the stamp did not move
         // (e.g. symlink retargeted to an outside hardlink of the same inode) or the buffer has unsaved edits.
-        if now.is_some() {
+        let free = now.is_none() && probed.0.is_some();
+        if now.is_some() || free {
             self.apply_doc_target(&path, probed.0, probed.1, probed.2, probed.3);
         }
         let Some(doc) = self.doc.as_mut().filter(|d| d.path == path && d.open == open && d.saves == saves) else {
             return;
         };
+        // A new file is not on the disk yet, so its absence is no change. When the name is free, what a check kept of an
+        // entry that another program made there and removed goes, with its notice. A save error stays.
+        if now.is_none() && doc.uncreated() {
+            if free {
+                (doc.changed, doc.seen) = (false, None);
+                self.msg.take_if(|(msg, _)| msg.starts_with("cannot reload "));
+            }
+            return;
+        }
         if now.is_some() && doc.buf.dirty() {
             return doc.changed |= now != doc.disk.0;
         }

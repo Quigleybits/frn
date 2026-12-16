@@ -447,12 +447,11 @@ impl App {
     }
 
     pub(super) fn open_selected_file(&mut self) {
+        let Some(path) = self.tree.selected().filter(|r| !r.dir && !r.note).map(|r| r.path()) else { return };
         // A file with the extension of an external file waits briefly for its preview. A read that has not ended
         // cannot tell an external file from text, so then Enter does nothing until another press.
         #[cfg(feature = "desktop")]
-        if let Some(path) = self.tree.selected().filter(|r| !r.dir && !r.note).map(|r| r.path())
-            && preview::external_ext(&path)
-        {
+        if preview::external_ext(&path) {
             if self.settle_pending_view() {
                 return self.bad("still loading the preview: press Enter again");
             }
@@ -464,20 +463,17 @@ impl App {
                 return self.open_external_in(path, root, boundary);
             }
         }
+        // The row decides and not the preview, which can be absent (a new file at the start) or of another file.
         let filtered = !self.tree.filter.is_empty();
-        match self.tree.selected().filter(|r| !r.dir && !r.note).map(|r| r.path()) {
-            _ if !filtered && !self.tree.picking() => self.edit(),
-            Some(path) if self.doc.as_ref().is_some_and(|d| d.path == path) => {
-                if filtered {
-                    self.tree.reveal(&path);
-                }
-                (self.focus, self.view, self.pending_view, self.preview_title_at, self.opening, self.replay) =
-                    (Focus::Edit, None, None, None, None, None);
-                self.opens += 1;
+        if self.doc.as_ref().is_some_and(|d| d.path == path) {
+            if filtered {
+                self.tree.reveal(&path);
             }
-            Some(path) if filtered => self.ask_open(path, None, None),
-            Some(path) => self.ask(Then::Pick(path)),
-            None => {}
+            self.show_doc();
+        } else if !filtered && self.tree.picking() {
+            self.ask(Then::Pick(path));
+        } else {
+            self.ask_open(path, None, None);
         }
     }
 }

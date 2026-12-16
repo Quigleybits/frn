@@ -563,7 +563,7 @@ fn self_bind_mount_alt_up() {
         assert_eq!(r11_id_of(&sub), r11_id_of(&parent), "self-bind-mount child and parent must share exact (dev, ino)");
         let (real, is_dir, pin) = crate::app::canon_start_target(&sub).expect("self-bind-mount target must pin");
         assert!(is_dir && real == sub);
-        let mut app = App::new_at_verified(sub.clone(), pin, true, None);
+        let mut app = App::new_at_verified(sub.clone(), pin, true, None, false);
         assert!(until(&mut app, |a| !a.busy()));
         assert_eq!(app.root_resolved(), Some(sub.as_path()));
         app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
@@ -624,7 +624,7 @@ fn overmount_mnt_id_reselection() {
         let (_, _, pin) = crate::app::canon_start_target(&dir).expect("initial dir pin");
         let old_pin = pin.clone().unwrap();
         let old_mnt = crate::app::mount_id(&old_pin.fd).expect("statx mount_id");
-        let mut app = App::new_at_verified(dir.clone(), pin, true, None);
+        let mut app = App::new_at_verified(dir.clone(), pin, true, None, false);
         assert!(until(&mut app, |a| !a.busy()));
 
         // Bind-mount `dir` over itself (same pathname and `(dev, ino)`, DIFFERENT `mnt_id`) and mount `other` on `sub`.
@@ -711,7 +711,7 @@ fn bounded_slow_queue() {
     fs::create_dir_all(&u_dir).unwrap();
     fs::create_dir_all(&s_sub).unwrap();
     let (_, _, pin_sub) = crate::app::canon_start_target(&s_sub).unwrap();
-    let mut app = App::new_at_verified(s_sub.clone(), pin_sub, true, None);
+    let mut app = App::new_at_verified(s_sub.clone(), pin_sub, true, None, false);
     assert!(until(&mut app, |a| !a.busy()));
 
     hold(&s_dir);
@@ -1191,7 +1191,7 @@ fn out_link_fail_closed_openat2_permanent_and_depth_65() {
     fs::write(&deep_file, "deep-ok\n").unwrap();
     let (_, is_dir, deep_pin) = crate::app::canon_start_target(&deep).expect("65-deep dir must pin cleanly");
     assert!(is_dir && deep_pin.is_some());
-    let mut app = App::new_at_verified(deep.clone(), deep_pin, true, None);
+    let mut app = App::new_at_verified(deep.clone(), deep_pin, true, None, false);
     assert!(until(&mut app, |a| !a.busy()));
     pick(&mut app, "deep.txt");
     assert!(until(&mut app, |a| !a.busy()));

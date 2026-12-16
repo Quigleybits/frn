@@ -25,6 +25,16 @@ pub(super) fn probe_target(
     }
 }
 
+/// True when the folder `dir` is still the one above `path` and has no entry at its name, also no link. Any other
+/// error of the lookup gives false.
+#[inline(never)]
+pub(super) fn absent(path: &Path, dir: Option<Id>) -> bool {
+    dir.is_some()
+        && path.parent().and_then(id_of) == dir
+        && open_at(libc::AT_FDCWD, path, libc::O_PATH | libc::O_NOFOLLOW)
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
 /// Opens `target`'s parent directory first, requires its `(dev, ino)` identity (and file handle key when available),
 /// and opens the leaf relative to that handle with `O_PATH | O_NOFOLLOW` so the file and its parent always come from
 /// the exact same directory handle and save conflict protection never skips the parent directory check.
@@ -199,17 +209,18 @@ impl App {
     /// folders intact; opening a different file asks first when unsaved edits exist.
     pub(super) fn edit(&mut self) {
         self.flush_preview();
-        if let Some(pending) = self.pending_view.take() {
+        let path = if let Some(pending) = self.pending_view.take() {
             self.view_gen.fetch_add(1, Ordering::Relaxed);
-            return self.ask_open(pending.path, None, None);
-        }
-        let Some(view) = &self.view else {
+            pending.path
+        } else if let Some(view) = &self.view {
+            view.path.clone()
+        } else {
             if self.doc.is_some() {
                 self.focus = Focus::Edit;
             }
             return;
         };
-        self.ask_open(view.path.clone(), None, None);
+        self.ask_open(path, None, None);
     }
 
     /// Ctrl-Left: focuses the tree without disturbing its selection or collapsed folders. Pressing Ctrl-Left again
@@ -239,13 +250,19 @@ impl App {
         self.bad_s(format!("cannot edit {}: {msg}", self.rel(path)));
     }
 
+    /// The edit pane shows the open file and has the focus. A preview and an open that run are dropped.
+    #[inline(never)]
+    pub(super) fn show_doc(&mut self) {
+        (self.focus, self.view, self.pending_view, self.preview_title_at, self.opening, self.replay) =
+            (Focus::Edit, None, None, None, None, None);
+        self.opens += 1;
+    }
+
     #[inline(never)]
     fn jump_open_doc(&mut self, path: &Path, at: Place) {
         if let Some(doc) = self.doc.as_mut() {
             doc.buf.horizontal(doc.buf.snap(at.0), false);
-            (self.focus, self.view, self.pending_view, self.preview_title_at, self.opening, self.replay) =
-                (Focus::Edit, None, None, None, None, None);
-            self.opens += 1;
+            self.show_doc();
             self.tree.reveal(path);
             self.show_place(at.1);
         }
@@ -355,6 +372,17 @@ impl App {
         self.tree.set_root_pin(None);
     }
 
+    /// Edits `path`, which is not on the disk yet, in the pinned root. Nothing is made there before the first save, which
+    /// expects no file at the name.
+    #[inline(never)]
+    pub(super) fn open_new(&mut self, path: PathBuf) {
+        self.opens += 1;
+        let dir = self.root_pin.as_ref().map(|p| p.id);
+        let at = (None, (None, dir), None, None, None, Some(path.clone()), 0, false, false);
+        // The doc takes the boundary of the root that it is in, so the open brings none.
+        self.opened(path, self.opens, at, Ok((Buffer::new(""), 0)), None, PathBuf::new(), 0, false, None, None);
+    }
+
     pub(super) fn open_in(
         &mut self,
         path: PathBuf,
@@ -368,6 +396,15 @@ impl App {
             Pin(RootPin, Option<PathBuf>),
             Resolve { dir: PathBuf, no_symlinks: bool, from_child: Option<Arc<fs::File>> },
             Rejected,
+        }
+        // The text of a fast read, or the buffer and the hash of a slow one.
+        enum Read {
+            Text(String),
+            Made(Box<(Buffer, u64)>),
+        }
+        #[inline(never)]
+        fn made(text: String) -> (Buffer, u64) {
+            (Buffer::new(&text), digest(text.as_bytes()))
         }
         if self.pending_view.take().is_some() {
             self.view_gen.fetch_add(1, Ordering::Relaxed);
@@ -448,44 +485,33 @@ impl App {
                 #[cfg(test)]
                 crate::tests::wait_if_held(&path.with_file_name(".frn-opened"));
                 let got = got.and_then(editable);
-                let make = |text: String| (Buffer::new(&text), digest(text.as_bytes()));
-                // A read that ends while the key waits makes the buffer on the UI thread, as before, so the keys that come
-                // next go to the file.
-                if Instant::now() < end {
-                    return Box::new(move |app: &mut App| {
-                        if app.opens == n {
-                            app.opened(
-                                path,
-                                n,
-                                at,
-                                got.map(make),
-                                place,
-                                bound_root,
-                                bound_ver,
-                                bound_is_root,
-                                resolved_pin,
-                                strict_guard,
-                            );
-                        }
-                    });
-                }
-                // After a slow read the worker makes the buffer and the hash, so a big file does not stop the keys.
-                // The result of an older open goes on another thread, so its lines are not freed on the UI thread.
-                let got = got.map(make);
-                Box::new(move |app: &mut App| match app.opens == n {
-                    true => app.opened(
-                        path,
-                        n,
-                        at,
-                        got,
-                        place,
-                        bound_root,
-                        bound_ver,
-                        bound_is_root,
-                        resolved_pin,
-                        strict_guard,
-                    ),
-                    false => drop(crate::input::spawn(move || drop(got))),
+                // A read that ends while the key waits makes the buffer on the UI thread, so the keys that come next go to
+                // the file. After a slow read the worker makes the buffer and the hash, so a big file does not stop the
+                // keys.
+                let got = got
+                    .map(|text| if Instant::now() < end { Read::Text(text) } else { Read::Made(Box::new(made(text))) });
+                Box::new(move |app: &mut App| {
+                    if app.opens == n {
+                        let got = got.map(|read| match read {
+                            Read::Text(text) => made(text),
+                            Read::Made(buf) => *buf,
+                        });
+                        app.opened(
+                            path,
+                            n,
+                            at,
+                            got,
+                            place,
+                            bound_root,
+                            bound_ver,
+                            bound_is_root,
+                            resolved_pin,
+                            strict_guard,
+                        );
+                    } else if let Ok(Read::Made(buf)) = got {
+                        // The result of an older open goes on another thread, so its lines are not freed on the UI thread.
+                        drop(crate::input::spawn(move || drop(buf)));
+                    }
                 })
             }),
         );
@@ -586,7 +612,7 @@ impl App {
                 buf.cur = place.map_or(buf.clamp(Pos::new(top, 0)), |at| buf.snap(at.0));
                 // The file can be shorter than the preview was.
                 let (top, row) = if top < buf.lines.len() { (top, row) } else { (buf.cur.line, 0) };
-                if let Some(old) = self.doc.as_ref().filter(|d| d.path != path) {
+                if let Some(old) = self.doc.as_ref().filter(|d| d.path != path && !d.uncreated()) {
                     self.prev = Some((old.path.clone(), (old.buf.cur, Some((old.top, old.row)))));
                 }
                 // The tree shows and selects the open file. A file outside the root makes its folder the root,
@@ -605,7 +631,7 @@ impl App {
                     kernel_outside = false;
                 }
                 _ = (self.pick_open != n).then(|| self.tree.reveal_opened(&path, parent.zip(key), leaf_pin));
-                let (disk, syntax) = ((seen, Some(hash), ids.0, ids.1), Syntax::new(&path));
+                let (disk, syntax) = ((seen, ids.0.map(|_| hash), ids.0, ids.1), Syntax::new(&path));
                 let (
                     boundary_root,
                     boundary_pin,

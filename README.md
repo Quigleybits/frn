@@ -47,7 +47,7 @@ Kernel notes: `frn0` needs Linux `5.19+` (Landlock ABI 2) to save, create, renam
 **Pre-built Linux binary (GitHub Releases):**
 
 ```sh
-ver=0.1.6
+ver=0.1.7
 base="https://github.com/Quigleybits/frn/releases/download/v$ver"
 tgz="frn-v$ver-x86_64-linux-gnu.tar.gz"
 curl -fsSLO "$base/$tgz"
@@ -94,7 +94,7 @@ Press `F1` (or `Alt-H`) anywhere for the key overlay, and `Ctrl-Q` to quit.
 - **Git UI:** off-thread marks (`M`/`S`/`U`/`!`/`↑`) rolled up onto closed folders, `Alt-G` changed-only view, `Alt-D` inline diff + hunk/file staging, `Alt-L` commit log (`1,000` commits), `Alt-C` commit one file, one folder, or the whole root, `F6` hunk jumps, and opt-in allowlisted `Alt-P` push via `~/.config/frn/push.gitconfig`. Hunk staging and commits deliberately fail closed on active commit hooks, `commit.gpgSign`, linked worktrees, the reftable backend, sparse checkouts, a split index, `core.ignoreCase`, clean/smudge filters (such as LFS), a detached `HEAD`, or unresolved conflicts ([security model](docs/security.md)).
 - **Terminal & mouse:** native `libc` raw mode, DEC 2026 sync output, OSC 0 window titles, OSC 7 cwd, Wayland `wl-copy`/`wl-paste` + OSC 52 fallback; click/double-click tree, drag/double-click auto-copy in editor, wheel scroll, draggable divider, and clickable path row.
 - **Non-goals:** one file open at a time (a single buffer), no regex search or replace, no plugins, and no image rendering in the terminal.
-- **Omarchy & platform:** live ANSI-16 theme tracking plus `--theme mocha`, `NO_COLOR`/`--theme mono`, `EDITOR=frn` (`file:line[:col]`), `--write-cwd` helper, and [contrib/frn.desktop](contrib/frn.desktop) on Linux `x86_64`.
+- **Omarchy & platform:** live ANSI-16 theme tracking plus `--theme mocha`, `NO_COLOR`/`--theme mono`, `EDITOR=frn` (`file:line[:col]`, `+line[:col] file`, and a new file that the first save creates), `--write-cwd` helper, and [contrib/frn.desktop](contrib/frn.desktop) on Linux `x86_64`.
 
 ## How frn compares
 
@@ -163,7 +163,7 @@ FRN_SLIM=1 RUSTFLAGS="\
 strip --strip-all -R .comment target/release/frn
 
 # Run from checkout
-target/release/frn [PATH | FILE[:LINE[:COL]]]
+target/release/frn [+LINE[:COL]] [PATH | FILE[:LINE[:COL]]]
 ```
 
 [.cargo/config.toml](.cargo/config.toml) enables `--gc-sections` and `-z pack-relative-relocs` on `x86_64-unknown-linux-gnu` (LLD or GNU `ld` 2.38+, glibc 2.36+). `FRN_SLIM=1` discards `.eh_frame`/`.gcc_except_table` via [contrib/no-unwind.ld](contrib/no-unwind.ld) in release builds while keeping `cargo test` unwinding intact.

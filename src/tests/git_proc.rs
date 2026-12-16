@@ -99,9 +99,9 @@ fn ctrl_o_to_a_file_outside_the_root_makes_its_folder_the_root() {
 
 #[test]
 fn the_start_error_shows_control_characters_as_escapes() {
-    let error = crate::resolve("no\u{1b}]0;x\u{7}folder".as_ref()).unwrap_err();
+    let error = crate::resolve("no\u{1b}]0;x\u{7}folder/".as_ref(), None).unwrap_err();
     assert!(!error.chars().any(char::is_control), "B14: {error:?}");
-    assert!(error.starts_with(r"no\u{1b}]0;x\u{7}folder: "), "{error}");
+    assert!(error.starts_with(r"no\u{1b}]0;x\u{7}folder/: "), "{error}");
 }
 
 #[test]
@@ -2552,6 +2552,6 @@ fn a_start_folder_whose_name_is_not_utf8_opens() {
     use std::os::unix::ffi::OsStrExt;
     let dir = fixture("startarg").join(std::ffi::OsStr::from_bytes(b"s\xff"));
     fs::create_dir_all(&dir).unwrap();
-    assert!(crate::resolve(dir.as_os_str()).is_ok(), "B37");
+    assert!(crate::resolve(dir.as_os_str(), None).is_ok(), "B37");
     let _ = fs::remove_dir_all(dir.parent().unwrap());
 }

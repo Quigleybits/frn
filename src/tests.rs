@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 mod basics;
 mod boundary;
 mod edit_prompts;
+mod editor_cli;
 mod editor_nav;
 mod fields;
 #[cfg(feature = "git")]

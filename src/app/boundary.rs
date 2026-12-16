@@ -76,6 +76,13 @@ pub(crate) fn live_path(f: &fs::File) -> io::Result<PathBuf> {
     Err(crate::fsio::other("it moved or was removed"))
 }
 
+/// Pins the folder at `path` with no symlink in the whole path.
+#[inline(never)]
+fn open_exact(path: &Path) -> io::Result<fs::File> {
+    let flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+    openat2_raw(libc::AT_FDCWD, &crate::fsio::cstring(path)?, flags, libc::RESOLVE_NO_SYMLINKS)
+}
+
 /// Result of pinning a boundary directory off the UI thread.
 pub(crate) enum ResolveDir {
     Ok(RootPin),
@@ -124,7 +131,9 @@ pub(crate) fn pin_dir(
     no_symlinks: bool,
     from_child: Option<&fs::File>,
 ) -> ResolveDir {
-    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    use std::os::unix::io::AsRawFd;
+    // `openat` gives no ENOSYS here, so one table serves both calls.
+    let refused = |e: io::Error| classify_openat2_err(e.raw_os_error().unwrap_or(libc::EIO));
     if let Some(exp) = expected {
         let Ok((edev, eino, _)) = ident(&exp.fd) else { return ResolveDir::Transient };
         if (edev, eino) != exp.id {
@@ -138,28 +147,15 @@ pub(crate) fn pin_dir(
     let file = if let Some(child_fd) = from_child {
         let parent_f = match open_at(child_fd.as_raw_fd(), Path::new(".."), libc::O_PATH | libc::O_DIRECTORY) {
             Ok(f) => f,
-            Err(e) => {
-                return match e.raw_os_error() {
-                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EACCES | libc::EPERM) => {
-                        ResolveDir::Permanent(None)
-                    }
-                    _ => ResolveDir::Transient,
-                };
-            }
+            Err(e) => return refused(e),
         };
         let Ok(p_real) = fs::read_link(fd_path(&parent_f)) else { return ResolveDir::Transient };
         if !p_real.is_absolute() || p_real != path {
             return ResolveDir::Permanent(None);
         }
-        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return ResolveDir::Permanent(None) };
-        let via_path = match openat2_raw(
-            libc::AT_FDCWD,
-            &c,
-            (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
-            libc::RESOLVE_NO_SYMLINKS,
-        ) {
+        let via_path = match open_exact(path) {
             Ok(f) => f,
-            Err(e) => return classify_openat2_err(e.raw_os_error().unwrap_or(libc::EIO)),
+            Err(e) => return refused(e),
         };
         let (Ok((d1, i1, _)), Ok((d2, i2, _))) = (ident(&parent_f), ident(&via_path)) else {
             return ResolveDir::Transient;
@@ -173,27 +169,14 @@ pub(crate) fn pin_dir(
             Err(_) => return ResolveDir::Transient,
         }
     } else if no_symlinks {
-        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return ResolveDir::Permanent(None) };
-        match openat2_raw(
-            libc::AT_FDCWD,
-            &c,
-            (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
-            libc::RESOLVE_NO_SYMLINKS,
-        ) {
+        match open_exact(path) {
             Ok(f) => f,
-            Err(e) => return classify_openat2_err(e.raw_os_error().unwrap_or(libc::EIO)),
+            Err(e) => return refused(e),
         }
     } else {
         match open_at(libc::AT_FDCWD, path, libc::O_PATH | libc::O_DIRECTORY) {
             Ok(f) => f,
-            Err(e) => {
-                return match e.raw_os_error() {
-                    Some(libc::ENOTDIR | libc::ENOENT | libc::ELOOP | libc::EACCES | libc::EPERM) => {
-                        ResolveDir::Permanent(None)
-                    }
-                    _ => ResolveDir::Transient,
-                };
-            }
+            Err(e) => return refused(e),
         }
     };
     let Ok((dev, ino, _)) = ident(&file) else { return ResolveDir::Transient };
@@ -231,28 +214,34 @@ pub(crate) fn pin_dir(
 /// navigation carry a verified `RootPin` forward without a second symlink-allowing lookup. Only literal absence at
 /// the initial `open_at` returns `StartErr::Missing`.
 pub(crate) fn canon_start_target(path: &Path) -> Result<(PathBuf, bool, Option<RootPin>), StartErr> {
+    match open_at(libc::AT_FDCWD, path, libc::O_PATH) {
+        Ok(f) => verified_start(f).map_err(StartErr::Failed),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(StartErr::Missing(e)),
+        Err(e) => Err(StartErr::Failed(e)),
+    }
+}
+
+/// The checks of `canon_start_target` on the item `f` that the path gave. A folder is pinned through `f` itself, and the
+/// folder of a file by its exact path, with no symlink in it. The file must then be the one in that folder.
+#[inline(never)]
+fn verified_start(f: fs::File) -> io::Result<(PathBuf, bool, Option<RootPin>)> {
     use std::os::unix::{fs::MetadataExt, io::AsRawFd};
-    let f = match open_at(libc::AT_FDCWD, path, libc::O_PATH) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(StartErr::Missing(e)),
-        Err(e) => return Err(StartErr::Failed(e)),
+    let changed = || crate::fsio::other("target file changed during parent lookup");
+    let pinned = |dir: &Path, exact: bool| match pin_dir(dir, None, exact, None) {
+        ResolveDir::Ok(pin) => Ok(pin),
+        ResolveDir::Permanent(Some(why)) => Err(io::Error::new(io::ErrorKind::Unsupported, why)),
+        _ => Err(crate::fsio::other("cannot verify the folder of the start target")),
     };
-    let meta = f.metadata().map_err(StartErr::Failed)?;
+    let meta = f.metadata()?;
     let id = (meta.dev(), meta.ino());
-    let real = fs::read_link(fd_path(&f)).map_err(StartErr::Failed)?;
-    if !real.is_absolute() {
-        return Err(StartErr::Failed(crate::fsio::other("cannot resolve start target")));
-    }
     if meta.is_dir() {
-        let dir_f =
-            open_at(libc::AT_FDCWD, &fd_path(&f), libc::O_PATH | libc::O_DIRECTORY).map_err(StartErr::Failed)?;
-        let (ddev, dino, _) = ident(&dir_f).map_err(StartErr::Failed)?;
-        if (ddev, dino) != id {
-            return Err(StartErr::Failed(crate::fsio::other("start folder changed during lookup")));
+        let pin = pinned(&fd_path(&f), false)?;
+        if pin.id != id {
+            return Err(crate::fsio::other("start folder changed during lookup"));
         }
-        let (mnt, mnt_unique) = mount_id(&dir_f).map_err(StartErr::Failed)?;
-        return Ok((real.clone(), true, Some(RootPin { real, id, mnt, mnt_unique, fd: Arc::new(dir_f) })));
+        return Ok((pin.real.clone(), true, Some(pin)));
     }
+    let real = fs::read_link(fd_path(&f))?;
     #[cfg(test)]
     {
         let hook = {
@@ -263,54 +252,42 @@ pub(crate) fn canon_start_target(path: &Path) -> Result<(PathBuf, bool, Option<R
             hook();
         }
     }
-    let Some(parent) = real.parent() else {
-        return Err(StartErr::Failed(crate::fsio::other("cannot verify parent folder")));
+    let (true, Some(parent), Some(leaf)) = (real.is_absolute(), real.parent(), real.file_name()) else {
+        return Err(crate::fsio::other("cannot resolve start target"));
     };
-    let Some(leaf_name) = real.file_name() else {
-        return Err(StartErr::Failed(crate::fsio::other("cannot verify target filename")));
+    let pin = pinned(parent, true)?;
+    let via_parent =
+        open_at(pin.fd.as_raw_fd(), Path::new(leaf), libc::O_PATH | libc::O_NOFOLLOW).map_err(|_| changed())?;
+    let there = via_parent.metadata()?;
+    // The path of `f` is read again last, so a move during the checks shows.
+    if (there.dev(), there.ino()) != id || !same_mount(&via_parent, &f)? || fs::read_link(fd_path(&f))? != real {
+        return Err(changed());
+    }
+    Ok((real, false, Some(pin)))
+}
+
+/// A start target that is not on the disk yet: its path in its folder, which is there, and the pin of that folder.
+/// `missing` is the error of the lookup. The name must be missing in the pinned folder too, so a link to a missing file
+/// is never taken for a new file.
+#[inline(never)]
+pub(crate) fn canon_new_target(path: &Path, missing: io::Error) -> io::Result<(PathBuf, RootPin)> {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    let bytes = path.as_os_str().as_bytes();
+    let cut = bytes.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    let (dir, leaf) = bytes.split_at(cut);
+    if matches!(leaf, b"" | b"." | b"..") {
+        return Err(missing);
+    }
+    let (dir, leaf) = (if cut == 0 { b"." } else { dir }, Path::new(std::ffi::OsStr::from_bytes(leaf)));
+    // The lookup of `path` went through this folder, so a folder that is refused here is not there.
+    let ResolveDir::Ok(pin) = pin_dir(Path::new(std::ffi::OsStr::from_bytes(dir)), None, false, None) else {
+        return Err(missing);
     };
-    let c_parent = crate::fsio::cstring(parent).map_err(StartErr::Failed)?;
-    let pfile = openat2_raw(
-        libc::AT_FDCWD,
-        &c_parent,
-        (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
-        libc::RESOLVE_NO_SYMLINKS,
-    )
-    .map_err(|e| {
-        if e.raw_os_error() == Some(libc::ENOSYS) {
-            StartErr::Failed(io::Error::new(io::ErrorKind::Unsupported, OPENAT2_UNSUPPORTED))
-        } else {
-            StartErr::Failed(e)
-        }
-    })?;
-    let (pdev, pino, _) = ident(&pfile).map_err(StartErr::Failed)?;
-    let preal = fs::read_link(fd_path(&pfile)).map_err(StartErr::Failed)?;
-    if !preal.is_absolute() || preal != parent {
-        return Err(StartErr::Failed(crate::fsio::other("parent folder changed during lookup")));
+    match open_at(pin.fd.as_raw_fd(), leaf, libc::O_PATH | libc::O_NOFOLLOW) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((pin.real.join(leaf), pin)),
+        Err(e) => Err(e),
+        Ok(_) => Err(crate::fsio::other("a link to a missing file")),
     }
-    let leaf_via_parent = open_at(pfile.as_raw_fd(), Path::new(leaf_name), libc::O_PATH | libc::O_NOFOLLOW)
-        .map_err(|_| StartErr::Failed(crate::fsio::other("target file changed during parent lookup")))?;
-    let lmeta = leaf_via_parent.metadata().map_err(StartErr::Failed)?;
-    if (lmeta.dev(), lmeta.ino()) != id {
-        return Err(StartErr::Failed(crate::fsio::other("target file changed during parent lookup")));
-    }
-    match same_mount(&leaf_via_parent, &f) {
-        Ok(true) => {}
-        Ok(false) => return Err(StartErr::Failed(crate::fsio::other("target file changed during parent lookup"))),
-        Err(e) => return Err(StartErr::Failed(e)),
-    }
-    drop(leaf_via_parent);
-    let f_still = fs::read_link(fd_path(&f)).map_err(StartErr::Failed)?;
-    drop(f);
-    if f_still != real {
-        return Err(StartErr::Failed(crate::fsio::other("target path moved during parent lookup")));
-    }
-    let (pmnt, pmnt_unique) = mount_id(&pfile).map_err(StartErr::Failed)?;
-    Ok((
-        real,
-        false,
-        Some(RootPin { real: preal, id: (pdev, pino), mnt: pmnt, mnt_unique: pmnt_unique, fd: Arc::new(pfile) }),
-    ))
 }
 
 /// Result of verifying an open file or directory descriptor against a pinned `RootPin`.
@@ -341,9 +318,6 @@ pub(crate) fn beneath(root: &RootPin, obj: &fs::File) -> Beneath {
         Ok(_) => return Beneath::Replaced,
         Err(e) => return Beneath::Unchecked(e),
     }
-    let Ok(c_root) = std::ffi::CString::new(root.real.as_os_str().as_bytes()) else {
-        return Beneath::Replaced;
-    };
     let cur_root = {
         #[cfg(test)]
         let injected = {
@@ -354,12 +328,7 @@ pub(crate) fn beneath(root: &RootPin, obj: &fs::File) -> Beneath {
         let injected: Option<i32> = None;
         match injected {
             Some(code) => Err(crate::fsio::os_err(code)),
-            None => openat2_raw(
-                libc::AT_FDCWD,
-                &c_root,
-                (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
-                libc::RESOLVE_NO_SYMLINKS,
-            ),
+            None => open_exact(&root.real),
         }
     };
     let cur_root = match cur_root {

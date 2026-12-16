@@ -78,7 +78,7 @@ const USAGE: &str = concat!(
     "frn ",
     env!("CARGO_PKG_VERSION"),
     " - fast Linux terminal file browser and editor\n\n",
-    "Usage: frn [OPTIONS] [PATH | FILE[:LINE[:COL]]]\n\n",
+    "Usage: frn [OPTIONS] [+LINE[:COL]] [PATH | FILE[:LINE[:COL]]]\n\n",
     "Options:\n",
     "  --theme <ansi|mocha|mono>  Color palette: ansi (default) uses the terminal palette\n",
     "                             (or FRN_THEME; NO_COLOR selects mono)\n",
@@ -91,7 +91,7 @@ const USAGE: &str = concat!(
 pub enum CliAction {
     Version,
     Help,
-    Run { path: Option<OsString>, theme: Option<String>, write_cwd: Option<PathBuf> },
+    Run { path: Option<OsString>, pos: Option<buffer::Pos>, theme: Option<String>, write_cwd: Option<PathBuf> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,6 +99,8 @@ pub struct StartTarget {
     pub root: PathBuf,
     pub open: Option<(PathBuf, Option<buffer::Pos>)>,
     pub(crate) root_pin: Option<app::RootPin>,
+    /// The file of `open` is not on the disk yet.
+    pub new: bool,
 }
 
 fn clean_os(arg: &OsStr) -> String {
@@ -132,46 +134,47 @@ fn clean_os(arg: &OsStr) -> String {
     out
 }
 
+/// Reads the arguments. After the first `--`, one more `--` right behind it is skipped when an argument follows, because
+/// a launcher puts its own `--` before the one of `sudoedit`. `+LINE[:COL]` before the path, on either side of `--`, is
+/// the place in it, as `less` gives it. With no path after it, it is a file name.
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, String> {
     let mut iter = args.into_iter().skip(1);
-    let (mut path, mut theme, mut write_cwd, mut literal) = (None, None, None, false);
+    let (mut path, mut pos, mut theme, mut write_cwd) = (None, None, None, None);
+    // `spare` is a skipped `--` or a `+LINE`: the file name when no path comes after it.
+    let (mut spare, mut literal, mut extra) = (None, false, false);
     while let Some(arg) = iter.next() {
+        if std::mem::take(&mut extra) && arg == "--" {
+            spare = Some(arg);
+            continue;
+        }
         if !literal && let Some(s) = arg.to_str() {
-            match s {
-                "--" => {
+            let (name, value) = s.split_once('=').map_or((s, None), |(name, value)| (name, Some(value)));
+            match (name, value) {
+                ("--", None) => {
                     literal = true;
+                    extra = path.is_none() && pos.is_none();
                     continue;
                 }
-                "-V" | "--version" => return Ok(CliAction::Version),
-                "-h" | "--help" => return Ok(CliAction::Help),
-                "--theme" => {
-                    let val = iter.next().ok_or_else(|| "missing value for --theme".to_string())?;
-                    theme = Some(val.to_string_lossy().into_owned());
-                    continue;
-                }
-                "--write-cwd" => {
-                    if write_cwd.is_some() {
+                ("-V" | "--version", None) => return Ok(CliAction::Version),
+                ("-h" | "--help", None) => return Ok(CliAction::Help),
+                ("--theme" | "--write-cwd", _) => {
+                    let cwd = name == "--write-cwd";
+                    if cwd && write_cwd.is_some() {
                         return Err("duplicate --write-cwd".into());
                     }
-                    let val = iter.next().ok_or_else(|| "missing value for --write-cwd".to_string())?;
-                    if val.is_empty() {
+                    let Some(val) = (match value {
+                        Some(val) => Some(val.into()),
+                        None => iter.next(),
+                    }) else {
+                        return Err(format!("missing value for {name}"));
+                    };
+                    if !cwd {
+                        theme = Some(val.to_string_lossy().into_owned());
+                    } else if val.is_empty() {
                         return Err("empty path for --write-cwd".into());
+                    } else {
+                        write_cwd = Some(PathBuf::from(val));
                     }
-                    write_cwd = Some(PathBuf::from(val));
-                    continue;
-                }
-                _ if let Some(val) = s.strip_prefix("--theme=") => {
-                    theme = Some(val.to_string());
-                    continue;
-                }
-                _ if let Some(val) = s.strip_prefix("--write-cwd=") => {
-                    if write_cwd.is_some() {
-                        return Err("duplicate --write-cwd".into());
-                    }
-                    if val.is_empty() {
-                        return Err("empty path for --write-cwd".into());
-                    }
-                    write_cwd = Some(PathBuf::from(val));
                     continue;
                 }
                 _ if s.starts_with('-') && s != "-" => {
@@ -183,15 +186,32 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction,
         if path.is_some() {
             return Err(format!("unexpected extra argument '{}'", clean_os(&arg)));
         }
+        if pos.is_none() {
+            pos = arg.to_str().and_then(|s| s.strip_prefix('+')).and_then(buffer::place);
+            if pos.is_some() {
+                spare = Some(arg);
+                continue;
+            }
+        }
         path = Some(arg);
     }
-    Ok(CliAction::Run { path, theme, write_cwd })
+    if path.is_none() && spare.is_some() {
+        (path, pos) = (spare, None);
+    }
+    Ok(CliAction::Run { path, pos, theme, write_cwd })
+}
+
+/// Ends frn before its session with the line of `e` and status 2. An ending signal still ends frn during the write.
+#[inline(never)]
+fn refuse(e: &str) -> ! {
+    input::with_endings_open(|| say(2, &format!("frn: {e}\n")));
+    std::process::exit(2);
 }
 
 fn main() {
     // The help, the version and the errors of the arguments go out before frn blocks its signals, so Ctrl-C and TERM
     // end frn also when stdout or stderr takes no bytes.
-    let (path, theme_flag, write_cwd_path) = match parse_args(std::env::args_os()) {
+    let (path, pos, theme_flag, write_cwd_path) = match parse_args(std::env::args_os()) {
         Ok(CliAction::Version) => {
             say(1, concat!("frn ", env!("CARGO_PKG_VERSION"), "\n"));
             return;
@@ -200,32 +220,22 @@ fn main() {
             say(1, USAGE);
             return;
         }
-        Ok(CliAction::Run { path, theme, write_cwd }) => (path, theme, write_cwd),
-        Err(e) => {
-            say(2, &format!("frn: {e}\n"));
-            std::process::exit(2);
-        }
+        Ok(CliAction::Run { path, pos, theme, write_cwd }) => (path, pos, theme, write_cwd),
+        Err(e) => refuse(&e),
     };
     let env_theme = std::env::var("FRN_THEME").ok();
     let no_color = std::env::var_os("NO_COLOR");
     match ui::resolve_theme(theme_flag.as_deref(), env_theme.as_deref(), no_color.as_deref()) {
         Ok(t) => ui::set_theme(t),
-        Err(e) => {
-            say(2, &format!("frn: {e}\n"));
-            std::process::exit(2);
-        }
+        Err(e) => refuse(&e),
     }
     // Before any thread starts, so only the main loop takes the signals of frn.
     if let Err(e) = input::block_signals() {
-        say(2, &format!("frn: cannot block the signals of frn: {e}\n"));
-        std::process::exit(2);
+        refuse(&format!("cannot block the signals of frn: {e}"));
     }
-    let target = match start(path.as_deref().unwrap_or(".".as_ref()), START) {
+    let target = match start(path.as_deref().unwrap_or(".".as_ref()), pos, START) {
         Ok(target) => target,
-        Err(e) => {
-            input::with_endings_open(|| say(2, &format!("frn: {e}\n")));
-            std::process::exit(2);
-        }
+        Err(e) => refuse(&e),
     };
     let (restored, outcome) = run(target);
     let code = finish(restored, outcome, write_cwd_path.as_deref(), &mut tell);
@@ -282,69 +292,63 @@ fn finish(
 
 /// The start target, read on its own thread, so a slow mount that does not answer ends frn with an error.
 /// The terminal is not raw yet, so Ctrl-C works while frn waits.
-fn start(arg: &OsStr, limit: Duration) -> Result<StartTarget, String> {
+fn start(arg: &OsStr, pos: Option<buffer::Pos>, limit: Duration) -> Result<StartTarget, String> {
     let (tx, rx) = slow::once();
     let arg = arg.to_os_string();
-    slow::spawn(&PathBuf::from(&arg), move || tx.send(resolve(&arg)));
+    slow::spawn(&PathBuf::from(&arg), move || tx.send(resolve(&arg, pos)));
     input::with_endings_open(|| rx.recv_timeout(limit))
         .unwrap_or_else(|_| Err("the start folder does not answer".into()))
 }
 
-/// Resolves a CLI target: a folder, a file, or `file:line[:col]`. Checks the literal path first so filenames holding
-/// colons work cleanly, pinning the folder descriptor (`RootPin`) once through `O_PATH` so startup preserves root
-/// identity and `no_symlinks` without a second symlink-allowing lookup.
+/// Resolves a CLI target: a folder, a file, `file:line[:col]`, or a new file in a folder that is there. Checks the
+/// literal path first so filenames holding colons work cleanly, pinning the folder descriptor (`RootPin`) once through
+/// `O_PATH` so startup preserves root identity and `no_symlinks` without a second symlink-allowing lookup. With the
+/// place `pos` of a `+LINE`, the path is only literal.
 #[inline(never)]
-fn resolve(arg: &OsStr) -> Result<StartTarget, String> {
-    let as_target = |(path, is_dir, root_pin): (PathBuf, bool, Option<app::RootPin>),
-                     pos: Option<buffer::Pos>|
-     -> Result<StartTarget, String> {
-        if is_dir {
-            if pos.is_some() {
-                return Err(format!("{} is a folder, not a file", clean_os(arg)));
-            }
-            return Ok(StartTarget { root: path, open: None, root_pin });
+fn resolve(arg: &OsStr, mut pos: Option<buffer::Pos>) -> Result<StartTarget, String> {
+    let fail = |e: io::Error| format!("{}: {e}", clean_os(arg));
+    let mut found = app::canon_start_target(Path::new(arg));
+    if pos.is_none()
+        && let Err(app::StartErr::Missing(_)) = found
+        && let Some((file, at)) = arg.to_str().and_then(pathbar::split_place)
+    {
+        let placed = app::canon_start_target(Path::new(file));
+        if !matches!(placed, Err(app::StartErr::Missing(_))) {
+            (found, pos) = (placed, Some(at));
         }
-        let root = path.parent().ok_or_else(|| format!("{} has no parent folder", clean_os(arg)))?.to_path_buf();
-        Ok(StartTarget { root, open: Some((path, pos)), root_pin })
-    };
-    match app::canon_start_target(Path::new(arg)) {
-        Ok(found) => as_target(found, None),
-        Err(app::StartErr::Missing(first_err)) => {
-            if let Some(s) = arg.to_str()
-                && let Some((file_part, pos)) = pathbar::split_place(s)
-            {
-                match app::canon_start_target(Path::new(file_part)) {
-                    Ok(found) => return as_target(found, Some(pos)),
-                    Err(app::StartErr::Failed(err)) => return Err(format!("{}: {err}", clean_os(arg))),
-                    Err(app::StartErr::Missing(_)) => {}
-                }
-            }
-            Err(format!("{}: {first_err}", clean_os(arg)))
-        }
-        Err(app::StartErr::Failed(err)) => Err(format!("{}: {err}", clean_os(arg))),
     }
+    let (path, is_dir, root_pin) = match found {
+        Ok(found) => found,
+        Err(app::StartErr::Missing(e)) => {
+            let (path, pin) = app::canon_new_target(Path::new(arg), e).map_err(fail)?;
+            return Ok(StartTarget {
+                root: pin.real.clone(),
+                open: Some((path, None)),
+                root_pin: Some(pin),
+                new: true,
+            });
+        }
+        Err(app::StartErr::Failed(e)) => return Err(fail(e)),
+    };
+    if is_dir {
+        if pos.is_some() {
+            return Err(format!("{} is a folder, not a file", clean_os(arg)));
+        }
+        return Ok(StartTarget { root: path, open: None, root_pin, new: false });
+    }
+    // A file always has a folder above it.
+    let root = path.parent().unwrap_or(&path).to_path_buf();
+    Ok(StartTarget { root, open: Some((path, pos)), root_pin, new: false })
 }
 
 /// Writes the final tree root to `dest` for shell `cd`-on-exit wrappers without following symlinks.
 #[inline(never)]
 pub fn write_cwd(dest: &Path, root: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::{ffi::OsStrExt, io::FromRawFd};
-    let c = CString::new(dest.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    // SAFETY: `O_NOFOLLOW` refuses symlinks at `dest`, `O_NONBLOCK` keeps a FIFO from blocking, and no `O_TRUNC`
-    // leaves an existing file intact until the opened descriptor is checked; mode 0600 keeps a new path private.
-    let fd = unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is a newly opened descriptor owned exclusively here.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    use std::os::unix::ffi::OsStrExt;
+    // `O_NOFOLLOW` refuses symlinks at `dest`, `O_NONBLOCK` keeps a FIFO from blocking, and no `O_TRUNC` leaves an
+    // existing file intact until the opened descriptor is checked. `open_at` gives a new path the private mode 0600.
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK | libc::O_NOFOLLOW;
+    let mut file = fsio::open_at(libc::AT_FDCWD, dest, flags)?;
     // Check the opened descriptor itself, so a non-regular file at `dest` is never truncated or written.
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing to write cwd to a non-regular file"));
@@ -608,7 +612,7 @@ fn run(target: StartTarget) -> (io::Result<()>, io::Result<Option<PathBuf>>) {
     };
     // SIGWINCH is caught from here on, so a resize during the start is read now.
     terminal.resized();
-    let mut app = app::App::new_at_verified(target.root, target.root_pin, true, target.open);
+    let mut app = app::App::new_at_verified(target.root, target.root_pin, true, target.open, target.new);
     app.keymap = keymap;
     if app.msg.is_none() {
         app.msg = app.keymap.warn.take().map(|warn| (warn, app::Tone::Bad));
