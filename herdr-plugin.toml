@@ -1,0 +1,40 @@
+id = "quigleybits.frn"
+name = "frn"
+version = "0.1.7"
+min_herdr_version = "0.9.0"
+platforms = ["linux"]
+description = "Sub-megabyte Linux terminal file manager, editor, and sandboxed git UI in a Herdr pane."
+
+[[build]]
+platforms = ["linux"]
+command = ["bash", "contrib/herdr-install.sh"]
+
+[[panes]]
+id = "split"
+title = "frn"
+placement = "split"
+command = ["contrib/herdr-action.sh", "launch"]
+
+[[panes]]
+id = "overlay"
+title = "frn"
+placement = "overlay"
+command = ["contrib/herdr-action.sh", "launch"]
+
+[[actions]]
+id = "toggle"
+title = "frn: toggle split"
+contexts = ["pane", "workspace"]
+command = ["contrib/herdr-action.sh", "toggle"]
+
+[[actions]]
+id = "open"
+title = "frn: open split"
+contexts = ["pane", "workspace"]
+command = ["contrib/herdr-action.sh", "open"]
+
+[[actions]]
+id = "overlay"
+title = "frn: open overlay"
+contexts = ["pane", "workspace"]
+command = ["contrib/herdr-action.sh", "overlay"]
