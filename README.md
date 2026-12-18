@@ -1,4 +1,4 @@
-# frn
+# <img src="contrib/frn.svg" alt="frn logo" width="40" height="40" align="absmiddle"> frn
 
 *`frn` stands for **file right now**. The branching frond in the logo echoes the file tree.*
 
