@@ -22,6 +22,7 @@
 - The git UI requires unprivileged user namespaces and a non-root user, so inside restricted or root containers the git UI stays off.
 
 ## Install
+- mise (Omarchy / Linux, 1-line pre-built binary, verifies GitHub API SHA-256 digest): `mise use -g github:Quigleybits/frn`
 - GitHub Release tarball (verified with SHA256SUMS): https://github.com/Quigleybits/frn/releases
 - Cargo: `cargo install frn --locked` (or slim: `FRN_SLIM=1 RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" cargo install frn --locked`)
 

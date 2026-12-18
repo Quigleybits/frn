@@ -108,28 +108,39 @@
     .hero {
       display: grid;
       grid-template-columns: minmax(0, 1fr) 42%;
-      gap: clamp(2rem, 3.6vw, 3.25rem) 7%;
-      padding-block: clamp(2.5rem, 4vw, 3.75rem);
+      gap: 2rem 7%;
+      padding-block: clamp(2.5rem, 8vw - 4rem, 3.75rem);
     }
     .hero-copy { align-self: end; }
     .hero h1 {
       display: flex;
       align-items: center;
       gap: .18em;
-      font: 700 clamp(4rem, 7.5vw, 6.25rem)/1 var(--mono);
+      font: 700 clamp(4rem, 7vw, 6rem)/1 var(--mono);
       letter-spacing: -.075em;
     }
     .hero h1 img { width: .94em; height: .94em; }
     .pitch {
       max-width: 18ch;
-      margin: 1.4rem 0 1rem;
+      margin: 1.1rem 0 .8rem;
       font-size: clamp(2rem, 4vw, 3.45rem);
       font-weight: 700;
       letter-spacing: -.045em;
       line-height: 1.04;
     }
     .summary { max-width: 46ch; color: var(--muted); font-size: clamp(1rem, 1.4vw, 1.16rem); text-wrap: balance; }
-    .actions { gap: .6rem clamp(.85rem, 1.6vw, 1.5rem); margin-top: 1.8rem; }
+    .quick-install, .actions { max-width: 28rem; }
+    .quick-install {
+      display: flex;
+      align-items: center;
+      gap: .65rem;
+      padding: .4rem .45rem .4rem 1rem;
+      margin-top: 1.4rem;
+    }
+    .quick-install::before { content: "$" / ""; color: var(--accent); font: 1rem var(--mono); }
+    .quick-install code { color: var(--ink); font-size: .9rem; }
+    .quick-install button { margin-left: auto; }
+    .actions { gap: .6rem .85rem; justify-content: space-between; margin-top: 1rem; }
     .actions a, .play {
       display: inline-flex;
       align-items: center;
@@ -194,6 +205,7 @@
     .section .intro { max-width: 78ch; margin-bottom: 1.5rem; color: var(--muted); text-wrap: pretty; }
     .install-grid, .features { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.3rem; }
     .install-grid { align-items: start; }
+    .mise-install { grid-column: 1 / -1; }
     .command { border: 1px solid var(--line); border-radius: .4rem; background: #0a0f12; }
     .command-header {
       flex-wrap: nowrap;
@@ -251,12 +263,22 @@
     .platforms tr > :nth-child(2) { background: #132022; }
     footer { padding-block: 1.4rem 2rem; }
     .footer-links a:last-child { margin-left: auto; }
+    @media (min-width: 48rem) {
+      .mise-install .command { display: flex; align-items: center; gap: .5rem; padding-inline: 1rem .85rem; }
+      .mise-install .command-header { display: contents; }
+      .mise-install h3 { padding-right: 1.5rem; border-right: 1px solid var(--line); line-height: 2rem; }
+      .mise-install button { order: 1; margin-left: auto; }
+    }
     @media (max-width: 60rem) {
       .comparison th, .comparison td { padding: .65rem .6rem; }
       .comparison { min-width: 48rem; font-size: .86rem; }
       .comparison th:first-child { width: 9.4rem; }
       .actions { column-gap: .9rem; }
       .actions a { font-size: .81rem; }
+      .quick-install { padding: .3rem .3rem .3rem .65rem; gap: .45rem; }
+      .quick-install::before { display: none; }
+      .quick-install code { font-size: clamp(.65rem, 4.5vw - .32rem, .9rem); }
+      .quick-install button { min-width: 4.25rem; padding-inline: .22rem; font-size: .75rem; }
       .stats { column-gap: 1rem; }
       .install-grid { grid-template-columns: minmax(0, 1fr); }
     }
@@ -289,9 +311,9 @@
     @media (max-width: 32rem) {
       .hero { padding-block: 2rem 2.5rem; gap: 1.7rem; }
       .hero h1 { font-size: 4.25rem; }
-      .pitch { margin: 1.1rem 0 .8rem; }
       .summary { line-height: 1.52; }
-      .actions { margin-top: 1.2rem; gap: .35rem .6rem; justify-content: space-between; }
+      .quick-install { margin-top: 1.15rem; }
+      .actions { margin-top: .85rem; gap: .35rem .6rem; }
       .actions .primary { padding-inline: .8rem; }
       .actions .primary svg { display: none; }
       .media-bar { font-size: .71rem; padding-inline: .7rem; }
@@ -315,6 +337,8 @@
       .media-bar { gap: .35rem; padding-inline: .5rem; }
       .play { font-size: .78rem; }
       .still svg { display: none; }
+      .quick-install { padding-left: .35rem; gap: .25rem; }
+      .quick-install button { min-width: 3.45rem; font-size: .63rem; }
       pre { font-size: .78rem; padding: .75rem .57rem; }
     }
   </style>
@@ -339,6 +363,10 @@
         <h1><img src="assets/frn.svg" alt="" width="128" height="128">frn</h1>
         <p class="pitch">Plain and Folio for the terminal pane</p>
         <p class="summary">Browse files, edit text, and review git changes in one <span class="unit">sub-1 MB</span> Linux binary. A CUA editor, sandboxed git, and live <span class="unit">ANSI-16</span> themes with zero config.</p>
+        <div class="command quick-install">
+          <code id="quick-command">mise use -g github:Quigleybits/frn</code>
+          <button type="button" aria-live="polite" aria-label="Copy mise install command" data-copy="quick-command" hidden>Copy</button>
+        </div>
         <div class="actions">
           <a class="primary" href="#install">Install v0.1.7 <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v13m-5-5 5 5 5-5M4 20h16"/></svg></a>
           <a href="https://github.com/Quigleybits/frn">GitHub</a>
@@ -390,9 +418,19 @@
     <section class="section" id="install" aria-labelledby="install-heading">
       <h2 id="install-heading">Install frn v0.1.7</h2>
       <div class="install-grid">
+        <div class="mise-install">
+          <div class="command">
+            <div class="command-header">
+              <h3 id="mise-heading">mise (Omarchy / Linux)</h3>
+              <button type="button" aria-live="polite" aria-label="Copy mise install command" data-copy="mise-command" hidden>Copy</button>
+            </div>
+            <pre aria-labelledby="mise-heading"><code id="mise-command">mise use -g github:Quigleybits/frn</code></pre>
+          </div>
+          <p class="requirements">mise checks the SHA-256 digest from GitHub’s Releases API and installs only <code>frn</code>. Use the tarball for manual <code>SHA256SUMS</code> checks, <code>frn.desktop</code> or <code>frn-cd.sh</code>.</p>
+        </div>
         <div class="command">
           <div class="command-header">
-            <h3 id="binary-heading">Pre-built Linux x86_64</h3>
+            <h3 id="binary-heading">GitHub Release tarball</h3>
             <button type="button" aria-live="polite" aria-label="Copy pre-built install command" data-copy="binary-command" hidden>Copy</button>
           </div>
           <pre aria-labelledby="binary-heading"><code id="binary-command">ver=0.1.7
