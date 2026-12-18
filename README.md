@@ -44,6 +44,15 @@ Kernel notes: `frn0` needs Linux `5.19+` (Landlock ABI 2) to save, create, renam
 
 ## Install
 
+**`mise` (Omarchy / Linux — 1 line, pre-built binary):**
+
+```sh
+mise use -g github:Quigleybits/frn
+```
+
+Omarchy’s bundled `mise` automatically checks the Linux `x86_64` tarball against the GitHub Releases API’s SHA-256 digest and installs just `frn` in seconds without Cargo, the Arch User Repository, or `sudo`.
+Use the tarball below to check `SHA256SUMS` yourself or extract `frn.desktop`, `frn.svg`, and `frn-cd.sh` alongside the binary.
+
 **Pre-built Linux binary (GitHub Releases):**
 
 ```sh
