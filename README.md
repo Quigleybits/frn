@@ -72,7 +72,25 @@ grep -F "  $tgz" SHA256SUMS | sha256sum -c - &&
 herdr plugin install Quigleybits/frn
 ```
 
-Requires Herdr `0.9.0+`, Linux `x86_64`, `glibc 2.36+`, `git`, `bash 4.3+` (namerefs), `curl`, GNU `tar`, `gzip`, GNU `coreutils`, `util-linux` (`flock`, optional if `python3` is present), and `jq` or `python3` on `PATH`. Directory paths must be valid UTF-8 (a directory name containing literal `U+FFFD` requires live `/proc/<pid>/cwd` byte verification; unverified non-UTF-8 paths are refused). Checks the release tarball against `SHA256SUMS` from the same GitHub Release (no separate signature check), installs `bin/frn` into the plugin root, and adds `frn: toggle split`, `frn: open split`, and `frn: open overlay` actions (`quigleybits.frn.toggle`, `quigleybits.frn.open`, `quigleybits.frn.overlay` in `~/.config/herdr/config.toml`). Opening actions resolve the active pane's live directory; `toggle` tracks the most recently recorded plugin split in the current tab (if two splits are opened manually, `toggle` targets the newest one), compares the foreground process's resolved `argv[0]` path plus pane/terminal ID and `plugin pane focus`, and sends `Ctrl-Q` (unsaved editor edits show the Save / Discard / Cancel prompt while unfinished filter or prompt fields can close). If reinstalling or updating changes the plugin binary path while an older split is open, close the older split manually with `Ctrl-Q`.
+Herdr does not auto-bind plugin keys. Add bindings to `~/.config/herdr/config.toml`:
+
+```toml
+[[keys.command]]
+key = "prefix+f"
+type = "plugin_action"
+command = "quigleybits.frn.toggle"
+description = "frn: toggle split"
+
+[[keys.command]]
+key = "prefix+shift+f"
+type = "plugin_action"
+command = "quigleybits.frn.overlay"
+description = "frn: open overlay"
+```
+
+Then run `herdr server reload-config` (or use Herdr's reload key). You can also bind `quigleybits.frn.open` for a non-toggling split, or run actions directly via `herdr plugin action invoke quigleybits.frn.toggle` (or `.open` / `.overlay`).
+
+Requires Herdr `0.9.0+`, Linux `x86_64`, `glibc 2.36+`, `git`, `bash 4.3+` (namerefs), `curl`, GNU `tar`, `gzip`, GNU `coreutils`, `util-linux` (`flock`, optional if `python3` is present), and `jq` or `python3` on `PATH`. Directory paths must be valid UTF-8 (a directory name containing literal `U+FFFD` requires live `/proc/<pid>/cwd` byte verification; unverified non-UTF-8 paths are refused). Checks the release tarball against `SHA256SUMS` from the same GitHub Release (no separate signature check), installs `bin/frn` into the plugin root, and adds `frn: toggle split`, `frn: open split`, and `frn: open overlay` actions (`quigleybits.frn.toggle`, `quigleybits.frn.open`, `quigleybits.frn.overlay`). Opening actions resolve the active pane's live directory; `toggle` tracks the most recently recorded plugin split in the current tab (if two splits are opened manually, `toggle` targets the newest one), compares the foreground process's resolved `argv[0]` path plus pane/terminal ID and `plugin pane focus`, and sends `Ctrl-Q` (unsaved editor edits show the Save / Discard / Cancel prompt while unfinished filter or prompt fields can close). If reinstalling or updating changes the plugin binary path while an older split is open, close the older split manually with `Ctrl-Q`.
 
 **Cargo (`crates.io`):**
 
