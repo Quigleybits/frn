@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>frn security | Opening untrusted folders and Git repos on Linux</title>
+  <meta name="description" content="How frn protects your files and terminal in unfamiliar repositories. Check Linux and Landlock requirements, see 12 protections and learn where the Git sandbox ends.">
+  <meta name="theme-color" content="#0e1215">
+  <link rel="canonical" href="https://quigleybits.github.io/frn/security/">
+  <link rel="icon" type="image/svg+xml" href="../assets/frn.svg">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="frn">
+  <meta property="og:title" content="frn security | Treat every folder you open as hostile">
+  <meta property="og:description" content="12 protections for browsing, editing and running Git in untrusted Linux folders, with kernel requirements and sandbox limits.">
+  <meta property="og:url" content="https://quigleybits.github.io/frn/security/">
+  <meta property="og:image" content="https://quigleybits.github.io/frn/assets/frn-security-x-article-cover.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="2000">
+  <meta property="og:image:height" content="800">
+  <meta property="og:image:alt" content="Every folder treated as hostile. Six layers of protection in frn v0.1.7, from folder checks to sandboxed Git and key bindings.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="frn security | Treat every folder you open as hostile">
+  <meta name="twitter:description" content="12 protections for browsing, editing and running Git in untrusted Linux folders, with kernel requirements and sandbox limits.">
+  <meta name="twitter:image" content="https://quigleybits.github.io/frn/assets/frn-security-x-article-cover.png">
+  <meta name="twitter:image:alt" content="Every folder treated as hostile. Six layers of protection in frn v0.1.7, from folder checks to sandboxed Git and key bindings.">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "frn security | Treat every folder you open as hostile",
+    "description": "How frn protects your files and terminal in unfamiliar repositories. Check Linux and Landlock requirements, see 12 protections and learn where the Git sandbox ends.",
+    "url": "https://quigleybits.github.io/frn/security/",
+    "mainEntityOfPage": "https://quigleybits.github.io/frn/security/",
+    "image": "https://quigleybits.github.io/frn/assets/frn-security-x-article-cover.png",
+    "inLanguage": "en",
+    "isAccessibleForFree": true,
+    "author": { "@type": "Person", "name": "quigleyBits", "url": "https://github.com/Quigleybits" },
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "frn",
+      "softwareVersion": "0.1.7",
+      "operatingSystem": "Linux x86_64",
+      "applicationCategory": "DeveloperApplication",
+      "url": "https://github.com/Quigleybits/frn"
+    },
+    "isBasedOn": "https://github.com/Quigleybits/frn/blob/v0.1.7/docs/security.md"
+  }
+  </script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e1215;
+      --panel: #151c20;
+      --ink: #f1f5f6;
+      --muted: #afbdc5;
+      --line: #2c383f;
+      --accent: #94e2d5;
+      --bar-height: 4rem;
+      --mono: 'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+      font: 1rem/1.6 'Adwaita Sans', system-ui, sans-serif;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-padding-top: calc(var(--bar-height) + .75rem); }
+    body { margin: 0; color: var(--ink); background: var(--bg); }
+    h1, h2, h3, p, dl, dd { margin: 0; }
+    h1, h2, h3 { line-height: 1.13; text-wrap: balance; }
+    h1 { font-size: clamp(2.25rem, 4.1vw, 3.45rem); letter-spacing: -.045em; line-height: 1.04; }
+    h2 { font-size: clamp(1.8rem, 3vw, 2.35rem); letter-spacing: -.04em; }
+    h3 { display: flex; align-items: baseline; gap: .7rem; font-size: 1.1rem; line-height: 1.35; }
+    a { color: var(--accent); text-underline-offset: .22em; }
+    a:hover { color: var(--ink); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    ::selection { color: var(--bg); background: var(--accent); }
+    code, kbd { color: var(--accent); font: .91em var(--mono); overflow-wrap: anywhere; }
+    kbd { padding: .02em .3em; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; white-space: nowrap; }
+    p, dd { text-wrap: pretty; color: var(--muted); }
+    strong { color: var(--ink); }
+    .wrap { width: min(74rem, calc(100% - clamp(2.25rem, 9vw, 8rem))); margin-inline: auto; }
+    .skip { position: absolute; top: .6rem; left: 1rem; z-index: 21; }
+    .skip:not(:focus) { clip-path: inset(50%); }
+    .skip:focus { right: 1rem; padding: .4rem .8rem; text-align: center; background: var(--panel); }
+    .site-header { position: sticky; top: 0; z-index: 20; background: var(--bg); border-bottom: 1px solid var(--line); }
+    .bar, .brand, nav, .heading, .diagram span { display: flex; align-items: center; gap: .65rem; }
+    .bar, .heading, .diagram span { justify-content: space-between; }
+    .bar { min-height: var(--bar-height); }
+    .brand, nav a, .diagram { text-decoration: none; }
+    .brand { font: bold 1.15rem var(--mono); letter-spacing: -.05em; color: var(--ink); }
+    .brand span { font: .8rem var(--mono); color: var(--muted); letter-spacing: normal; }
+    nav { flex-wrap: wrap; gap: .35rem clamp(1rem, 2.6vw, 2rem); font: .875rem var(--mono); }
+    nav a { color: var(--muted); padding-block: .7rem; }
+    .brand:hover, nav a:hover { color: var(--accent); }
+
+    .hero {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 52%;
+      gap: 2rem 5%;
+      align-items: center;
+      padding-block: clamp(2rem, 4vw, 3.25rem);
+    }
+    .version { margin-bottom: 1.15rem; color: var(--accent); font: .94rem var(--mono); }
+    .summary { margin-top: 1.2rem; max-width: 45ch; font-size: clamp(1rem, 1.4vw, 1.16rem); }
+    .diagram { display: block; cursor: zoom-in; }
+    .diagram img { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: .6rem; }
+    .diagram:hover img { border-color: var(--accent); }
+    .diagram span { margin-top: .6rem; font: .8rem var(--mono); }
+    .diagram b { color: var(--muted); font-weight: 400; }
+
+    section, footer { border-top: 1px solid var(--line); padding-block: clamp(2rem, 3.4vw, 3rem); }
+    .heading { flex-wrap: wrap; margin-bottom: 1.35rem; }
+    .heading a { font-size: .9rem; }
+    table { width: 100%; border-spacing: 0; font-size: .96rem; }
+    th, td { padding: .63rem .95rem; text-align: left; border-bottom: 1px solid var(--line); }
+    th { font: 600 .9rem/1.5 var(--mono); }
+    thead th { background: var(--panel); }
+    tr > :nth-child(2) { color: var(--accent); background: #132022; font: .9rem/1.5 var(--mono); }
+    thead th:nth-child(2) { box-shadow: inset 0 2px var(--accent); font-weight: 600; }
+    .notes { margin-top: 1rem; font-size: .93rem; }
+    .notes p + p { margin-top: .35rem; }
+
+    .features {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 1px;
+      margin-top: 1.35rem;
+      border: 1px solid var(--line);
+      border-radius: .45rem;
+      overflow: hidden;
+      background: var(--line);
+    }
+    article {
+      display: grid;
+      grid-column: span 3;
+      grid-row: span 3;
+      grid-template-rows: subgrid;
+      row-gap: .95rem;
+      padding: clamp(1.15rem, 2vw, 1.65rem);
+      background: var(--panel);
+    }
+    h3 span { color: var(--accent); font: .9rem var(--mono); }
+    article dl {
+      display: grid;
+      grid-row: span 2;
+      grid-template-rows: subgrid;
+      grid-template-columns: auto 1fr;
+      gap: .65rem .85rem;
+      font-size: .96rem;
+    }
+    article dt { color: var(--accent); font: .82rem/1.85 var(--mono); }
+    .limits { display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem 3rem; margin-top: 1.35rem; }
+    .limits dt { font-weight: 650; margin-bottom: .25rem; }
+    .commands { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin-block: 1.35rem .8rem; }
+    .commands div { padding: .9rem 1.1rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--panel); }
+    .commands dt { font-weight: 650; margin-bottom: .3rem; }
+    .commands code { font-size: .86rem; user-select: all; }
+    footer nav a:last-child { margin-left: auto; }
+    @media (min-width: 68rem) {
+      #protections article:nth-child(-n+3), #git article { grid-column: span 2; }
+    }
+    @media (width < 68rem) {
+      article:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    }
+    @media (max-width: 72rem) {
+      .commands { grid-template-columns: 1fr; gap: .65rem; }
+      .commands div { display: grid; grid-template-columns: 6rem 1fr; }
+      .commands dt { margin: 0; }
+    }
+    @media (max-width: 55rem) {
+      .hero { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; max-width: 40rem; margin-inline: auto; }
+      .summary { max-width: none; }
+      h1 { font-size: clamp(2rem, 8.6vw, 2.8rem); }
+      .limits { gap: 1rem 1.5rem; }
+    }
+    @media (max-width: 44rem) {
+      :root { --bar-height: 3.6rem; }
+      .brand span { display: none; }
+      nav { font-size: .8rem; gap: .25rem 1em; }
+      .version { margin-bottom: .85rem; font-size: .85rem; }
+      .summary { margin-top: .9rem; }
+      .diagram span { font-size: .73rem; }
+      th, td, tr > :nth-child(2) { font-size: .86rem; padding: .65rem .55rem; vertical-align: top; }
+      th:first-child { padding-left: .35rem; }
+      th:last-child, td:last-child { padding-right: .35rem; }
+      article { grid-column: 1 / -1; }
+      .limits { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 32rem) {
+      .commands div { display: block; padding: .8rem .9rem; }
+      .commands code { font-size: clamp(.73rem, 3.55vw, .86rem); }
+      footer nav { justify-content: space-between; }
+      footer nav a:last-child { margin-left: 0; }
+    }
+    @media (max-width: 24rem) {
+      nav { gap: .65em; font-size: .73rem; }
+      .brand { gap: .35rem; font-size: 1rem; }
+      .brand img { width: 1.5rem; height: auto; }
+      th, td, tr > :nth-child(2) { padding-inline: .3rem; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap bar">
+      <a class="brand" href="../" aria-label="frn home"><img src="../assets/frn.svg" width="30" height="30" alt="">frn <span>file right now</span></a>
+      <nav aria-label="On this page">
+        <a href="#kernel">Kernel</a>
+        <a href="#protections">Features</a>
+        <a href="#limits">Limits</a>
+        <a href="#install">Install</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap" id="main">
+    <div class="hero">
+      <div>
+        <p class="version">frn security / v0.1.7</p>
+        <h1>Treat every folder you open as hostile.</h1>
+        <p class="summary">A file named README can point to your SSH keys. Even a Git status check can start a program. frn is a Linux terminal file browser and editor that checks where files lead and keeps local Git offline.</p>
+      </div>
+      <a class="diagram" href="../assets/frn-security-architecture-card.png">
+        <img src="../assets/frn-security-architecture-card.png" width="1600" height="900"
+             alt="frn architecture covering folder checks, write restrictions, saves and Trash, local Git, terminal input and file opening, and configuration. Push is a separate opt-in step.">
+        <span><b>6 layers · 12 protections</b> Open full size ↗</span>
+      </a>
+    </div>
+
+    <section id="kernel" aria-labelledby="kernel-title">
+      <div class="heading">
+        <h2 id="kernel-title">Linux kernel &amp; Landlock ABI</h2>
+        <a href="https://github.com/Quigleybits/frn/blob/main/docs/security.md">System calls and sandbox rules ↗</a>
+      </div>
+      <table aria-labelledby="kernel-title">
+        <thead>
+          <tr><th scope="col">Linux</th><th scope="col">Landlock</th><th scope="col">What’s available</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">5.8+</th><td>Optional</td>
+            <td>Browse, preview, edit and use Trash with <code>openat2</code> and <code>statx</code> mount IDs.</td>
+          </tr>
+          <tr>
+            <th scope="row">5.19+</th><td>ABI 2+</td>
+            <td>Per-thread write confinement for file changes and Trash.</td>
+          </tr>
+          <tr>
+            <th scope="row">6.2+</th><td>ABI 3+</td>
+            <td>Read-only Git <code>status</code>, <code>diff</code> and <code>log</code> in four namespaces for user, mount, network and IPC isolation.</td>
+          </tr>
+          <tr>
+            <th scope="row">7.1+</th><td>ABI 9+</td>
+            <td>Git stage and commit in the same sandbox, with writes limited to <code>.git</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="notes">
+        <p><strong>Kernel versions are a guide.</strong> frn checks the available Landlock ABI. Git also needs a non-root user, unprivileged user namespaces and <code>/usr/bin/git</code>.</p>
+        <p><strong>Local Git stays offline.</strong> On every supported kernel, <code>CLONE_NEWNET</code> blocks all external network traffic, including MPTCP and ICMP. <a href="#push">Push is opt-in.</a></p>
+      </div>
+    </section>
+
+    <section id="protections" aria-labelledby="files-title">
+      <h2 id="files-title">Safe Browsing &amp; Saving</h2>
+      <div class="features">
+        <article>
+          <h3><span>01</span> Check where links lead</h3>
+          <dl>
+            <dt>Stops</dt><dd>A preview reading a private file through a symlink or hanging on a pipe.</dd>
+            <dt>How</dt><dd>frn holds the original folder open and checks each target against it. Previews skip pipes, devices and virtual system files. Saving through a link outside the folder needs your confirmation.</dd>
+          </dl>
+        </article>
+        <article>
+          <h3><span>02</span> Limit each write</h3>
+          <dl>
+            <dt>Stops</dt><dd>A last-second path change redirecting a write outside the allowed folders.</dd>
+            <dt>How</dt><dd>With Landlock ABI 2+, each write runs on a short-lived thread restricted to the folders it needs. If setup fails, the write stops. Without ABI 2, the original folder checks still apply.</dd>
+          </dl>
+        </article>
+        <article>
+          <h3><span>03</span> Save a private copy first</h3>
+          <dl>
+            <dt>Stops</dt><dd>A normal save exposing a draft or leaving a half-written file after a crash.</dd>
+            <dt>How</dt><dd>frn writes a private copy, strips permissions that grant extra privileges and swaps it in at once. For files with multiple hard links or metadata it can’t copy, frn saves a recovery copy before writing in place.</dd>
+          </dl>
+        </article>
+        <article>
+          <h3><span>04</span> Check the route to Trash</h3>
+          <dl>
+            <dt>Stops</dt><dd>Another user redirecting a deleted file into a folder they control.</dd>
+            <dt>How</dt><dd><kbd>Delete</kbd> checks ownership and permissions along the path to your Linux Trash, rejects symlinks on that path and records the original location before moving the item. frn never empties Trash.</dd>
+          </dl>
+        </article>
+        <article>
+          <h3><span>05</span> Protect existing files and cap large jobs</h3>
+          <dl>
+            <dt>Stops</dt><dd>A move overwriting another file or a huge project filling memory with search results.</dd>
+            <dt>How</dt><dd>Rename, move, undo and duplicate won’t replace an existing item. frn limits background watchers, lists up to 100,000 entries per folder and stops a project search at 2,000 matches.</dd>
+          </dl>
+        </article>
+      </div>
+    </section>
+
+    <section id="git" aria-labelledby="git-title">
+      <h2 id="git-title">Safe Git</h2>
+      <div class="features">
+        <article>
+          <h3><span>06</span> Run local Git offline</h3>
+          <dl>
+            <dt>Stops</dt><dd>A repository running a hidden helper, contacting a server or typing into your terminal during a status check.</dd>
+            <dt>How</dt><dd>frn verifies the system Git program and its libraries, detaches it from your terminal and runs it in an offline sandbox. Git can’t execute programs from the project.</dd>
+          </dl>
+        </article>
+        <article>
+          <h3><span>07</span> Respect project checks</h3>
+          <dl>
+            <dt>Stops</dt><dd>Staging or committing changes without a required project check.</dd>
+            <dt>How</dt><dd>frn refuses the operation if a relevant hook is active, a file needs a filter or the repository uses an unsupported layout such as a linked worktree. It also refuses commits when signing is enabled.</dd>
+          </dl>
+        </article>
+        <article id="push">
+          <h3><span>08</span> Choose where to push</h3>
+          <dl>
+            <dt>Stops</dt><dd>A stray keypress or a repository’s own settings sending your work to an unexpected server.</dd>
+            <dt>How</dt><dd><kbd>Alt-P</kbd> only accepts URLs on your allowlist. Press <kbd>Enter</kbd> once to connect, then again to send the commits. frn uses a private transfer repository and pins the system SSH client for SSH transfers.</dd>
+          </dl>
+        </article>
+      </div>
+    </section>
+
+    <section id="terminal" aria-labelledby="terminal-title">
+      <h2 id="terminal-title">Safe Terminal &amp; File Opening</h2>
+      <div class="features">
+        <article>
+          <h3><span>09</span> Keep text separate from commands</h3>
+          <dl>
+            <dt>Stops</dt><dd>Hidden codes in filenames or Git messages changing what you see, or queued keys accepting a prompt.</dd>
+            <dt>How</dt><dd>frn replaces terminal controls and text direction overrides, limits clipboard and paste sizes, and ignores key and mouse input until 60 ms of quiet after a bracketed paste. Confirmations need a fresh keypress.</dd>
+          </dl>
+        </article>
+        <article>
+          <h3><span>10</span> Check the file before launching an app</h3>
+          <dl>
+            <dt>Stops</dt><dd>A script renamed <code>report.pdf</code> opening in a viewer just because its name ends in <code>.pdf</code>.</dd>
+            <dt>How</dt><dd><kbd>Enter</kbd> launches a viewer only if the extension and file header match a known format. <kbd>Alt-O</kbd> explicitly requests an external app. Both check the target, block desktop launchers and skip relative paths when looking up helpers.</dd>
+          </dl>
+        </article>
+      </div>
+    </section>
+
+    <section id="config" aria-labelledby="config-title">
+      <h2 id="config-title">Safe Config &amp; Tiny Footprint</h2>
+      <div class="features">
+        <article>
+          <h3><span>11</span> Keep shortcuts under your control</h3>
+          <dl>
+            <dt>Stops</dt><dd>A cloned project supplying a shortcut that runs its own command.</dd>
+            <dt>How</dt><dd>frn looks for a keys file only in your user configuration, checks its owner and permissions, and rejects symlinked paths. Rules can only remap or disable built-in actions. All confirmations still apply.</dd>
+          </dl>
+        </article>
+        <article>
+          <h3><span>12</span> Keep dependencies small</h3>
+          <dl>
+            <dt>Stops</dt><dd>Git or desktop helpers starting when you only need a file browser and editor.</dd>
+            <dt>How</dt><dd>The 992 KB release uses just two Rust crates, <code>libc</code> and <code>unicode-segmentation</code>. Building from source with <code>--no-default-features</code> removes Git and all other subprocesses.</dd>
+          </dl>
+        </article>
+      </div>
+    </section>
+
+    <section id="limits" aria-labelledby="limits-title">
+      <h2 id="limits-title">What’s Out of Scope</h2>
+      <dl class="limits">
+        <div>
+          <dt>Network access during push</dt>
+          <dd>The opt-in <kbd>Alt-P</kbd> steps <code>git ls-remote</code> and <code>git push</code> run outside the network namespace and Landlock. Each needs a separate confirmation. Only URLs you approve with <code>frn.directPushUrl</code> qualify.</dd>
+        </div>
+        <div>
+          <dt>Private files and local sockets</dt>
+          <dd>Sandboxed Git can still read files your account can read. On Landlock ABI 3–8, it can also reach Unix sockets by path. The tree filter can list names through an outside folder link.</dd>
+        </div>
+        <div>
+          <dt>Your account and system</dt>
+          <dd>frn can’t protect you from programs already running as you, a compromised root account, kernel, system software or terminal. Paste protection also depends on your terminal handling paste markers correctly.</dd>
+        </div>
+        <div>
+          <dt>Other apps and independent review</dt>
+          <dd>Once a viewer starts, it handles the file under its own rules. A matching header doesn’t prove a file is harmless. frn has not yet had an independent third-party security audit.</dd>
+        </div>
+      </dl>
+    </section>
+  </main>
+
+  <footer class="wrap" id="install" aria-labelledby="install-title">
+    <h2 id="install-title">Install &amp; Read More</h2>
+    <dl class="commands">
+      <div><dt>Herdr</dt><dd><code>herdr plugin install Quigleybits/frn</code></dd></div>
+      <div><dt>mise</dt><dd><code>mise use -g github:Quigleybits/frn</code></dd></div>
+      <div><dt>Cargo</dt><dd><code>cargo install frn --locked</code></dd></div>
+    </dl>
+    <nav aria-label="Project links">
+      <a href="https://github.com/Quigleybits/frn">GitHub</a>
+      <a href="https://github.com/Quigleybits/frn/blob/main/docs/security.md">Security model</a>
+      <a href="../">← frn home</a>
+    </nav>
+  </footer>
+</body>
+</html>

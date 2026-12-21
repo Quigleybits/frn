@@ -229,6 +229,7 @@
     .command button { min-width: 5.4rem; }
     pre { padding: 1rem; font-size: .855rem; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; text-indent: 2ch hanging each-line; }
     .requirements, .footnote { margin-top: 1.05rem; color: var(--muted); font-size: .93rem; text-wrap: pretty; }
+    .security-links { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; }
     .requirements strong { color: var(--ink); }
     .features { gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: .45rem; overflow: hidden; }
     .features article { padding: clamp(1.15rem, 2.4vw, 1.7rem); background: var(--panel); }
@@ -348,9 +349,9 @@
   <header class="site-header">
     <div class="wrap bar">
       <a class="brand" href="#main">frn <span>file right now</span></a>
-      <nav aria-label="On this page">
+      <nav aria-label="Main">
         <a href="#install">Install</a>
-        <a href="#security">Security</a>
+        <a href="security/">Security</a>
         <a href="#compare">Compare</a>
         <a href="#frn0">frn0</a>
       </nav>
@@ -482,7 +483,10 @@ grep -F "  $tgz" SHA256SUMS | sha256sum -c - &amp;&amp;
           <p>ANSI-16 colors follow Omarchy theme changes live. Set <code>EDITOR=frn</code> to open <code>file:line[:col]</code> in your pane. Press <kbd>F1</kbd> for help or set your own bindings in <code>~/.config/frn/keys</code>.</p>
         </article>
       </div>
-      <p class="footnote"><a href="https://github.com/Quigleybits/frn/blob/main/docs/security.md">Read the security model</a></p>
+      <p class="footnote security-links">
+        <a href="security/">Read the plain-English 12-layer breakdown →</a>
+        <a href="https://github.com/Quigleybits/frn/blob/main/docs/security.md">Read the security model</a>
+      </p>
     </section>
 
     <section class="section" id="compare" aria-labelledby="compare-heading">

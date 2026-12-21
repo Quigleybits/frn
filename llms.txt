@@ -16,7 +16,7 @@
 ## Key facts (measured on Linux x86_64)
 - The stripped binary is under 1 MB (`~990 KB`) with both `rust-lld` and GNU `ld`. Both builds use stable Rust. For an ultra-minimal zero-crate, zero-libc static-PIE `no_std` companion (`< 100 KB`, `~0.3 ms` cold start), see `frn0` (`https://github.com/Quigleybits/frn0`).
 - Third-party crates: 2 (`libc`, `unicode-segmentation`).
-- First frame in `1.4 ms` on an 18-file folder. At `100,000` rows, `~0.11 ms` navigation and `19.6 MiB` (`20,052 KiB`) RSS. `0` idle wakeups/sec when unfocused with follow mode off.
+- Standalone warm-cache first frame in `1.4 ms` on an 18-file folder. At `100,000` rows, `~0.11 ms` navigation and `19.6 MiB` (`20,052 KiB`) RSS. `0` idle wakeups/sec when unfocused with follow mode off.
 - Security: git queries (`status`, `diff`, `log`, `stage`, `commit`) run `/usr/bin/git` inside user/mount/network/IPC namespaces + Landlock (ABI 3 read / ABI 9 write). The opt-in allowlisted `Alt-P` push network steps run outside the network namespace and Landlock, bounded by the URL allowlist and two confirmations. Folder containment uses `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`). Saving through an out-of-tree symlink requires explicit confirmation. Saves normally use atomic `renameat2`. Delete moves items to freedesktop Trash. The UI sanitizes terminal ANSI/bidi and taints input immediately after bracketed paste.
 - Requirements: Linux 5.8+ (browse/preview/edit/Trash), Linux 6.2+ (git read), Linux 7.1+ (git write), glibc 2.36+ for pre-built binaries.
 - The git UI requires unprivileged user namespaces and a non-root user, so inside restricted or root containers the git UI stays off.
@@ -24,6 +24,7 @@
 ## Install
 - mise (Omarchy / Linux, 1-line pre-built binary, verifies GitHub API SHA-256 digest): `mise use -g github:Quigleybits/frn`
 - GitHub Release tarball (verified with SHA256SUMS): https://github.com/Quigleybits/frn/releases
+- Herdr plugin (requires Herdr 0.9.0+, Linux x86_64, glibc 2.36+, git, bash 4.3+, curl, GNU tar, gzip, GNU coreutils, util-linux flock [optional if python3 is present], jq or python3 on PATH, and UTF-8 directory paths [literal U+FFFD names require live /proc/<pid>/cwd byte verification]; checks release tarball against SHA256SUMS with no separate signature check; opening actions resolve the active pane's live directory; toggle tracks the most recently recorded plugin split in the current tab, verifies resolved argv[0] + pane/terminal ID + plugin pane focus before Ctrl-Q [unsaved edits prompt, unfinished input fields can close], and older splits after reinstall close manually with Ctrl-Q): `herdr plugin install Quigleybits/frn`. Herdr does not auto-bind plugin keys: bind `quigleybits.frn.toggle` / `.open` / `.overlay` as `[[keys.command]]` entries (`type = "plugin_action"`) in `~/.config/herdr/config.toml` and run `herdr server reload-config` (or run `herdr plugin action invoke quigleybits.frn.toggle`).
 - Cargo: `cargo install frn --locked` (or slim: `FRN_SLIM=1 RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" cargo install frn --locked`)
 
 ## CLI usage
@@ -37,7 +38,7 @@
 - `Ctrl-X` then `Ctrl-V` in the tree, or a mouse drag — move a file or folder inside the opened folder (never replaces an existing item)
 - `Ctrl-Z` in the tree — undo the last move or rename; `Ctrl-D` — duplicate a file in its folder as `<name> copy`
 - `Enter` on an image, video, audio file, PDF, Office/OpenDocument/EPUB/RTF document, or archive opens it with `xdg-open` (Omaview, Papers, LibreOffice, Folio on Omarchy 4.6) only when its header matches its extension; other files (including `.ts`, `.svg`, `.md`) open in the editor
-- `F1` / `Alt-H` — in-app keybindings; `Ctrl-Q` — quit
+- `F1` / `Alt-H` — in-app keybindings (confirmation prompts keep their own controls); `Ctrl-Q` — quit
 
 ## Custom keys (~/.config/frn/keys)
 - Zero config by default. Optional file: `$XDG_CONFIG_HOME/frn/keys` (absolute path), else `~/.config/frn/keys`. frn never creates it and never reads one from the working or opened folder. It must be a regular file the user owns with no group/other write permission, on a path with no symlinks.
@@ -47,7 +48,6 @@
 - Actions (38, some only in builds with git, desktop or extras): `quit`, `help`, `save`, `path_bar`, `focus_tree`, `focus_editor`, `find`, `goto_line`, `prev_file`, `project_search`, `open_external`, `copy_ref`, `next_changed`, `follow`, `changed_only`, `diff`, `log`, `commit`, `stage`, `unstage`, `push`, `next_hunk`, `prev_hunk`, `tree_root_up`, `new_item`, `rename`, `trash`, `move_cut`, `move_paste`, `copy_path`, `tree_undo`, `duplicate`, `word_left`, `word_right`, `undo`, `redo`, `delete_word_back`, `delete_word_fwd`.
 
 ## Docs
-- Homepage: https://quigleybits.github.io/frn/
 - README: https://github.com/Quigleybits/frn/blob/main/README.md
 - Security model: https://github.com/Quigleybits/frn/blob/main/docs/security.md
 - Minimalist companion (`frn0`): https://github.com/Quigleybits/frn0
